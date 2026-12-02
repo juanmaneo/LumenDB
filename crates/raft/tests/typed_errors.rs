@@ -88,6 +88,8 @@ enum App {
     FailRestore,
     FailSnapshot,
     PanicApply,
+    PanicOwnedString,
+    PanicNonString,
 }
 
 impl StateMachine for App {
@@ -97,6 +99,8 @@ impl StateMachine for App {
         match self {
             Self::FailApply => Err(AppError::new("apply")),
             Self::PanicApply => panic!("application worker panic"),
+            Self::PanicOwnedString => std::panic::panic_any(String::from("owned panic payload")),
+            Self::PanicNonString => std::panic::panic_any(42_u32),
             _ => Ok(()),
         }
     }
@@ -215,13 +219,23 @@ fn snapshot_restore_failure_retains_the_application_source() {
 
 #[test]
 fn an_application_panic_stops_the_worker_and_wakes_waiters() {
-    let node = leader(MemoryStorage::new());
-    node.propose(b"command".to_vec()).unwrap();
-    let server = start(node, App::PanicApply, 0);
-    let failure = failed(&server);
-    assert!(matches!(&*failure, server::Error::WorkerPanic(panic) if panic.message == "application worker panic"));
-    assert!(cause::<lumen_raft::error::WorkerPanic>(&*failure).is_some());
-    assert_sticky(&server, &failure);
+    for (app, expected) in [
+        (App::PanicApply, "application worker panic"),
+        (App::PanicOwnedString, "owned panic payload"),
+        (App::PanicNonString, "non-string panic payload"),
+    ] {
+        let node = leader(MemoryStorage::new());
+        node.propose(b"command".to_vec())
+            .expect("the leader must accept the proposal");
+        let server = start(node, app, 0);
+        let failure = failed(&server);
+        assert!(
+            matches!(&*failure, server::Error::WorkerPanic(panic) if panic.message == expected),
+            "worker failure must retain its panic payload"
+        );
+        assert!(cause::<lumen_raft::error::WorkerPanic>(&*failure).is_some());
+        assert_sticky(&server, &failure);
+    }
 }
 
 #[test]
@@ -311,7 +325,7 @@ fn simulation_reports_structured_replay_context_and_preserves_nested_sources() {
     ));
     assert!(error.source().unwrap().is::<Failure>());
 
-    let error = sim::Error {
+    let replay_error = sim::Error {
         seed: 42,
         tick: 7,
         failure: Failure::Replica {
@@ -320,7 +334,7 @@ fn simulation_reports_structured_replay_context_and_preserves_nested_sources() {
             source: io::Error::from_raw_os_error(OS_ERROR).into(),
         },
     };
-    assert!(cause::<Error>(&error).is_some());
-    assert_os_error(cause::<io::Error>(&error).unwrap());
-    assert_os_error(error.io_error().unwrap());
+    assert!(cause::<Error>(&replay_error).is_some());
+    assert_os_error(cause::<io::Error>(&replay_error).unwrap());
+    assert_os_error(replay_error.io_error().unwrap());
 }
