@@ -480,3 +480,67 @@ fn failed_flush_retains_buffer_and_replays_acknowledged_points() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn damaged_statistics_key_fails_the_pass_without_publishing() -> TestResult {
+    for truncated in [false, true] {
+        let (_, opts) = options();
+        let path = Path::new("compaction-damaged-key");
+        two_groups(path, &opts)?;
+        let kv = flashkv::Db::open(path, opts.kv.clone())?;
+        let entries = kv.scan(b"E", Some(b"F"))?;
+        let (first, first_value) = entries.first().ok_or("missing fixture statistics")?;
+        let (last, last_value) = entries.last().ok_or("missing fixture statistics")?;
+        if truncated {
+            // Sorts before the first key of its partition, so it is merged as an older chunk.
+            kv.put(&first[..24], first_value)?;
+        } else {
+            // Sorts after the last key of its partition, so it is the newest chunk.
+            let mut too_long = last.clone();
+            too_long.push(0);
+            kv.put(&too_long, last_value)?;
+        }
+        let before = kv.scan(b"D", Some(b"F"))?;
+        kv.close()?;
+
+        let db = Db::open(path, opts.clone())?;
+        assert!(
+            matches!(db.compact(), Err(Error::Corrupt(_))),
+            "a damaged statistics key must fail the pass (truncated: {truncated})"
+        );
+        assert_eq!(db.stats().compactions, 0, "no partition may be published");
+        db.close()?;
+
+        let reopened = flashkv::Db::open(path, opts.kv.clone())?;
+        assert_eq!(reopened.scan(b"D", Some(b"F"))?, before, "the chunks must be unchanged");
+        reopened.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn damaged_chunk_key_fails_the_drop_without_deleting_chunks() -> TestResult {
+    let (_, opts) = options();
+    let path = Path::new("drop-damaged-key");
+    two_groups(path, &opts)?;
+    let kv = flashkv::Db::open(path, opts.kv.clone())?;
+    let chunks = kv.scan(b"D", Some(b"E"))?;
+    let (oldest, value) = chunks.first().ok_or("missing fixture chunk")?;
+    let mut too_long = oldest.clone();
+    too_long.push(0);
+    kv.put(&too_long, value)?;
+    let before = kv.scan(b"D", Some(b"F"))?;
+    kv.close()?;
+
+    let db = Db::open(path, opts.clone())?;
+    assert!(
+        matches!(db.drop_before(None, i64::MAX), Err(Error::Corrupt(_))),
+        "a damaged chunk key must fail the drop"
+    );
+    db.close()?;
+
+    let reopened = flashkv::Db::open(path, opts.kv.clone())?;
+    assert_eq!(reopened.scan(b"D", Some(b"F"))?, before, "no chunk may be deleted");
+    reopened.close()?;
+    Ok(())
+}

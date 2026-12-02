@@ -62,6 +62,12 @@ impl Db {
             if doomed.is_empty() {
                 return Ok(dropped);
             }
+            // Parsed before the batch is written: a damaged key fails the call
+            // instead of leaving its chunk behind while the others go.
+            let parts = doomed
+                .iter()
+                .map(|key| key_parts(key, "chunk data key"))
+                .collect::<Result<Vec<_>>>()?;
             let mut batch = WriteBatch::new();
             doomed.iter().for_each(|key| {
                 batch.delete(key);
@@ -69,7 +75,7 @@ impl Db {
             });
             let mut guard = self.state.lock();
             self.kv.write(&batch)?;
-            for (col, bucket, seq) in doomed.iter().filter_map(|key| key_parts(key)) {
+            for (col, bucket, seq) in parts {
                 if let Some(catalog) = guard.catalog.get_mut(&col) {
                     Arc::make_mut(catalog).remove(&(bucket, seq));
                 }

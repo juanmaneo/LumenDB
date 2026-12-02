@@ -230,9 +230,10 @@ pub(crate) fn data_key(col: u64, bucket: i64, seq: u64) -> Vec<u8> {
 }
 
 /// The column, partition and sequence number that a `D` or `E` key is of.
-pub(crate) fn key_parts(key: &[u8]) -> Option<(u64, i64, u64)> {
+/// `what` names the entry in the error when the key is damaged.
+pub(crate) fn key_parts(key: &[u8], what: &str) -> Result<(u64, i64, u64)> {
     if key.len() != 25 {
-        return None;
+        return Err(corrupt(what));
     }
     let mut column_bytes = [0; 8];
     column_bytes.copy_from_slice(&key[1..9]);
@@ -240,7 +241,7 @@ pub(crate) fn key_parts(key: &[u8]) -> Option<(u64, i64, u64)> {
     bucket_bytes.copy_from_slice(&key[9..17]);
     let mut sequence_bytes = [0; 8];
     sequence_bytes.copy_from_slice(&key[17..25]);
-    Some((
+    Ok((
         u64::from_be_bytes(column_bytes),
         decode_bucket(bucket_bytes),
         u64::from_be_bytes(sequence_bytes),
@@ -366,7 +367,7 @@ impl State {
             Entry::Vacant(unknown) => {
                 let mut stats = Catalog::new();
                 for (key, value) in kv.scan_prefix(&[&b"E"[..], &col.to_be_bytes()].concat())? {
-                    let (_, bucket, seq) = key_parts(&key).ok_or_else(|| corrupt("chunk statistics key"))?;
+                    let (_, bucket, seq) = key_parts(&key, "chunk statistics key")?;
                     stats.insert((bucket, seq), ChunkStats::decode(&value)?);
                 }
                 Ok(unknown.insert(Arc::new(stats)).clone())

@@ -80,8 +80,11 @@ fn malformed_chunk_keys_fail_compaction_without_panicking() {
                 "singleton must not merge"
             );
         } else {
-            let failure = db.compact().expect_err("missing chunk must stop merge");
-            assert!(failure.to_string().contains("chunk (it has statistics)"), "{failure}");
+            let failure = db.compact().expect_err("malformed key must stop merge");
+            assert!(
+                failure.to_string().contains("bad chunk statistics key entry"),
+                "{failure}"
+            );
         }
         db.close().expect("close malformed-key fixture");
     }

@@ -25,11 +25,14 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// A partition of a column that was merged: the keys of the chunks that went,
-/// and the key and statistics of the one that is left.
+/// The column, partition and sequence number of a chunk.
+type ChunkId = (u64, i64, u64);
+
+/// A partition of a column that was merged: the chunks that went, and the
+/// one that is left with the statistics of all of them.
 struct Merged {
-    removed: Vec<Vec<u8>>,
-    key: Vec<u8>,
+    removed: Vec<ChunkId>,
+    key: ChunkId,
     stats: ChunkStats,
 }
 
@@ -61,15 +64,14 @@ impl Db {
         let mut guard = self.state.lock();
         self.kv.write(&batch)?;
         for m in &merges {
-            for (col, bucket, seq) in m.removed.iter().filter_map(|key| key_parts(key)) {
-                if let Some(catalog) = guard.catalog.get_mut(&col) {
-                    Arc::make_mut(catalog).remove(&(bucket, seq));
+            for (col, bucket, seq) in &m.removed {
+                if let Some(catalog) = guard.catalog.get_mut(col) {
+                    Arc::make_mut(catalog).remove(&(*bucket, *seq));
                 }
             }
-            if let Some((col, bucket, seq)) = key_parts(&m.key) {
-                if let Some(catalog) = guard.catalog.get_mut(&col) {
-                    Arc::make_mut(catalog).insert((bucket, seq), m.stats.clone());
-                }
+            let (col, bucket, seq) = m.key;
+            if let Some(catalog) = guard.catalog.get_mut(&col) {
+                Arc::make_mut(catalog).insert((bucket, seq), m.stats.clone());
             }
         }
         self.compactions.fetch_add(merges.len() as u64, Ordering::Relaxed);
@@ -89,6 +91,13 @@ impl Db {
             Some((newest, older)) if keys.len() >= self.opts.compact_min_chunks.max(2) => (newest, older),
             _ => return Ok(None),
         };
+        // Parsed before anything is put in `batch`: a damaged key fails the
+        // whole pass instead of leaving its chunk out of the merge.
+        let removed = older
+            .iter()
+            .map(|k| key_parts(k, "chunk statistics key"))
+            .collect::<Result<Vec<_>>>()?;
+        let key = key_parts(newest, "chunk statistics key")?;
         let data_keys: Vec<Vec<u8>> = keys.iter().map(|k| data_key_of(k)).collect();
         let chunks = data_keys
             .iter()
@@ -110,11 +119,7 @@ impl Db {
         }
         batch.put(&data_key_of(newest), &merged.encode());
         batch.put(newest, &stats.encode());
-        Ok(Some(Merged {
-            removed: older.to_vec(),
-            key: newest.clone(),
-            stats,
-        }))
+        Ok(Some(Merged { removed, key, stats }))
     }
 
     /// Writes the aggregated rows of `q` (which needs an aggregate and a
