@@ -11,7 +11,6 @@ rust-version = "1.89"
 license = "MIT"
 authors = ["Juan Manuel CABA <contact@juan.email>"]
 repository = "https://github.com/juanmaneo/LumenDB"
-homepage = "https://github.com/juanmaneo/LumenDB"
 
 # The crates of the workspace keep their short names in the code: the
 # packages are published as lumen-*, where the short name was taken.

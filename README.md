@@ -324,19 +324,17 @@ Prerequisites: `cargo install cargo-llvm-cov` and
 `cargo install --locked kani-verifier && cargo kani setup`.
 
 **Coverage policy**: 100% of lines and regions in every file, binaries
-included. `dev-check` enforces the threshold; the rules migration still has
-coverage gaps. Flashkv and CPU tests use public APIs from their `tests/`
-directories; tsvdb's migration to integration tests is in progress.
+included, enforced by `dev-check`. Tests go through the public API from each
+crate's `tests/` directory.
 
 **Proofs**: the kani harnesses in [`proofs`](proofs/src/lib.rs) prove, within
 the bounds stated in each:
 
 - the flashkv varint round-trips every `u64`;
-- CRC32C matches its published check values. Kani checks the portable
-  version, since it cannot model CPU instructions; integration tests compare
-  each hardware version with a bitwise reference. CRC masking is a bijection,
-  so it neither creates nor hides collisions.
-
+- CRC32C matches its published check values (kani checks the portable
+  version; integration tests compare each hardware version with a bitwise
+  reference);
+- CRC masking is a bijection, so it creates no collisions;
 - any two majority quorums intersect;
 - the Lamport clock is monotonic.
 
