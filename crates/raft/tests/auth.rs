@@ -252,6 +252,29 @@ fn accepting_needs_a_timeout() {
 }
 
 #[test]
+fn connecting_reports_a_closed_local_write_half() {
+    let (client, mut server) = tcp_pair();
+    client.shutdown(Shutdown::Write).expect("close the client's write half");
+    server.write_all(&[1; 32]).expect("send the server challenge");
+
+    let error = AuthStream::connect(client, &secret(), "test")
+        .err()
+        .expect("the client cannot send its proof on a closed write half");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "retain the socket write error");
+}
+
+#[test]
+fn accepting_reports_a_closed_local_write_half() {
+    let (_client, server) = tcp_pair();
+    server.shutdown(Shutdown::Write).expect("close the server's write half");
+
+    let error = AuthStream::accept(server, &secret(), "test", LONG)
+        .err()
+        .expect("the server cannot send its challenge on a closed write half");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "retain the socket write error");
+}
+
+#[test]
 fn a_server_that_never_challenges_times_out_when_connected() {
     let (c, _s) = tcp_pair();
     c.set_read_timeout(Some(Duration::from_millis(50)))
