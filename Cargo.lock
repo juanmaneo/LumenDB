@@ -229,4 +229,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
+ "xtask-support",
 ]
+
+[[package]]
+name = "xtask-support"
+version = "0.0.0"

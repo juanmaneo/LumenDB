@@ -1,40 +1,74 @@
-//! Runs the real `xtask` binary (covers `main.rs`) with a fake cargo, so it
-//! never recurses into a real build.
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use xtask_support::{failure, success, Sandbox};
 
-use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Output};
-
-fn xtask(args: &[&str], cargo: Option<&str>) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_xtask"));
-    c.args(args).env_remove("XTASK_CARGO");
-    if let Some(cargo) = cargo {
-        c.env("XTASK_CARGO", cargo);
+#[test]
+fn configuration_is_scoped_to_the_child_process() {
+    let sandbox = Sandbox::new("configuration", env!("CARGO_BIN_EXE_xtask"));
+    success(&sandbox.xtask_with(
+        &["help"],
+        &[
+            ("XTASK_CARGO", None),
+            ("CARGO", None),
+            ("XTASK_GIT", None),
+            ("CARGO_MANIFEST_DIR", None),
+            ("XTASK_PUBLISH_PAUSE_MS", None),
+        ],
+    ));
+    let cargo_path = sandbox.base.join("bin/cargo");
+    success(&sandbox.xtask_with(
+        &["dev-check", "--no-coverage"],
+        &[("XTASK_CARGO", None), ("CARGO", Some(cargo_path.as_os_str()))],
+    ));
+    for name in ["XTASK_CARGO", "XTASK_GIT", "XTASK_PUBLISH_PAUSE_MS"] {
+        failure(
+            &sandbox.xtask_with(&["help"], &[(name, Some(OsStr::from_bytes(b"\xff")))]),
+            "not valid UTF-8",
+        );
     }
-    c.output().unwrap()
+    failure(
+        &sandbox.xtask_with(
+            &["help"],
+            &[("XTASK_CARGO", None), ("CARGO", Some(OsStr::from_bytes(b"\xfe")))],
+        ),
+        "CARGO is not valid UTF-8",
+    );
+    failure(
+        &sandbox.xtask_with(&["help"], &[("XTASK_PUBLISH_PAUSE_MS", Some(OsStr::new("bad")))]),
+        "invalid number",
+    );
+    failure(
+        &sandbox.xtask_with(&["help"], &[("CARGO_MANIFEST_DIR", Some(OsStr::new("/")))]),
+        "no workspace parent",
+    );
+    let invalid_argument = sandbox
+        .command()
+        .arg(OsStr::from_bytes(b"\xff"))
+        .output()
+        .expect("run invalid argument");
+    failure(&invalid_argument, "argument is not valid UTF-8");
 }
 
-/// One test: writing the fake cargo while another test thread forks could
-/// make its exec fail with ETXTBSY.
 #[test]
-fn help_and_failures() {
-    let out = xtask(&["help"], None);
-    assert!(out.status.success());
-    let help = String::from_utf8_lossy(&out.stdout);
-    for task in ["dev-check", "release VERSION", "publish"] {
-        assert!(help.contains(task), "{task}");
+fn unknown_tasks_and_flags_are_rejected() {
+    let sandbox = Sandbox::new("arguments", env!("CARGO_BIN_EXE_xtask"));
+    for args in [&["deploy"][..], &["dev-check", "--foo"][..]] {
+        failure(&sandbox.xtask(args), "unknown task");
     }
-
-    let out = xtask(&["deploy"], None);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with("xtask: unknown task"));
-
-    let dir = std::env::temp_dir().join(format!("xtask-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let fake = dir.join("cargo");
-    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = xtask(&["kani"], Some(fake.to_str().unwrap()));
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cargo-kani is not installed"));
-    std::fs::remove_dir_all(&dir).unwrap();
+    for args in [&["release"][..], &["release", "0.2.0", "extra"][..]] {
+        failure(&sandbox.xtask(args), "release needs the new version");
+    }
+    for task in ["bench", "vopr"] {
+        failure(&sandbox.xtask(&[task, "--unknown", "1"]), "unknown");
+        failure(&sandbox.xtask(&[task, "--seeds"]), "needs a value");
+    }
+    failure(&sandbox.xtask(&["bench", "--packets", "-1"]), "invalid digit");
+    failure(&sandbox.xtask(&["bench", "--min-mpps", "bad"]), "invalid float");
+    failure(&sandbox.xtask(&["vopr", "--seeds", "bad"]), "invalid digit");
+    for version in ["1.2", "1.2.3.4"] {
+        failure(&sandbox.xtask(&["release", version]), "three dot-separated");
+    }
+    for version in ["x.2.3", "1.x.3", "1.2.x"] {
+        failure(&sandbox.xtask(&["release", version]), "invalid digit");
+    }
 }

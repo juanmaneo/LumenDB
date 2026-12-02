@@ -13,3 +13,6 @@ unsafe_code = "forbid"
 [dependencies]
 thiserror.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+xtask-support = { path = "tests/support" }

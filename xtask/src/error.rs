@@ -30,9 +30,25 @@ impl ProcessFailure {
     }
 }
 
+/// Invalid components of a MAJOR.MINOR.PATCH release version.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum VersionError {
+    /// The version does not have exactly three components.
+    #[error("expected three dot-separated version components")]
+    Shape,
+    /// A component is not an unsigned integer.
+    #[error("invalid version component: {0}")]
+    Number(#[from] ParseIntError),
+}
+
 /// Failures from configuring or running an xtask task.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
+    /// The manifest directory has no workspace parent.
+    #[error("manifest directory {} has no workspace parent", .manifest_dir.display())]
+    NoWorkspaceRoot { manifest_dir: PathBuf },
     #[error("environment variable {name} is not valid UTF-8: {source}")]
     Environment {
         name: &'static str,
@@ -68,33 +84,7 @@ pub enum Error {
         #[source]
         source: Box<ProcessFailure>,
     },
-    #[error("cannot create stderr pipe: {source}")]
-    StderrPipe {
-        #[source]
-        source: io::Error,
-    },
-    #[error("cannot read cargo stderr: {source}")]
-    CargoStderrRead {
-        #[source]
-        source: io::Error,
-        status: ExitStatus,
-        stderr: String,
-    },
-    #[error("cannot wait for cargo: {source}")]
-    CargoWait {
-        #[source]
-        source: io::Error,
-        stderr: String,
-    },
-    /// Both operations failed; the standard source chain exposes the read error,
-    /// and `wait_error` retains the independent failure to reap the child.
-    #[error("cannot read cargo stderr: {read_error}; cannot wait for cargo: {wait_error}")]
-    CargoStderrReadAndWait {
-        #[source]
-        read_error: io::Error,
-        wait_error: io::Error,
-        stderr: String,
-    },
+
     #[error("`git {}` failed: {}", .source.args.join(" "), String::from_utf8_lossy(.source.stderr.as_slice()).trim())]
     GitFailed {
         #[source]
@@ -134,7 +124,7 @@ pub enum Error {
     InvalidVersion {
         version: String,
         #[source]
-        source: Option<ParseIntError>,
+        source: VersionError,
     },
     #[error("Cargo.toml has no version in [workspace.package]")]
     MissingWorkspaceVersion,
@@ -162,19 +152,18 @@ pub enum Error {
     TagExists { tag: String },
     #[error("{version} does not come after the current version {current}")]
     VersionNotIncreasing { version: String, current: String },
-    #[error("{version} does not come after the current version {current}")]
+    #[error("invalid current workspace version {current:?}")]
     InvalidCurrentVersion {
-        version: String,
         current: String,
         #[source]
-        source: Option<ParseIntError>,
+        source: VersionError,
     },
     #[error("cannot determine the release date: {source}")]
     Clock {
         #[source]
         source: SystemTimeError,
     },
-    #[error("{source}\n(the new version is left in the working tree: `git checkout -- .` undoes it)")]
+    #[error("release validation failed; the new version is left in the working tree for inspection")]
     ReleaseCheck {
         #[source]
         source: Box<Error>,

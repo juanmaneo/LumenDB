@@ -313,6 +313,11 @@ db.ingest_capture(&stats)?;
 Nothing is pushed: a release is `cargo xtask release 0.2.0`,
 `cargo xtask publish`, then `git push origin HEAD v0.2.0`.
 
+`SOURCE_DATE_EPOCH` fixes the release date for reproducibility.
+`XTASK_CARGO` and `XTASK_GIT` select executables; `XTASK_PUBLISH_PAUSE_MS`
+overrides the default 60-second publishing interval (shorter intervals may hit
+registry rate limits). Publishing prints Cargo's stderr after each attempt.
+
 Prerequisites: `cargo install cargo-llvm-cov` and
 `cargo install --locked kani-verifier && cargo kani setup`.
 

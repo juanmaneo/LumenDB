@@ -18,7 +18,7 @@ fn main() {
     match execute() {
         Ok(out) => print!("{out}"),
         Err(error) => {
-            eprintln!("xtask: {error}");
+            eprintln!("xtask: {error:#}");
             std::process::exit(1);
         }
     }

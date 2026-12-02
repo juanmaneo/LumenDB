@@ -1,6 +1,13 @@
-//! The usage text names the main commands.
+use xtask_support::{stdout, success, Sandbox};
 
 #[test]
-fn usage_lists_dev_check() {
-    assert!(xtask::USAGE.contains("dev-check"), "usage must name dev-check");
+fn usage_lists_the_available_commands() {
+    let sandbox = Sandbox::new("usage", env!("CARGO_BIN_EXE_xtask"));
+    for args in [&[][..], &["help"][..]] {
+        let output = sandbox.xtask(args);
+        success(&output);
+        for task in ["dev-check", "kani", "bench", "vopr", "release VERSION", "publish"] {
+            assert!(stdout(&output).contains(task), "help must name {task}");
+        }
+    }
 }
