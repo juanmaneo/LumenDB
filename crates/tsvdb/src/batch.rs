@@ -176,7 +176,10 @@ pub(crate) fn decode(record: &[u8]) -> Result<Batch> {
                 Entry::Vacant(free) => {
                     free.insert(points);
                 }
-                Entry::Occupied(mut held) => held.get_mut().append(points).map_err(|_| bad())?,
+                Entry::Occupied(mut held) => held
+                    .get_mut()
+                    .append(points)
+                    .map_err(|e| Error::Corrupt(format!("record of the log: {e}")))?,
             }
         }
     }

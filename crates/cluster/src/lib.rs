@@ -60,6 +60,7 @@ use raft::{
     Config, FileStorage, Index, LogEntry, Node, NodeId, Server, ServerOptions, Snapshot, StateMachine, Transport,
 };
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -322,12 +323,17 @@ impl StateMachine for App {
 
 /// Does a retention order: `<cutoff ns> <measurement, percent-encoded, or *>`.
 fn apply_retain(db: &Db, order: &str) -> tsvdb::Result<()> {
-    let malformed = || tsvdb::Error::Query(format!("malformed retention order {order:?}"));
-    let (cutoff, name) = order.trim_end().split_once(' ').ok_or_else(malformed)?;
-    let cutoff = cutoff.parse().map_err(|_| malformed())?;
+    // The order comes from the replicated log, whose error type is tsvdb's, so the
+    // cause travels in the message.
+    let malformed = |why: &dyn fmt::Display| tsvdb::Error::Query(format!("malformed retention order {order:?}: {why}"));
+    let (cutoff_text, name) = order
+        .trim_end()
+        .split_once(' ')
+        .ok_or_else(|| malformed(&"missing measurement"))?;
+    let cutoff = cutoff_text.parse().map_err(|e| malformed(&e))?;
     let measurement = match name {
         "*" => None,
-        token => Some(client::decode_token(token).map_err(|_| malformed())?),
+        token => Some(client::decode_token(token).map_err(|e| malformed(&e))?),
     };
     db.drop_before(measurement.as_deref(), cutoff).map(|_| ())
 }
