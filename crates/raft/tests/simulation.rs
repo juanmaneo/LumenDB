@@ -39,6 +39,33 @@ fn seeded_runs_preserve_properties_under_faults() {
 }
 
 #[test]
+fn a_run_without_time_for_an_election_reports_live_replica_diagnostics() {
+    let error = run(
+        42,
+        &SimConfig {
+            ticks: 0,
+            heal_ticks: 1,
+            ..SimConfig::default()
+        },
+    )
+    .expect_err("one tick cannot elect a leader");
+    let lumen_raft::sim::Failure::NoConvergence { up, leaders, state, .. } = &error.failure else {
+        panic!("expected convergence failure, got {error}");
+    };
+    assert_eq!((*up, *leaders), (5, 0), "replicas must be live but not yet elected");
+    assert_eq!(state.replicas.len(), 5, "diagnostics must describe every live replica");
+    let description = error.to_string();
+    assert!(
+        description.contains("no convergence after healing"),
+        "failure must explain convergence: {description}"
+    );
+    assert!(
+        description.contains("replicas:"),
+        "failure must include replica diagnostics: {description}"
+    );
+}
+
+#[test]
 fn a_seed_replays_the_same_run() {
     let cfg = quick(3);
     let first = run(7, &cfg).expect("the first run completes");

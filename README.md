@@ -125,7 +125,8 @@ Ampere hardware here. The CI ARM job reports its speed on GitHub's runner.
   torn writes, bit flips, I/O errors and membership changes. Election safety,
   log matching, state machine safety, linearizable reads, snapshots and
   membership are checked after every event, then the cluster must converge.
-  Removing a safety rule makes seeds fail. A failing seed replays exactly.
+  The public `sim::Checker` retains the first safety violation; disk faults
+  remain active across restarts until healing. A failing seed replays exactly.
 - **TCP transport and wire format** (`std::net` only): each message is a
   CRC-framed record, and the transport is lossy by design. `Transport::send`
   returns typed queue errors; Raft tolerates full queues and unknown peers,

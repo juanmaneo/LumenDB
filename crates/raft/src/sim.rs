@@ -53,7 +53,7 @@ use flashkv::memenv::MemEnv;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A reproducible simulation failure, with the original typed cause.
@@ -81,18 +81,11 @@ pub enum Failure {
         #[source]
         source: RaftError,
     },
-    #[error("replica {replica} cannot transfer leadership to {target}: {source}")]
-    Transfer {
-        replica: NodeId,
-        target: NodeId,
-        #[source]
-        source: RaftError,
-    },
     #[error("replica {replica} cannot inject corruption: {source}")]
     Corruption {
         replica: NodeId,
         #[source]
-        source: std::io::Error,
+        source: CorruptionError,
     },
     #[error("replica {replica} got a snapshot with {bytes} bytes of state")]
     SnapshotState {
@@ -131,12 +124,7 @@ pub enum Failure {
     },
     #[error("logs share term {term} at index {index} but differ up to it")]
     LogMismatch { term: Term, index: Index },
-    #[error("cannot {operation} replica {replica}: it is down")]
-    ReplicaDown { replica: NodeId, operation: &'static str },
-    #[error("replica {replica} has no file to corrupt")]
-    NoCorruptionFile { replica: NodeId },
-    #[error("replica {replica} cannot corrupt {}: invalid length {len}", path.display())]
-    CorruptionLength { replica: NodeId, path: PathBuf, len: u64 },
+
     #[error("replica {replica} answered read {read} that it was never asked")]
     UnknownRead { replica: NodeId, read: u64 },
     #[error(
@@ -369,15 +357,18 @@ impl fmt::Display for Report {
 /// Runs one seed to the end: `Err` describes the first violated property.
 pub fn run(seed: u64, cfg: &SimConfig) -> Result<Report, Error> {
     let mut sim = Sim::new(seed, cfg.clone());
-    let result = (0..cfg.ticks + cfg.heal_ticks)
-        .try_for_each(|_| sim.tick())
-        .and_then(|()| sim.converged());
-    result.map_err(|failure| Error {
-        seed,
-        tick: sim.now,
-        failure,
-    })?;
-    Ok(sim.report)
+    while sim.now < cfg.ticks + cfg.heal_ticks && sim.watch.check.violation().is_none() {
+        sim.tick();
+    }
+    sim.converged();
+    match sim.watch.check.into_violation() {
+        Some(failure) => Err(Error {
+            seed,
+            tick: sim.now,
+            failure,
+        }),
+        None => Ok(sim.watch.report),
+    }
 }
 
 /// splitmix64.
@@ -412,9 +403,8 @@ fn fold(digest: u64, e: &LogEntry) -> u64 {
     h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (h >> 29)
 }
 
-/// The safety oracle: everything any replica ever reported. Feed it what
-/// replicas report and it returns the first violation of a Raft property.
-#[derive(Default)]
+/// Records replica observations and retains the first violated Raft property.
+#[derive(Debug, Default)]
 pub struct Checker {
     leaders: BTreeMap<Term, NodeId>,
     /// Each committed entry, with the lowest term it was seen committed in.
@@ -424,6 +414,7 @@ pub struct Checker {
     /// The committed configurations by the index of their entry. Index 0 is
     /// the initial one, when known.
     configs: BTreeMap<Index, Vec<NodeId>>,
+    violation: Option<Failure>,
 }
 
 /// A log as the simulator sees it: where it starts, and its entries.
@@ -445,17 +436,17 @@ impl Checker {
 
     /// The configuration entry at `index` committed with `voters`. It must
     /// differ from the committed configurations around it by one server.
-    pub fn config(&mut self, index: Index, voters: Vec<NodeId>) -> Result<(), Failure> {
+    pub fn config(&mut self, index: Index, voters: Vec<NodeId>) {
         let before = self.configs.range(..index).next_back();
         let after = self.configs.range(index + 1..).next();
         for (&other, v) in before.into_iter().chain(after) {
             let by = distance(v, &voters);
             if by != 1 {
-                return Err(Failure::ConfigDistance { other, index, by });
+                self.fail(Failure::ConfigDistance { other, index, by });
+                return;
             }
         }
         self.configs.insert(index, voters);
-        Ok(())
     }
 
     /// `id` uses the voters `voters` where it is at `index`, with no
@@ -464,72 +455,80 @@ impl Checker {
     /// and the configuration a node derives from its log. No voters at all
     /// is what a node without configuration, and without a configuration
     /// entry in its log, knows.
-    pub fn config_at(&self, id: NodeId, index: Index, voters: &[NodeId]) -> Result<(), Failure> {
-        match self.configs.range(..=index).next_back() {
-            Some((&at, v)) if (v != voters) & !(voters.is_empty() & (at == 0)) => Err(Failure::ConfigMismatch {
-                replica: id,
-                index,
-                voters: voters.to_vec(),
-                committed: v.clone(),
-            }),
-            _ => Ok(()),
+    pub fn config_at(&mut self, id: NodeId, index: Index, voters: &[NodeId]) {
+        if let Some((&at, committed)) = self.configs.range(..=index).next_back() {
+            if committed != voters && !(voters.is_empty() && at == 0) {
+                self.fail(Failure::ConfigMismatch {
+                    replica: id,
+                    index,
+                    voters: voters.to_vec(),
+                    committed: committed.clone(),
+                });
+            }
         }
     }
 
     /// `id` leads `term`; returns whether that is news. A new leader must
     /// hold every entry committed in an earlier term.
-    pub fn leader(&mut self, id: NodeId, term: Term, log: &dyn Fn() -> LogView) -> Result<bool, Failure> {
+    pub fn leader(&mut self, id: NodeId, term: Term, log: &dyn Fn() -> LogView) -> bool {
         match self.leaders.entry(term) {
-            Entry::Occupied(o) if *o.get() == id => Ok(false),
-            Entry::Occupied(o) => Err(Failure::TwoLeaders {
-                term,
-                first: *o.get(),
-                second: id,
-            }),
+            Entry::Occupied(o) if *o.get() == id => false,
+            Entry::Occupied(o) => {
+                let first = *o.get();
+                self.fail(Failure::TwoLeaders {
+                    term,
+                    first,
+                    second: id,
+                });
+                false
+            }
             Entry::Vacant(v) => {
                 v.insert(id);
                 let (base, entries) = log();
                 // Entries a snapshot covers are checked through the states.
                 for (&i, (e, t)) in self.committed.range(base + 1..) {
-                    if (*t < term) & (entries.get((i - base - 1) as usize) != Some(e)) {
-                        return Err(Failure::MissingCommitted {
+                    if *t < term && entries.get((i - base - 1) as usize) != Some(e) {
+                        self.fail(Failure::MissingCommitted {
                             replica: id,
                             term,
                             index: i,
                         });
+                        break;
                     }
                 }
-                Ok(true)
+                true
             }
         }
     }
 
     /// `id` has state `digest` after applying up to index `n`: every replica
     /// must agree on it.
-    pub fn state(&mut self, id: NodeId, n: Index, digest: u64) -> Result<(), Failure> {
+    pub fn state(&mut self, id: NodeId, n: Index, digest: u64) {
         match self.states.entry(n) {
             Entry::Vacant(v) => {
                 v.insert(digest);
-                Ok(())
             }
-            Entry::Occupied(o) if *o.get() == digest => Ok(()),
-            Entry::Occupied(o) => Err(Failure::StateMismatch {
-                replica: id,
-                index: n,
-                digest,
-                expected: *o.get(),
-            }),
+            Entry::Occupied(o) if *o.get() == digest => {}
+            Entry::Occupied(o) => {
+                let expected = *o.get();
+                self.fail(Failure::StateMismatch {
+                    replica: id,
+                    index: n,
+                    digest,
+                    expected,
+                });
+            }
         }
     }
 
     /// `id`, in `term`, sees `entries` committed.
-    pub fn commit(&mut self, id: NodeId, term: Term, entries: &[LogEntry]) -> Result<(), Failure> {
+    pub fn commit(&mut self, id: NodeId, term: Term, entries: &[LogEntry]) {
         for e in entries {
             match self.committed.entry(e.index) {
                 Entry::Vacant(v) => {
                     v.insert((e.clone(), term));
                     if let Some(voters) = e.voters() {
-                        self.config(e.index, voters)?;
+                        self.config(e.index, voters);
                     }
                 }
                 Entry::Occupied(mut o) if o.get().0 == *e => {
@@ -537,14 +536,14 @@ impl Checker {
                     *lowest = (*lowest).min(term);
                 }
                 Entry::Occupied(_) => {
-                    return Err(Failure::CommitMismatch {
+                    self.fail(Failure::CommitMismatch {
                         replica: id,
                         index: e.index,
-                    })
+                    });
+                    return;
                 }
             }
         }
-        Ok(())
     }
 
     /// The highest index seen committed.
@@ -553,14 +552,118 @@ impl Checker {
     }
 
     /// `id` applies `e` as its `n`-th entry.
-    pub fn apply(&self, id: NodeId, n: Index, e: &LogEntry) -> Result<(), Failure> {
-        match (e.index == n) & (self.committed.get(&n).map(|c| &c.0) == Some(e)) {
-            true => Ok(()),
-            false => Err(Failure::ApplyMismatch {
+    pub fn apply(&mut self, id: NodeId, n: Index, e: &LogEntry) {
+        if e.index != n || self.committed.get(&n).map(|c| &c.0) != Some(e) {
+            self.fail(Failure::ApplyMismatch {
                 replica: id,
                 index: e.index,
                 applied: n,
-            }),
+            });
+        }
+    }
+
+    /// The first violation observed, if any.
+    #[must_use]
+    pub fn violation(&self) -> Option<&Failure> {
+        self.violation.as_ref()
+    }
+
+    /// Consumes the oracle, returning its first violation.
+    #[must_use]
+    pub fn into_violation(self) -> Option<Failure> {
+        self.violation
+    }
+
+    fn fail(&mut self, failure: Failure) {
+        if self.violation.is_none() {
+            self.violation = Some(failure);
+        }
+    }
+
+    /// Checks log matching across the overlapping portions of the logs.
+    pub fn logs(&mut self, logs: &[LogView]) {
+        if let Err(failure) = log_matching(logs) {
+            self.fail(failure);
+        }
+    }
+
+    /// Restores an eight-byte state digest and validates its configuration.
+    /// Malformed state records a violation and returns zero.
+    pub fn restored(&mut self, id: NodeId, snapshot: &Snapshot) -> u64 {
+        let digest = match <[u8; 8]>::try_from(snapshot.data.as_slice()) {
+            Ok(bytes) => u64::from_le_bytes(bytes),
+            Err(source) => {
+                self.fail(Failure::SnapshotState {
+                    replica: id,
+                    bytes: snapshot.data.len(),
+                    source,
+                });
+                return 0;
+            }
+        };
+        self.state(id, snapshot.index, digest);
+        self.config_at(id, snapshot.index, &snapshot.voters);
+        digest
+    }
+
+    /// Returns whether an injected disk fault explains a replica error.
+    /// Unexpected errors are retained as violations.
+    #[must_use]
+    pub fn failed(&mut self, id: NodeId, injected: u64, error: RaftError) -> bool {
+        if injected > 0 && error.io_error().is_some() {
+            return true;
+        }
+        self.fail(Failure::Replica {
+            replica: id,
+            operation: "failed",
+            source: error,
+        });
+        false
+    }
+
+    /// Records a read request result; a leader that is not ready may refuse it.
+    #[must_use]
+    pub fn asked(&mut self, id: NodeId, result: Result<u64, RaftError>) -> Option<u64> {
+        match result {
+            Ok(read) => Some(read),
+            Err(RaftError::NotReady) => None,
+            Err(source) => {
+                self.fail(Failure::Replica {
+                    replica: id,
+                    operation: "read",
+                    source,
+                });
+                None
+            }
+        }
+    }
+
+    /// Validates a read answer against the request's commit floor and applied state.
+    pub fn answered(&mut self, id: NodeId, floor: Option<Index>, applied: Index, read: &ReadState) {
+        let Some(committed) = floor else {
+            self.fail(Failure::UnknownRead {
+                replica: id,
+                read: read.id,
+            });
+            return;
+        };
+        if let Some(index) = read.index {
+            if index < committed {
+                self.fail(Failure::StaleRead {
+                    replica: id,
+                    index,
+                    floor: committed,
+                });
+            } else if applied < index {
+                self.fail(Failure::UnappliedRead { replica: id, index });
+            }
+        }
+    }
+
+    /// Records a failed attempt to corrupt a replica's persistent log.
+    pub fn corrupted(&mut self, id: NodeId, result: Result<(), CorruptionError>) {
+        if let Err(source) = result {
+            self.fail(Failure::Corruption { replica: id, source });
         }
     }
 }
@@ -592,10 +695,53 @@ pub fn log_matching(logs: &[LogView]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Failure to select or modify a simulated persistent log.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CorruptionError {
+    /// No log file was selected from the directory.
+    #[error("no log file selected in {}", dir.display())]
+    NoFile { dir: PathBuf },
+    /// The selected log has no bytes to corrupt.
+    #[error("empty log {}", path.display())]
+    Empty { path: PathBuf },
+    /// The simulated filesystem refused the operation.
+    #[error("log corruption I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Flips a bit in a simulated Raft log. `pick(n)` selects an index in `0..n`.
+///
+/// # Errors
+/// Returns an error if no nonempty log is selected, a filesystem operation
+/// fails, or the selector chooses a bit outside the file.
+pub fn corrupt_log(env: &MemEnv, dir: &Path, pick: &mut dyn FnMut(u64) -> u64) -> Result<(), CorruptionError> {
+    let logs: Vec<String> = env
+        .list(dir)?
+        .into_iter()
+        .filter(|name| name.starts_with("raft-"))
+        .collect();
+    let name = logs
+        .get(pick(logs.len() as u64) as usize)
+        .ok_or_else(|| CorruptionError::NoFile { dir: dir.to_path_buf() })?;
+    let path = dir.join(name);
+    let len = env.read_all(&path)?.len() as u64;
+    if len == 0 {
+        return Err(CorruptionError::Empty { path });
+    }
+    env.flip_bit(&path, pick(len.saturating_mul(8)))?;
+    Ok(())
+}
+
 struct Replica {
     env: MemEnv,
     node: Option<Node>,
     down_until: u64,
+    track: Track,
+}
+
+#[derive(Default)]
+struct Track {
     /// Index the state machine is at in this incarnation: entries applied,
     /// or the snapshot it was restored from plus the entries after it.
     applied: Index,
@@ -620,8 +766,12 @@ struct Sim {
     sent: u64,
     /// Until when, and which side each replica is on.
     partition: Option<(u64, Vec<bool>)>,
-    check: Checker,
+    watch: Watch,
     payload: u64,
+}
+
+struct Watch {
+    check: Checker,
     /// Reads asked and not yet answered, by (replica, id): the highest index
     /// known to be committed when each was asked.
     reads: BTreeMap<(usize, u64), Index>,
@@ -645,29 +795,29 @@ impl Sim {
                 env: MemEnv::new(),
                 node: None,
                 down_until: 0,
-                applied: 0,
-                digest: 0,
-                seen_commit: 0,
-                damaged: false,
+                track: Track::default(),
             })
             .collect();
         Sim {
             rng,
             now: 0,
             dir: PathBuf::from("/raft"),
-            check: Checker::new(initial.clone()),
+            watch: Watch {
+                check: Checker::new(initial.clone()),
+                reads: BTreeMap::new(),
+                transfer: None,
+                report: Report {
+                    seed,
+                    ..Report::default()
+                },
+            },
             initial,
             replicas,
             queue: BTreeMap::new(),
             sent: 0,
             partition: None,
             payload: 0,
-            reads: BTreeMap::new(),
-            transfer: None,
-            report: Report {
-                seed,
-                ..Report::default()
-            },
+
             cfg,
         }
     }
@@ -677,62 +827,63 @@ impl Sim {
     }
 
     /// One tick of simulated time.
-    fn tick(&mut self) -> Result<(), Failure> {
+    fn tick(&mut self) {
         if self.now == self.cfg.ticks {
             self.heal();
         }
         if self.faulty() {
-            self.inject()?;
+            self.inject();
         }
         for i in 0..self.replicas.len() {
             if self.replicas[i].node.is_none() && self.replicas[i].down_until <= self.now {
-                self.start(i)?;
+                self.start(i);
             }
         }
         for i in 0..self.replicas.len() {
-            match self.replicas[i].node.as_ref().map(Node::tick) {
-                None => {}
-                Some(Ok(out)) => {
-                    self.observe(i)?;
+            let Replica { node, track, .. } = &mut self.replicas[i];
+            let Some(active) = node else { continue };
+            match active.tick() {
+                Ok(out) => {
+                    self.watch.observe(active, track);
                     if let Some(snapshot) = &out.snapshot {
-                        self.restore(i, snapshot)?;
+                        self.watch.restore(active.id(), track, snapshot);
                     }
-                    let (id, r) = (i as NodeId + 1, &mut self.replicas[i]);
-                    for e in &out.committed {
-                        r.applied += 1;
-                        self.check.apply(id, r.applied, e)?;
-                        r.digest = fold(r.digest, e);
-                        self.check.state(id, r.applied, r.digest)?;
+                    for entry in &out.committed {
+                        track.applied += 1;
+                        self.watch.check.apply(active.id(), track.applied, entry);
+                        track.digest = fold(track.digest, entry);
+                        self.watch.check.state(active.id(), track.applied, track.digest);
                     }
                     for read in &out.reads {
-                        self.answered(i, read)?;
+                        self.watch.answered(i, track, read);
                     }
                     if self.rng.chance(self.cfg.faults.snapshot) {
-                        self.take_snapshot(i)?;
+                        if let Err(error) = self.watch.take_snapshot(active, track) {
+                            self.failed(i, error);
+                        }
                     }
                     self.send(out.messages);
                 }
-                Some(Err(e)) => self.failed(i, e)?,
+                Err(error) => self.failed(i, error),
             }
         }
         if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.propose) {
-            self.propose()?;
+            self.propose();
         }
         if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.read) {
-            self.read()?;
+            self.read();
         }
         if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.membership) {
-            self.reconfigure()?;
+            self.reconfigure();
         }
         if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.transfer) {
-            self.hand_over()?;
+            self.hand_over();
         }
-        self.deliver()?;
+        self.deliver();
         if self.now.is_multiple_of(16) {
-            log_matching(&self.logs())?;
+            self.watch.check.logs(&self.logs());
         }
         self.now += 1;
-        Ok(())
     }
 
     fn logs(&self) -> Vec<LogView> {
@@ -742,44 +893,7 @@ impl Sim {
             .collect()
     }
 
-    /// Replica `i`'s state machine is replaced by the snapshot's.
-    fn restore(&mut self, i: usize, snapshot: &Snapshot) -> Result<(), Failure> {
-        let id = i as NodeId + 1;
-        let digest = <[u8; 8]>::try_from(&snapshot.data[..])
-            .map(u64::from_le_bytes)
-            .map_err(|source| Failure::SnapshotState {
-                replica: id,
-                bytes: snapshot.data.len(),
-                source,
-            })?;
-        let r = &mut self.replicas[i];
-        (r.applied, r.digest) = (snapshot.index, digest);
-        self.check.state(id, snapshot.index, digest)?;
-        self.check.config_at(id, snapshot.index, &snapshot.voters)?;
-        self.report.restores += 1;
-        Ok(())
-    }
-
-    /// Replica `i` snapshots its state machine, which drops its log up to there.
-    fn take_snapshot(&mut self, i: usize) -> Result<(), Failure> {
-        let r = &self.replicas[i];
-        let node = r.node.as_ref().ok_or(Failure::ReplicaDown {
-            replica: i as NodeId + 1,
-            operation: "snapshot",
-        })?;
-        if r.applied <= node.snapshot_index() {
-            return Ok(());
-        }
-        match node.compact(r.applied, r.digest.to_le_bytes().to_vec()) {
-            Ok(()) => {
-                self.report.snapshots += 1;
-                Ok(())
-            }
-            Err(e) => self.failed(i, e),
-        }
-    }
-
-    fn inject(&mut self) -> Result<(), Failure> {
+    fn inject(&mut self) {
         let f = self.cfg.faults.clone();
         if self.partition.as_ref().is_some_and(|(until, _)| *until <= self.now) {
             self.partition = None;
@@ -787,7 +901,7 @@ impl Sim {
         if self.partition.is_none() && self.rng.chance(f.partition) {
             let sides = self.replicas.iter().map(|_| self.rng.next() & 1 == 1).collect();
             self.partition = Some((self.now + self.rng.range((10, 100)), sides));
-            self.report.partitions += 1;
+            self.watch.report.partitions += 1;
         }
         // A server that no live node counts as a voter cannot hold anyone up.
         let voting: Vec<NodeId> = (self.replicas.iter())
@@ -799,16 +913,15 @@ impl Sim {
             let up = self.replicas[i].node.is_some();
             if up && self.rng.chance(f.crash) {
                 let damaged = (self.replicas.iter().enumerate())
-                    .filter(|(replica_index, r)| r.damaged & voting.contains(&(*replica_index as NodeId + 1)))
+                    .filter(|(replica_index, r)| r.track.damaged && voting.contains(&(*replica_index as NodeId + 1)))
                     .count();
                 let corrupt = self.rng.chance(f.corrupt) && damaged < bound;
-                self.crash(i, corrupt)?;
+                self.crash(i, corrupt);
             } else if up && self.rng.chance(f.io_error) {
                 let n = self.rng.below(8);
                 self.replicas[i].env.fail_after(n);
             }
         }
-        Ok(())
     }
 
     /// Faults stop: partitions heal, disks stop failing, everyone restarts.
@@ -830,15 +943,8 @@ impl Sim {
         }
     }
 
-    fn start(&mut self, i: usize) -> Result<(), Failure> {
+    fn start(&mut self, i: usize) {
         let id = i as NodeId + 1;
-        let env: Arc<dyn Env> = Arc::new(self.replicas[i].env.clone());
-        let storage = FileStorage::open_with_env(env, &self.dir).map_err(|source| Failure::Replica {
-            replica: id,
-            operation: "cannot restart",
-            source,
-        })?;
-        // A cluster may mix replicas with and without pre-vote.
         let base = match id <= self.initial.len() as NodeId {
             true => Config::cluster(id, self.initial.clone()),
             false => Config::joiner(id),
@@ -847,268 +953,158 @@ impl Sim {
         let cfg = Config {
             seed,
             pre_vote: self.rng.next() & 1 == 0,
-            // The state machine's snapshot is a few bytes: chunks of 3 or 5
-            // make it travel in pieces, 0 in one, and replicas differ.
+            // Tiny chunks exercise snapshot delivery over the faulty network.
             snapshot_chunk: [0, 3, 5][(seed >> 33) as usize % 3],
             ..base
         };
-        let node = Node::new(cfg, storage).map_err(|source| Failure::Replica {
-            replica: id,
-            operation: "cannot start",
-            source,
-        })?;
-        let r = &mut self.replicas[i];
-        r.damaged = node.recovering();
-        r.node = Some(node);
-        // The state machine starts empty; a stored snapshot is restored by
-        // the node's first tick.
-        (r.applied, r.digest, r.seen_commit) = (0, 0, 0);
-        Ok(())
+        let env: Arc<dyn Env> = Arc::new(self.replicas[i].env.clone());
+        match FileStorage::open_with_env(env, &self.dir).and_then(|storage| Node::new(cfg, storage)) {
+            Ok(node) => {
+                let replica = &mut self.replicas[i];
+                replica.track = Track {
+                    damaged: node.recovering(),
+                    ..Track::default()
+                };
+                replica.node = Some(node);
+            }
+            Err(error) => self.failed(i, error),
+        }
     }
 
     /// The process dies, then the power goes out; optionally a bit of a log
     /// file rots while the replica is down.
-    fn crash(&mut self, i: usize, corrupt: bool) -> Result<(), Failure> {
+    fn crash(&mut self, i: usize, corrupt: bool) {
         let rng = &mut self.rng;
-        let r = &mut self.replicas[i];
-        r.node = None;
-        self.reads.retain(|&(replica, _), _| replica != i);
-        r.env.heal();
-        r.env.crash(&mut |unsynced| rng.below(unsynced as u64 + 1) as usize);
+        let replica = &mut self.replicas[i];
+        replica.node = None;
+        self.watch.reads.retain(|&(id, _), _| id != i);
+        replica
+            .env
+            .crash(&mut |unsynced| rng.below(unsynced as u64 + 1) as usize);
         if corrupt {
-            let context = |source| Failure::Corruption {
-                replica: i as NodeId + 1,
-                source,
-            };
-            let logs: Vec<String> = r
-                .env
-                .list(&self.dir)
-                .map_err(context)?
-                .into_iter()
-                .filter(|n| n.starts_with("raft-"))
-                .collect();
-            // A replica that ran has a durable log: FileStorage::open syncs it.
-            let name = logs
-                .get(rng.below(logs.len() as u64) as usize)
-                .ok_or(Failure::NoCorruptionFile {
-                    replica: i as NodeId + 1,
-                })?;
-            let path = self.dir.join(name);
-            let len = r.env.read_all(&path).map_err(context)?.len() as u64;
-            let bits = len
-                .checked_mul(8)
-                .filter(|&bits| bits > 0)
-                .ok_or_else(|| Failure::CorruptionLength {
-                    replica: i as NodeId + 1,
-                    path: path.clone(),
-                    len,
-                })?;
-            r.env.flip_bit(&path, rng.below(bits)).map_err(context)?;
-            r.damaged = true;
-            self.report.corruptions += 1;
+            // Corruption is a separate fault; pending I/O failures must not prevent it.
+            replica.env.heal();
+            self.watch.check.corrupted(
+                i as NodeId + 1,
+                corrupt_log(&replica.env, &self.dir, &mut |n| rng.below(n)),
+            );
+            replica.track.damaged = true;
+            self.watch.report.corruptions += 1;
         }
-        r.down_until = self.now + rng.range(self.cfg.faults.downtime);
-        self.report.crashes += 1;
-        Ok(())
+        replica.down_until = self.now + rng.range(self.cfg.faults.downtime);
+        self.watch.report.crashes += 1;
     }
 
     /// A replica returned an error: expected only from an injected I/O fault,
     /// on which the process crashes.
-    fn failed(&mut self, i: usize, e: crate::Error) -> Result<(), Failure> {
-        if self.replicas[i].env.injected() == 0 || e.io_error().is_none() {
-            return Err(Failure::Replica {
-                replica: i as NodeId + 1,
-                operation: "failed",
-                source: e,
-            });
-        }
-        self.report.io_errors += 1;
-        self.crash(i, false)
+    fn failed(&mut self, i: usize, error: RaftError) {
+        let replica = &self.replicas[i];
+        let injected = replica.env.injected();
+        self.watch.report.io_errors += u64::from(self.watch.check.failed(i as NodeId + 1, injected, error));
+        // A failed disk stays failed through a power cycle; recovery can fail too.
+        self.crash(i, false);
     }
 
-    /// Checks what replica `i` did, after any of its steps.
-    fn observe(&mut self, i: usize) -> Result<(), Failure> {
-        let r = &mut self.replicas[i];
-        let node = r.node.as_ref().ok_or(Failure::ReplicaDown {
-            replica: i as NodeId + 1,
-            operation: "observe",
-        })?;
-        let (id, term, commit) = (node.id(), node.term(), node.commit_index());
-        let view = || (node.snapshot_index(), node.log_snapshot().1);
-        if (node.role() == NodeState::Leader) && self.check.leader(id, term, &view)? {
-            self.report.elections += 1;
-            self.report.handovers += u64::from(self.transfer.take() == Some(id));
+    fn ask_leader<T>(&mut self, request: impl FnOnce(&Node, &mut Rng) -> Result<T, RaftError>) -> Option<T> {
+        let (i, node, track) = newest_leader(&mut self.replicas)?;
+        match request(node, &mut self.rng) {
+            Ok(value) => {
+                self.watch.observe(node, track);
+                Some(value)
+            }
+            Err(RaftError::NotReady | RaftError::NotLeader(_) | RaftError::BadConfig(_)) => None,
+            Err(error) => {
+                self.failed(i, error);
+                None
+            }
         }
-        if commit > r.seen_commit {
-            // Entries a snapshot covers were never in this log to see.
-            let log = view();
-            let from = r.seen_commit.max(log.0);
-            self.check
-                .commit(id, term, &log.1[(from - log.0) as usize..(commit - log.0) as usize])?;
-            r.seen_commit = commit;
-        }
-        // With no configuration entry beyond the commit index in its log, the
-        // voters a node uses are the ones committed at that index.
-        if !node.config_pending() {
-            self.check.config_at(id, commit, &node.voters())?;
-        }
-        if r.damaged && !node.recovering() {
-            r.damaged = false;
-            self.report.recoveries += 1;
-        }
-        Ok(())
-    }
-
-    /// The replica that leads in the highest term.
-    fn newest_leader(&self) -> Option<usize> {
-        (self.replicas.iter().enumerate())
-            .filter_map(|(i, r)| r.node.as_ref().map(|n| (n, i)))
-            .filter(|(n, _)| n.role() == NodeState::Leader)
-            .max_by_key(|(n, _)| n.term())
-            .map(|(_, i)| i)
     }
 
     /// The operator asks the leader for one membership change: it adds a
     /// learner, promotes one, removes a voter or drops a learner. A leader
     /// refuses when a change is pending, when a learner has not caught up, or
     /// when it has just lost its leadership; that is normal.
-    fn reconfigure(&mut self) -> Result<(), Failure> {
-        let Some(i) = self.newest_leader() else { return Ok(()) };
-        let node = self.replicas[i].node.as_ref().ok_or(Failure::ReplicaDown {
-            replica: i as NodeId + 1,
-            operation: "reconfigure",
-        })?;
-        let (voters, learners) = (node.voters(), node.learners());
-        let outside = (1..=self.cfg.replicas).filter(|id| !voters.contains(id) && !learners.contains(id));
-        let mut ops: Vec<(Op, NodeId)> = outside.map(|id| (Op::AddLearner, id)).collect();
-        ops.extend(
-            learners
-                .iter()
-                .flat_map(|&id| [(Op::AddVoter, id), (Op::RemoveLearner, id)]),
-        );
-        if voters.len() as u64 > self.fewest_voters() {
-            ops.extend(voters.iter().map(|&id| (Op::RemoveVoter, id)));
-        }
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let (op, id) = ops[self.rng.below(ops.len() as u64) as usize];
-        let result = match op {
-            Op::AddLearner => node.add_learner(id),
-            Op::RemoveLearner => node.remove_learner(id),
-            Op::AddVoter => node.add_voter(id).map(|_| ()),
-            Op::RemoveVoter => node.remove_voter(id).map(|_| ()),
-        };
-        match result {
-            Err(RaftError::NotReady | RaftError::NotLeader(_) | RaftError::BadConfig(_)) => Ok(()),
-            Err(e) => self.failed(i, e),
-            Ok(()) => self.observe(i),
-        }
+    fn reconfigure(&mut self) {
+        let replicas = self.cfg.replicas;
+        let fewest = self.fewest_voters();
+        self.ask_leader(|node, rng| {
+            let (voters, learners) = (node.voters(), node.learners());
+            let outside = (1..=replicas).filter(|id| !voters.contains(id) && !learners.contains(id));
+            let mut ops: Vec<(Op, NodeId)> = outside.map(|id| (Op::AddLearner, id)).collect();
+            ops.extend(
+                learners
+                    .iter()
+                    .flat_map(|&id| [(Op::AddVoter, id), (Op::RemoveLearner, id)]),
+            );
+            if voters.len() as u64 > fewest {
+                ops.extend(voters.iter().map(|&id| (Op::RemoveVoter, id)));
+            }
+            if ops.is_empty() {
+                return Ok(());
+            }
+            let (op, id) = ops[rng.below(ops.len() as u64) as usize];
+            match op {
+                Op::AddLearner => node.add_learner(id),
+                Op::RemoveLearner => node.remove_learner(id),
+                Op::AddVoter => node.add_voter(id).map(|_| ()),
+                Op::RemoveVoter => node.remove_voter(id).map(|_| ()),
+            }
+        });
     }
 
     /// The operator asks the leader to hand leadership to another voter. A
     /// leader only refuses for a target that is not a voter or is itself,
     /// which this never asks for, so it takes the request.
-    fn hand_over(&mut self) -> Result<(), Failure> {
-        let Some(i) = self.newest_leader() else { return Ok(()) };
-        let node = self.replicas[i].node.as_ref().ok_or(Failure::ReplicaDown {
-            replica: i as NodeId + 1,
-            operation: "transfer leadership from",
-        })?;
-        let others: Vec<NodeId> = (node.voters().into_iter()).filter(|&v| v != node.id()).collect();
-        if others.is_empty() {
-            return Ok(());
+    fn hand_over(&mut self) {
+        let target = self.ask_leader(|node, rng| {
+            let others: Vec<NodeId> = node.voters().into_iter().filter(|&id| id != node.id()).collect();
+            if others.is_empty() {
+                return Ok(None);
+            }
+            let target = others[rng.below(others.len() as u64) as usize];
+            node.transfer_leadership(target).map(|()| Some(target))
+        });
+        if let Some(Some(id)) = target {
+            self.watch.report.transfers += 1;
+            self.watch.transfer = Some(id);
         }
-        let target = others[self.rng.below(others.len() as u64) as usize];
-        node.transfer_leadership(target).map_err(|source| Failure::Transfer {
-            replica: i as NodeId + 1,
-            target,
-            source,
-        })?;
-        self.report.transfers += 1;
-        self.transfer = Some(target);
-        Ok(())
     }
 
-    fn propose(&mut self) -> Result<(), Failure> {
-        let Some(i) = self.newest_leader() else { return Ok(()) };
+    fn propose(&mut self) {
         self.payload += 1;
         let data = self.payload.to_le_bytes().to_vec();
-        // A leader that is handing leadership over takes no writes.
-        match self.replicas[i].node.as_ref().map(|n| n.propose(data)) {
-            Some(Err(e)) if !matches!(e, RaftError::NotReady) => self.failed(i, e),
-            _ => self.observe(i),
-        }
+        self.ask_leader(|node, _| node.propose(data));
     }
 
     /// A client asks a leader, any leader: a stale one that still believes
     /// it leads must never answer.
-    fn read(&mut self) -> Result<(), Failure> {
-        let leaders: Vec<usize> = (0..self.replicas.len())
-            .filter(|&i| {
-                self.replicas[i]
-                    .node
-                    .as_ref()
-                    .is_some_and(|n| n.role() == NodeState::Leader)
-            })
+    fn read(&mut self) {
+        let leaders: Vec<(usize, &Node)> = self
+            .replicas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, replica)| replica.node.as_ref().map(|node| (i, node)))
+            .filter(|(_, node)| node.role() == NodeState::Leader)
             .collect();
         if leaders.is_empty() {
-            return Ok(());
+            return;
         }
-        let i = leaders[self.rng.below(leaders.len() as u64) as usize];
-        // A leader answers with an id, or with `NotReady` while the empty
-        // entry of its term is not committed yet.
-        let node = self.replicas[i].node.as_ref().ok_or(Failure::ReplicaDown {
-            replica: i as NodeId + 1,
-            operation: "read from",
-        })?;
-        match node.read_index() {
-            Ok(id) => {
-                self.reads.insert((i, id), self.check.top());
-                Ok(())
-            }
-            Err(RaftError::NotReady) => Ok(()),
-            Err(e) => self.failed(i, e),
+        let (i, node) = leaders[self.rng.below(leaders.len() as u64) as usize];
+        if let Some(read) = self.watch.check.asked(node.id(), node.read_index()) {
+            self.watch.reads.insert((i, read), self.watch.check.top());
         }
-    }
-
-    /// Replica `i` answered a read: it must have been asked, an answer must
-    /// include everything committed when it was asked (linearizability), and
-    /// the replica must have applied up to it.
-    fn answered(&mut self, i: usize, read: &ReadState) -> Result<(), Failure> {
-        let id = i as NodeId + 1;
-        let floor = (self.reads.remove(&(i, read.id))).ok_or(Failure::UnknownRead {
-            replica: id,
-            read: read.id,
-        })?;
-        let Some(index) = read.index else {
-            self.report.reads_failed += 1;
-            return Ok(());
-        };
-        if index < floor {
-            return Err(Failure::StaleRead {
-                replica: id,
-                index,
-                floor,
-            });
-        }
-        if self.replicas[i].applied < index {
-            return Err(Failure::UnappliedRead { replica: id, index });
-        }
-        self.report.reads_served += 1;
-        Ok(())
     }
 
     fn send(&mut self, messages: Vec<Message>) {
         let f = &self.cfg.faults;
         for m in messages {
-            self.report.snapshots_sent += (m.msg_type == MsgType::InstallSnapshot) as u64;
+            self.watch.report.snapshots_sent += (m.msg_type == MsgType::InstallSnapshot) as u64;
             let faulty = self.now < self.cfg.ticks;
-            if faulty & self.rng.chance(f.drop) {
-                self.report.dropped += 1;
+            if faulty && self.rng.chance(f.drop) {
+                self.watch.report.dropped += 1;
                 continue;
             }
-            let copies = 1 + (faulty & self.rng.chance(f.duplicate)) as usize;
+            let copies = 1 + (faulty && self.rng.chance(f.duplicate)) as usize;
             for _ in 0..copies {
                 let at = self.now + self.rng.range((1, f.max_delay));
                 self.sent += 1;
@@ -1121,37 +1117,36 @@ impl Sim {
         (self.partition.as_ref()).is_some_and(|(_, side)| side[a as usize - 1] != side[b as usize - 1])
     }
 
-    fn deliver(&mut self) -> Result<(), Failure> {
+    fn deliver(&mut self) {
         while let Some(first) = self.queue.first_entry() {
             if first.key().0 > self.now {
                 break;
             }
-            let (_, m) = first.remove_entry();
-            let to = m.to as usize - 1;
-            let res = match (&self.replicas[to].node, self.cut(m.from, m.to)) {
-                (Some(node), false) => node.step(m),
-                _ => {
-                    self.report.dropped += 1;
-                    continue;
+            let (_, message) = first.remove_entry();
+            let to = message.to as usize - 1;
+            let cut = self.cut(message.from, message.to);
+            let Replica { node, track, .. } = &mut self.replicas[to];
+            match (node, cut) {
+                (Some(active), false) => {
+                    self.watch.report.delivered += 1;
+                    match active.step(message) {
+                        Ok(replies) => {
+                            self.watch.observe(active, track);
+                            self.send(replies);
+                        }
+                        Err(error) => self.failed(to, error),
+                    }
                 }
-            };
-            self.report.delivered += 1;
-            match res {
-                Ok(replies) => {
-                    self.observe(to)?;
-                    self.send(replies);
-                }
-                Err(e) => self.failed(to, e)?,
+                _ => self.watch.report.dropped += 1,
             }
         }
-        Ok(())
     }
 
     /// After healing: every replica up, one leader, and the voters of its
     /// configuration caught up, with identical logs (past the newest
     /// snapshot), commit indices and state machines. Servers that are not
     /// voters, such as the removed ones, are not expected to.
-    fn converged(&mut self) -> Result<(), Failure> {
+    fn converged(&mut self) {
         let up: Vec<&Node> = self.replicas.iter().filter_map(|r| r.node.as_ref()).collect();
         let leaders = up.iter().filter(|n| n.role() == NodeState::Leader).count();
         let leader = up.iter().find(|n| n.role() == NodeState::Leader);
@@ -1167,18 +1162,18 @@ impl Sim {
         let recovering = nodes.iter().filter(|n| n.recovering()).count();
         let machines: Vec<(Index, u64)> = members
             .iter()
-            .map(|&i| (self.replicas[i].applied, self.replicas[i].digest))
+            .map(|&i| (self.replicas[i].track.applied, self.replicas[i].track.digest))
             .collect();
         let floor = logs.iter().map(|l| l.0).max().unwrap_or(0);
         let lasts: Vec<Index> = logs.iter().map(|l| l.0 + l.1.len() as Index).collect();
         let ok = (up.len() == self.replicas.len())
-            & (leaders == 1)
-            & leads_itself
-            & (recovering == 0)
-            & lasts.windows(2).all(|w| w[0] == w[1])
-            & logs.windows(2).all(|w| after(&w[0], floor) == after(&w[1], floor))
-            & commits.windows(2).all(|w| w[0] == w[1])
-            & machines.windows(2).all(|w| w[0] == w[1]);
+            && (leaders == 1)
+            && leads_itself
+            && (recovering == 0)
+            && lasts.windows(2).all(|w| w[0] == w[1])
+            && logs.windows(2).all(|w| after(&w[0], floor) == after(&w[1], floor))
+            && commits.windows(2).all(|w| w[0] == w[1])
+            && machines.windows(2).all(|w| w[0] == w[1]);
         if !ok {
             let replicas: Vec<_> = up
                 .iter()
@@ -1191,7 +1186,7 @@ impl Sim {
                     recovering: n.recovering(),
                 })
                 .collect();
-            return Err(Failure::NoConvergence {
+            self.watch.check.fail(Failure::NoConvergence {
                 up: up.len(),
                 total: self.replicas.len(),
                 leaders,
@@ -1204,10 +1199,10 @@ impl Sim {
                     replicas,
                 }),
             });
+            return;
         }
-        self.report.committed = commits[0];
-        self.report.reconfigs = self.check.configs.len() as u64 - 1;
-        Ok(())
+        self.watch.report.committed = commits[0];
+        self.watch.report.reconfigs = self.watch.check.configs.len() as u64 - 1;
     }
 }
 
@@ -1218,4 +1213,68 @@ enum Op {
     AddVoter,
     RemoveVoter,
     RemoveLearner,
+}
+
+fn newest_leader(replicas: &mut [Replica]) -> Option<(usize, &Node, &mut Track)> {
+    replicas
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, replica)| match replica {
+            Replica {
+                node: Some(node),
+                track,
+                ..
+            } if node.role() == NodeState::Leader => Some((i, &*node, track)),
+            _ => None,
+        })
+        .max_by_key(|(_, node, _)| node.term())
+}
+
+impl Watch {
+    fn restore(&mut self, id: NodeId, track: &mut Track, snapshot: &Snapshot) {
+        track.digest = self.check.restored(id, snapshot);
+        track.applied = snapshot.index;
+        self.report.restores += 1;
+    }
+
+    fn take_snapshot(&mut self, node: &Node, track: &Track) -> Result<(), RaftError> {
+        if track.applied > node.snapshot_index() {
+            node.compact(track.applied, track.digest.to_le_bytes().to_vec())?;
+            self.report.snapshots += 1;
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, node: &Node, track: &mut Track) {
+        let (id, term, commit) = (node.id(), node.term(), node.commit_index());
+        let view = || (node.snapshot_index(), node.log_snapshot().1);
+        if node.role() == NodeState::Leader && self.check.leader(id, term, &view) {
+            self.report.elections += 1;
+            self.report.handovers += u64::from(self.transfer.take() == Some(id));
+        }
+        if commit > track.seen_commit {
+            // A snapshot's entries are absent from the remaining log.
+            let log = view();
+            let from = track.seen_commit.max(log.0);
+            self.check
+                .commit(id, term, &log.1[(from - log.0) as usize..(commit - log.0) as usize]);
+            track.seen_commit = commit;
+        }
+        if !node.config_pending() {
+            self.check.config_at(id, commit, &node.voters());
+        }
+        if track.damaged && !node.recovering() {
+            track.damaged = false;
+            self.report.recoveries += 1;
+        }
+    }
+
+    fn answered(&mut self, i: usize, track: &Track, read: &ReadState) {
+        self.check
+            .answered(i as NodeId + 1, self.reads.remove(&(i, read.id)), track.applied, read);
+        match read.index {
+            Some(_) => self.report.reads_served += 1,
+            None => self.report.reads_failed += 1,
+        }
+    }
 }
