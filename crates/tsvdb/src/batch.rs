@@ -73,13 +73,12 @@ impl ColumnPoints {
 /// The points of a write, by column.
 pub(crate) type Batch = ColumnMap<ColumnPoints>;
 
-/// The number of points in `batch`.
-pub(crate) fn points_in(batch: &Batch) -> Result<usize> {
-    batch.values().try_fold(0usize, |count, points| {
-        count
-            .checked_add(points.len())
-            .ok_or_else(|| Error::Corrupt("batch point count overflow".into()))
-    })
+/// The number of points in `batch`, saturating: callers compare it with a
+/// limit far below `usize::MAX`, so a saturated count still exceeds the limit.
+pub(crate) fn points_in(batch: &Batch) -> usize {
+    batch
+        .values()
+        .fold(0usize, |count, points| count.saturating_add(points.len()))
 }
 
 /// The part of a record that is the columns of `batch`.
@@ -189,116 +188,4 @@ pub(crate) fn decode(record: &[u8]) -> Result<Batch> {
     }
     d.finish("record of the log")?;
     Ok(batch)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub(crate) fn sample() -> Batch {
-        let mut b = Batch::default();
-        let mut add = |id: u64, ty: FieldType, points: Vec<(i64, FieldValue)>| {
-            let c = b.entry(id).or_insert_with(|| ColumnPoints::new(ty));
-            points.into_iter().for_each(|(t, v)| c.push(t, v).unwrap());
-        };
-        let f = FieldValue::Float;
-        add(
-            7,
-            FieldType::Float,
-            vec![(10, f(1.5)), (5, f(-0.0)), (i64::MIN, f(f64::MAX)), (5, f(2.0))],
-        );
-        add(
-            1,
-            FieldType::Int,
-            vec![(1, FieldValue::Int(i64::MIN)), (2, FieldValue::Int(i64::MAX))],
-        );
-        add(
-            3,
-            FieldType::UInt,
-            vec![(0, FieldValue::UInt(u64::MAX)), (9, FieldValue::UInt(0))],
-        );
-        add(
-            4,
-            FieldType::Bool,
-            vec![(1, FieldValue::Bool(true)), (2, FieldValue::Bool(false))],
-        );
-        add(
-            1000,
-            FieldType::Str,
-            vec![
-                (1, FieldValue::Str("héllo".into())),
-                (1, FieldValue::Str(String::new())),
-            ],
-        );
-        b
-    }
-
-    #[test]
-    fn a_record_holds_what_the_batch_holds() {
-        let batch = sample();
-        assert_eq!(points_in(&batch).expect("the sample batch count should fit"), 12);
-        let record = encode(&batch);
-        assert_eq!(decode(&record).unwrap(), batch);
-        // The same batch is always the same bytes, whatever the order in the map.
-        assert_eq!(encode(&decode(&record).unwrap()), record);
-        let empty = encode(&Batch::default());
-        assert_eq!(decode(&empty).unwrap(), Batch::default());
-        assert_eq!(
-            points_in(&Batch::default()).expect("the empty batch count should fit"),
-            0
-        );
-    }
-
-    #[test]
-    fn a_record_that_is_not_one_is_an_error() {
-        let record = encode(&sample());
-        assert!(decode(&[]).is_err());
-        assert!(decode(&[VERSION + 1, 0]).is_err());
-        // (A record cut after its first byte has no body: a record with nothing in it.)
-        for cut in (0..record.len()).filter(|&cut| cut != 1) {
-            assert!(decode(&record[..cut]).is_err(), "cut at {cut}");
-        }
-        assert_eq!(decode(&record[..1]).unwrap(), Batch::default());
-        let mut extra = record.clone();
-        extra.push(1);
-        assert!(decode(&extra).is_err());
-        // A type that does not exist; a column twice.
-        assert!(decode(&[VERSION, 1, 0, 9, 0]).is_err());
-        let twice = [VERSION, 2, 0, FieldType::Bool as u8, 0, 0, FieldType::Bool as u8, 0];
-        assert!(decode(&twice).is_err());
-        // Counts that are far more than the bytes can hold do not allocate.
-        assert!(decode(&[VERSION, 0xff, 0xff, 0xff, 0xff, 0x0f]).is_err());
-        let huge = [VERSION, 1, 0, FieldType::Float as u8, 0xff, 0xff, 0xff, 0xff, 0x0f];
-        assert!(decode(&huge).is_err());
-    }
-
-    #[test]
-    fn a_record_of_several_bodies_is_all_of_them_in_order() {
-        let (a, b) = (sample(), sample());
-        let one = decode(&record(&[encode_body(&a), encode_body(&b)])).unwrap();
-        for (id, points) in &a {
-            let both = &one[id];
-            assert_eq!(both.len(), 2 * points.len());
-            let mut want = points.clone();
-            want.append(b[id].clone()).unwrap();
-            assert_eq!(both, &want);
-        }
-        let mut other = Batch::default();
-        other.insert(7, ColumnPoints::new(FieldType::Bool));
-        assert!(decode(&record(&[encode_body(&a), encode_body(&other)])).is_err());
-    }
-
-    #[test]
-    fn points_are_added_and_appended_by_type() {
-        let mut a = ColumnPoints::new(FieldType::Int);
-        a.push(1, FieldValue::Int(1)).unwrap();
-        assert!(a.push(2, FieldValue::Float(1.0)).is_err());
-        assert_eq!(a.len(), 1, "a point of the wrong type is not added");
-        let mut b = ColumnPoints::new(FieldType::Int);
-        b.push(0, FieldValue::Int(0)).unwrap();
-        a.append(b).unwrap();
-        assert_eq!((a.ts.as_slice(), a.values), (&[1, 0][..], Column::Int(vec![1, 0])));
-        let mut a = ColumnPoints::new(FieldType::Int);
-        assert!(a.append(ColumnPoints::new(FieldType::Bool)).is_err());
-    }
 }

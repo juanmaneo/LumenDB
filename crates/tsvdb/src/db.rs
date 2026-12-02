@@ -468,9 +468,7 @@ impl State {
         };
         let mut buffered = self.buffered;
         for batch in &staged {
-            buffered = buffered
-                .checked_add(batch::points_in(batch)?)
-                .ok_or_else(|| corrupt("buffer count overflow"))?;
+            buffered = buffered.saturating_add(batch::points_in(batch));
             for (&col, points) in batch {
                 if points.ts.len() != points.values.len() {
                     return Err(corrupt("buffer timestamps and values differ in length"));

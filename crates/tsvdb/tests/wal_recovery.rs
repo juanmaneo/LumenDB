@@ -136,6 +136,7 @@ fn malformed_wal_records_fail_at_the_database_boundary() {
         vec![1, 1, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f],
         vec![1, 1, 99, 3, 0],
         vec![1, 1, 0, 0, 0],
+        vec![1, 1, 0, 3, 2, 2, 0, 1, 0, 1],
     ] {
         assert!(open_with_record(&record).is_err(), "malformed WAL accepted: {record:?}");
     }
