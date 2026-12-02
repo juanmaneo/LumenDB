@@ -6,6 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Flashkv retains keys when flushing at the maximum sequence number and
+  rejects sequence or file-number overflow during writes and recovery.
+- Flashkv propagates filesystem metadata, directory-entry and crash-simulation
+  errors rather than hiding them. Flashkv and tsvdb retain the original typed
+  cause of sticky errors.
+
+### Changed
+
+- Flashkv tests now exercise public APIs from `tests/`; production code forbids
+  unsafe code and denies Clippy's unwrap, expect and panic lints.
+- Low-level flashkv API changes: `WriteBatch::ops()` returns an iterator;
+  `Memtable::apply()` takes a validated `SeqRange` bound to its batch;
+  `Error::Background` contains `Arc<Error>` rather than a string, and
+  `Db::background_error()` returns `Option<Arc<Error>>`.
+
 ## [0.1.0] - 2026-11-10
 
 Initial release: a pure-Rust workspace, with no dependency beyond `memmap2`

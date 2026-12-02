@@ -5,7 +5,7 @@
 //! makes flushing a straight sequential write. Readers and the single writer
 //! share it through a `RwLock` held only for the duration of one operation.
 
-use crate::batch::WriteBatch;
+use crate::batch::SeqRange;
 use crate::merge::Entry;
 use parking_lot::RwLock;
 use std::cmp::Reverse;
@@ -26,15 +26,22 @@ impl Memtable {
         Self::default()
     }
 
-    /// Insert every op of `batch`, numbering them from `seq`.
-    pub fn apply(&self, batch: &WriteBatch, seq: u64) {
+    /// Insert every operation of the batch bound to `seqs`, with its validated sequence numbers.
+    pub fn apply(&self, seqs: SeqRange<'_>) {
+        let added = seqs.batch.ops().fold(0usize, |added, (key, value)| {
+            let entry_size = key
+                .len()
+                .saturating_add(value.map_or(0, <[u8]>::len))
+                .saturating_add(32);
+            added.saturating_add(entry_size)
+        });
+
         let mut map = self.map.write();
-        let mut added = 0;
-        for (i, (k, v)) in batch.ops().into_iter().enumerate() {
-            added += k.len() + v.map_or(0, <[u8]>::len) + 32;
-            map.insert((k.to_vec(), Reverse(seq + i as u64)), v.map(<[u8]>::to_vec));
+        let estimated_size = self.size.load(Ordering::Relaxed).saturating_add(added);
+        for ((key, value), seq) in seqs.batch.ops().zip(seqs.iter()) {
+            map.insert((key.to_vec(), Reverse(seq)), value.map(<[u8]>::to_vec));
         }
-        self.size.fetch_add(added, Ordering::Relaxed);
+        self.size.store(estimated_size, Ordering::Relaxed);
     }
 
     /// Newest version of `key` with `seq <= snap`: `(seq, value)`; a `None`
@@ -70,36 +77,5 @@ impl Memtable {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions_and_snapshots() {
-        let m = Memtable::new();
-        assert!(m.is_empty());
-        let mut b = WriteBatch::new();
-        b.put(b"a", b"1").put(b"b", b"2");
-        m.apply(&b, 1);
-        let mut b = WriteBatch::new();
-        b.put(b"a", b"3").delete(b"b");
-        m.apply(&b, 3);
-        assert_eq!(m.len(), 4);
-        assert!(m.approximate_size() > 0);
-        assert_eq!(m.get(b"a", 10), Some((3, Some(b"3".to_vec()))));
-        assert_eq!(m.get(b"a", 2), Some((1, Some(b"1".to_vec()))));
-        assert_eq!(m.get(b"a", 0), None);
-        assert_eq!(m.get(b"b", 10), Some((4, None)));
-        assert_eq!(m.get(b"c", 10), None);
-        assert_eq!(m.get(b"0", 10), None);
-        let all = m.entries(b"", None);
-        assert_eq!(all.len(), 4);
-        assert_eq!((all[0].key.as_slice(), all[0].seq), (&b"a"[..], 3));
-        let only_a = m.entries(b"a", Some(b"b"));
-        assert_eq!(only_a.len(), 2);
-        assert!(m.entries(b"c", None).is_empty());
     }
 }

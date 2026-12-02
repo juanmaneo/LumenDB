@@ -56,33 +56,3 @@ pub fn may_contain(filter: &[u8], h: u64) -> bool {
     }
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_false_negatives_and_few_false_positives() {
-        let keys: Vec<Vec<u8>> = (0..10_000u32).map(|i| format!("key{i}").into_bytes()).collect();
-        let hashes: Vec<u64> = keys.iter().map(|k| hash(k)).collect();
-        let f = build(&hashes, 10);
-        assert!(hashes.iter().all(|&h| may_contain(&f, h)));
-        let fp = (0..10_000u32)
-            .filter(|i| may_contain(&f, hash(format!("other{i}").as_bytes())))
-            .count();
-        assert!(fp < 300, "false positives: {fp}");
-    }
-
-    #[test]
-    fn tiny_and_malformed_filters() {
-        let f = build(&[], 10);
-        assert_eq!(f.len(), 9);
-        assert!(!may_contain(&f, hash(b"x")));
-        assert!(may_contain(&[], 1));
-        assert!(may_contain(&[3], 1));
-        assert!(may_contain(&[0xff, 0], 1));
-        assert!(may_contain(&[0xff, 31], 1));
-        assert_eq!(build(&[1], 1)[8], 1);
-        assert_ne!(hash(b"a"), hash(b"b"));
-    }
-}

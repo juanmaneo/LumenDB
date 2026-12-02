@@ -18,21 +18,21 @@
 //! the write or background path is sticky (`Error::Background`): the engine
 //! stops accepting writes instead of risking an inconsistent log.
 
-use crate::batch::WriteBatch;
+use crate::batch::{SeqRange, WriteBatch};
 use crate::env::{Env, LockGuard, OsEnv};
 use crate::error::{Error, Result};
 use crate::log::{self, LogWriter};
-use crate::manifest::{self, file_name, parse_file_name, FileKind, Manifest};
+use crate::manifest::{self, FileKind, Manifest, file_name, parse_file_name};
 use crate::memtable::Memtable;
 use crate::merge::{Entry, GcFilter, Merge, Source, Visible};
 use crate::sstable::{Table, TableBuilder, TableOptions};
 use crate::txn::Transaction;
-use crate::version::{Compaction, FileMeta, LevelOptions, Version, VersionEdit, NUM_LEVELS};
+use crate::version::{Compaction, FileMeta, LevelOptions, NUM_LEVELS, Version, VersionEdit};
 use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread::JoinHandle;
 
 #[derive(Clone)]
@@ -148,7 +148,7 @@ struct Inner {
     next_file: AtomicU64,
     last_seq: AtomicU64,
     snapshots: Arc<Mutex<BTreeMap<u64, usize>>>,
-    bg_error: Mutex<Option<String>>,
+    bg_error: Mutex<Option<Arc<Error>>>,
     signal: Mutex<Signal>,
     cv: Condvar,
     flushes: AtomicU64,
@@ -179,15 +179,15 @@ impl Inner {
         self.dir.join(file_name(kind, number))
     }
 
-    /// Record a sticky error and hand it back.
+    /// Record the first failure as sticky and return it as `Error::Background`.
     fn fail(&self, e: Error) -> Error {
-        self.bg_error.lock().get_or_insert_with(|| e.to_string());
-        e
+        let mut sticky = self.bg_error.lock();
+        Error::Background(sticky.get_or_insert_with(|| Arc::new(e)).clone())
     }
 
     fn check_bg(&self) -> Result<()> {
         match &*self.bg_error.lock() {
-            Some(m) => Err(Error::Background(m.clone())),
+            Some(e) => Err(Error::Background(e.clone())),
             None => Ok(()),
         }
     }
@@ -219,13 +219,19 @@ impl Inner {
         if batch.is_empty() {
             return Ok(());
         }
-        let seq = self.last_seq.load(SeqCst) + 1;
-        if let Err(e) = wal.add(&batch.encode(seq), self.opts.sync) {
+        let first = self
+            .last_seq
+            .load(SeqCst)
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidInput("sequence number exhausted".into()))?;
+        let seqs = SeqRange::for_batch(first, batch)
+            .ok_or_else(|| Error::InvalidInput("batch sequence range overflows u64".into()))?;
+        if let Err(e) = wal.add(&batch.encode(first), self.opts.sync) {
             return Err(self.fail(e));
         }
         let mem = self.state.lock().mem.clone();
-        mem.apply(batch, seq);
-        self.last_seq.store(seq + batch.len() as u64 - 1, SeqCst);
+        mem.apply(seqs);
+        self.last_seq.store(seqs.last(), SeqCst);
         if mem.approximate_size() >= self.opts.write_buffer_size {
             // The write itself is durable; a failed rotation only poisons
             // later writes.
@@ -262,9 +268,10 @@ impl Inner {
     /// Flush the immutable memtable, then compact until no level is over
     /// budget. Failures are sticky.
     fn run_work(&self) -> Result<()> {
-        self.check_bg()?;
-        let mut work = self.work.lock();
-        self.do_work(&mut work).map_err(|e| self.fail(e))
+        self.check_bg().and_then(|()| {
+            let mut work = self.work.lock();
+            self.do_work(&mut work).map_err(|e| self.fail(e))
+        })
     }
 
     fn do_work(&self, work: &mut Work) -> Result<()> {
@@ -361,6 +368,7 @@ impl Inner {
         };
         let fresh = Manifest::create(self.env.as_ref(), &self.dir, number, &snapshot)?;
         let old = std::mem::replace(&mut work.manifest, fresh);
+        // Best-effort: a manifest that survives is ignored by recovery and removed then.
         let _ = self.env.remove(&self.path(FileKind::Manifest, old.number()));
         Ok(())
     }
@@ -368,7 +376,7 @@ impl Inner {
     fn flush_imm(&self, work: &mut Work) -> Result<()> {
         let (imm, imm_logs, log_number) = {
             let s = self.state.lock();
-            (s.imm.clone(), s.imm_logs.clone(), s.mem_logs[0])
+            (s.imm.clone(), s.imm_logs.clone(), s.mem_logs.first().copied())
         };
         let Some(imm) = imm else {
             return Ok(());
@@ -376,14 +384,16 @@ impl Inner {
         let mut src = imm.entries(&[], None).into_iter().map(Ok);
         let mut filter = GcFilter::new(self.smallest_snapshot(), false);
         let files = self.build_tables(&mut src, &mut filter, false)?;
+        // `None` keeps the current log number, which only makes recovery replay more WALs; it is never unsafe.
         let edit = VersionEdit {
-            log_number: Some(log_number),
+            log_number,
             last_seq: Some(self.last_seq.load(SeqCst)),
             added: files.into_iter().map(|f| (0, f)).collect(),
             ..Default::default()
         };
         self.install(work, edit, true)?;
         for n in imm_logs {
+            // Best-effort: a WAL that survives is no longer referenced, so recovery deletes it.
             let _ = self.env.remove(&self.path(FileKind::Log, n));
         }
         self.flushes.fetch_add(1, SeqCst);
@@ -411,6 +421,7 @@ impl Inner {
         edit.added.extend(files.into_iter().map(|f| (out_level, f)));
         self.install(work, edit, false)?;
         for f in all {
+            // Best-effort: an input table that survives is no longer in the version, so recovery deletes it.
             let _ = self.env.remove(&self.path(FileKind::Table, f.meta.number));
         }
         self.compactions.fetch_add(1, SeqCst);
@@ -430,7 +441,8 @@ fn background_loop(inner: Arc<Inner>) {
             }
             s.pending = false;
         }
-        let _ = inner.run_work(); // errors are sticky and reported to writers
+        // Errors are sticky (stored in `bg_error`) and returned to every later writer, so nothing is lost here.
+        let _ = inner.run_work();
     }
 }
 
@@ -459,8 +471,12 @@ impl Db {
         let owned: Vec<(FileKind, u64)> = names.iter().filter_map(|n| parse_file_name(n)).collect();
         let mut next_file = owned
             .iter()
-            .map(|f| f.1 + 1)
-            .fold(state.next_file.unwrap_or(1), u64::max);
+            .try_fold(state.next_file.unwrap_or(1), |next, (_, number)| {
+                let after = number
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corruption("database file number exhausted"))?;
+                Ok::<u64, Error>(next.max(after))
+            })?;
         let mut logs: Vec<u64> = owned
             .iter()
             .filter(|(k, n)| *k == FileKind::Log && *n >= log_number)
@@ -475,32 +491,43 @@ impl Db {
             let data = env.read_all(&dir.join(&name))?;
             for rec in log::parse_checked(&data, &name)? {
                 let (seq, batch) = WriteBatch::decode(rec)?;
-                mem.apply(&batch, seq);
-                last_seq = last_seq.max((seq + batch.len() as u64).saturating_sub(1));
+                let seqs = SeqRange::for_batch(seq, &batch)
+                    .ok_or_else(|| Error::corruption("write batch sequence range overflows u64"))?;
+                mem.apply(seqs);
+                if !batch.is_empty() {
+                    last_seq = last_seq.max(seqs.last());
+                }
             }
         }
         let wal_number = next_file;
-        let manifest_number = next_file + 1;
-        next_file += 2;
+        // The new WAL is newer than every surviving one, so it is the oldest only when none survive.
+        let oldest_log = logs.first().copied().unwrap_or(wal_number);
+        let manifest_number = wal_number
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("database file number exhausted"))?;
+        next_file = manifest_number
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption("database file number exhausted"))?;
         let wal = LogWriter::new(env.create(&dir.join(file_name(FileKind::Log, wal_number)))?);
         logs.push(wal_number);
         let snapshot = VersionEdit {
-            log_number: Some(logs[0]),
+            log_number: Some(oldest_log),
             next_file: Some(next_file),
             last_seq: Some(last_seq),
             ..version.snapshot_edit()
         };
         let manifest = Manifest::create(env.as_ref(), dir, manifest_number, &snapshot)?;
-        // Collect garbage left by crashes and failed operations.
+
         let live: Vec<u64> = snapshot.added.iter().map(|a| a.1.number).collect();
         for (kind, n) in owned {
             let dead = match kind {
-                FileKind::Log => n < logs[0],
+                FileKind::Log => n < oldest_log,
                 FileKind::Table => !live.contains(&n),
                 FileKind::Manifest => n != manifest_number,
                 FileKind::Temp => true,
             };
             if dead {
+                // Best-effort: an unreferenced file that survives is retried at the next open.
                 let _ = env.remove(&dir.join(file_name(kind, n)));
             }
         }
@@ -561,13 +588,13 @@ impl Db {
     pub(crate) fn commit(&self, read_seq: u64, reads: &[Vec<u8>], batch: &WriteBatch) -> Result<()> {
         let mut wal = self.inner.writer.lock();
         for k in reads {
-            if let Some((seq, _)) = self.inner.lookup(k, u64::MAX)? {
-                if seq > read_seq {
-                    return Err(Error::Conflict(format!(
-                        "key {:?} changed at seq {seq} after read at {read_seq}",
-                        String::from_utf8_lossy(k)
-                    )));
-                }
+            if let Some((seq, _)) = self.inner.lookup(k, u64::MAX)?
+                && seq > read_seq
+            {
+                return Err(Error::Conflict(format!(
+                    "key {:?} changed at seq {seq} after read at {read_seq}",
+                    String::from_utf8_lossy(k)
+                )));
             }
         }
         self.inner.write_locked(&mut wal, batch)
@@ -662,7 +689,7 @@ impl Db {
     }
 
     /// The sticky background error, if any.
-    pub fn background_error(&self) -> Option<String> {
+    pub fn background_error(&self) -> Option<Arc<Error>> {
         self.inner.bg_error.lock().clone()
     }
 
@@ -678,430 +705,8 @@ impl Drop for Db {
         self.inner.signal.lock().shutdown = true;
         self.inner.cv.notify_all();
         if let Some(h) = self.bg.take() {
+            // Best-effort shutdown: Drop cannot return a worker panic, but must still join it.
             let _ = h.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::env::tests::tmpdir;
-    use crate::env::FaultEnv;
-    use std::time::{Duration, Instant};
-
-    fn small(env: Arc<dyn Env>) -> DbOptions {
-        DbOptions {
-            env,
-            write_buffer_size: 4 << 10,
-            target_file_size: 8 << 10,
-            table: TableOptions {
-                block_size: 512,
-                ..TableOptions::default()
-            },
-            levels: LevelOptions {
-                l0_trigger: 2,
-                base_bytes: 16 << 10,
-                multiplier: 4,
-            },
-            background: false,
-            sync: false,
-            ..DbOptions::default()
-        }
-    }
-
-    fn key(i: u32) -> Vec<u8> {
-        format!("key{i:08}").into_bytes()
-    }
-
-    fn val(i: u32, round: u32) -> Vec<u8> {
-        format!("value-{i}-{round}-{}", "p".repeat((i % 40) as usize)).into_bytes()
-    }
-
-    fn fill(db: &Db, n: u32, round: u32) {
-        for i in 0..n {
-            db.put(&key(i), &val(i, round)).unwrap();
-        }
-    }
-
-    #[test]
-    fn put_get_delete_and_scans() {
-        let d = tmpdir("db-basic");
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        assert_eq!(db.get(b"missing").unwrap(), None);
-        db.put(b"a", b"1").unwrap();
-        db.put(b"b", b"2").unwrap();
-        db.put(b"ba", b"3").unwrap();
-        db.delete(b"a").unwrap();
-        db.write(&WriteBatch::new()).unwrap();
-        assert_eq!(db.get(b"a").unwrap(), None);
-        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
-        assert_eq!(db.scan_prefix(b"b").unwrap().len(), 2);
-        assert_eq!(db.scan(b"", None).unwrap().len(), 2);
-        assert_eq!(db.scan(b"b", Some(b"ba")).unwrap().len(), 1);
-        assert_eq!(db.scan_prefix(&[0xff]).unwrap().len(), 0);
-        assert_eq!(db.stats().last_sequence, 4);
-        db.sync().unwrap();
-        db.close().unwrap();
-    }
-
-    #[test]
-    fn prefix_successor_cases() {
-        assert_eq!(prefix_successor(b"ab"), Some(b"ac".to_vec()));
-        assert_eq!(prefix_successor(&[1, 0xff]), Some(vec![2]));
-        assert_eq!(prefix_successor(&[0xff, 0xff]), None);
-        assert_eq!(prefix_successor(b""), None);
-    }
-
-    #[test]
-    fn flush_compact_and_reopen() {
-        let d = tmpdir("db-compact");
-        let opts = small(Arc::new(OsEnv));
-        let db = Db::open(&d, opts.clone()).unwrap();
-        for round in 0..4 {
-            fill(&db, 1500, round);
-        }
-        for i in (0..1500).step_by(3) {
-            db.delete(&key(i)).unwrap();
-        }
-        db.flush().unwrap();
-        db.flush().unwrap(); // nothing to do
-        let st = db.stats();
-        assert!(st.flushes > 5 && st.compactions > 0, "{st:?}");
-        assert!(st.files_per_level[1..].iter().sum::<usize>() > 0);
-        let check = |db: &Db, extra: usize| {
-            for i in 0..1500 {
-                let want = (i % 3 != 0).then(|| val(i, 3));
-                assert_eq!(db.get(&key(i)).unwrap(), want, "key {i}");
-            }
-            assert_eq!(db.scan(b"", None).unwrap().len(), 1000 + extra);
-        };
-        check(&db, 0);
-        drop(db);
-        let db = Db::open(&d, opts.clone()).unwrap();
-        check(&db, 0);
-        assert!(db.num_files() > 0);
-        db.close().unwrap();
-        // not-yet-flushed data comes back from the WAL
-        let db = Db::open(&d, opts.clone()).unwrap();
-        db.put(b"wal-only", b"x").unwrap();
-        db.close().unwrap();
-        let db = Db::open(&d, opts).unwrap();
-        assert_eq!(db.get(b"wal-only").unwrap(), Some(b"x".to_vec()));
-        check(&db, 1);
-    }
-
-    #[test]
-    fn snapshots_survive_compaction() {
-        let d = tmpdir("db-snap");
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        fill(&db, 500, 0);
-        let s0 = db.snapshot();
-        let s0b = db.snapshot();
-        assert_eq!(s0.sequence(), 500);
-        for round in 1..5 {
-            fill(&db, 500, round);
-        }
-        db.delete(&key(7)).unwrap();
-        db.flush().unwrap();
-        assert_eq!(db.stats().live_snapshots, 2);
-        assert_eq!(db.get_at(&key(7), &s0).unwrap(), Some(val(7, 0)));
-        assert_eq!(db.get(&key(7)).unwrap(), None);
-        assert_eq!(db.iter_at(&s0, b"", None).count(), 500);
-        assert_eq!(db.iter(b"", None).count(), 499);
-        drop(s0b);
-        drop(s0);
-        assert_eq!(db.stats().live_snapshots, 0);
-        // compaction may now drop the old versions
-        fill(&db, 500, 9);
-        db.flush().unwrap();
-        assert_eq!(db.get(&key(1)).unwrap(), Some(val(1, 9)));
-    }
-
-    #[test]
-    fn open_errors_and_lock() {
-        let d = tmpdir("db-open");
-        let opts = DbOptions {
-            create_if_missing: false,
-            ..small(Arc::new(OsEnv))
-        };
-        assert!(Db::open(&d, opts.clone())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("no database"));
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        assert!(Db::open(&d, small(Arc::new(OsEnv))).is_err()); // locked
-        drop(db);
-        Db::open(&d, opts).unwrap();
-        // corrupt batch inside a valid WAL record is an error, not data loss
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        db.put(b"k", b"v").unwrap();
-        drop(db);
-        let wal = std::fs::read_dir(&d)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "log"))
-            .max()
-            .unwrap();
-        let acked = std::fs::read(&wal).unwrap();
-        let mut bytes = Vec::new();
-        log::frame(&mut bytes, &[1, 2, 3]);
-        std::fs::write(&wal, bytes).unwrap();
-        assert!(Db::open(&d, small(Arc::new(OsEnv))).is_err());
-        // a flipped bit in an acknowledged write fails the open instead of
-        // silently dropping that write and every later one
-        let mut flipped = acked.clone();
-        flipped[log::HEADER + 2] ^= 1;
-        std::fs::write(&wal, flipped).unwrap();
-        let e = Db::open(&d, small(Arc::new(OsEnv))).err().unwrap().to_string();
-        assert!(e.contains("damaged record at offset 0"), "{e}");
-        // a torn tail after it is still dropped
-        let mut torn = acked;
-        torn.extend_from_slice(&[9, 9, 9]);
-        std::fs::write(&wal, torn).unwrap();
-        drop(Db::open(&d, small(Arc::new(OsEnv))).unwrap());
-        std::fs::remove_file(&wal).unwrap();
-        // stray temp files are collected; a missing table is an error
-        std::fs::write(d.join(file_name(FileKind::Temp, 999)), b"").unwrap();
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        assert!(!d.join(file_name(FileKind::Temp, 999)).exists());
-        db.put(b"k", b"v").unwrap();
-        db.flush().unwrap();
-        drop(db);
-        let sst = std::fs::read_dir(&d)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "sst"))
-            .unwrap();
-        std::fs::remove_file(sst).unwrap();
-        assert!(Db::open(&d, small(Arc::new(OsEnv))).is_err());
-    }
-
-    #[test]
-    fn transactions_detect_conflicts() {
-        let d = tmpdir("db-txn");
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        db.put(b"x", b"0").unwrap();
-        let mut t = db.begin_transaction();
-        assert_eq!(t.get(b"x").unwrap(), Some(b"0".to_vec()));
-        db.put(b"x", b"1").unwrap();
-        t.put(b"y", b"1");
-        assert!(t.commit().unwrap_err().to_string().contains("conflict"));
-        let mut t = db.begin_transaction();
-        assert_eq!(t.get(b"nope").unwrap(), None);
-        t.put(b"x", b"2");
-        t.commit().unwrap();
-        assert_eq!(db.get(b"x").unwrap(), Some(b"2".to_vec()));
-    }
-
-    #[test]
-    fn background_thread_flushes_and_compacts() {
-        let d = tmpdir("db-bg");
-        let opts = DbOptions {
-            background: true,
-            ..small(Arc::new(OsEnv))
-        };
-        let db = Db::open(&d, opts.clone()).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        for round in 0..3 {
-            fill(&db, 1000, round);
-        }
-        db.flush().unwrap();
-        assert!(db.stats().compactions > 0);
-        for i in 0..1000 {
-            assert_eq!(db.get(&key(i)).unwrap(), Some(val(i, 2)));
-        }
-        db.close().unwrap();
-        let db = Db::open(&d, opts).unwrap();
-        assert_eq!(db.scan(b"", None).unwrap().len(), 1000);
-    }
-
-    #[test]
-    fn reads_see_immutable_memtable() {
-        let d = tmpdir("db-imm");
-        let opts = DbOptions {
-            background: true,
-            ..small(Arc::new(OsEnv))
-        };
-        let db = Db::open(&d, opts).unwrap();
-        db.put(b"k", b"v").unwrap();
-        // freeze the memtable by hand, without letting the flush run
-        {
-            let _work = db.inner.work.lock();
-            let mut wal = db.inner.writer.lock();
-            db.inner.rotate(&mut wal).unwrap();
-            assert!(db.inner.state.lock().imm.is_some());
-            assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
-            assert_eq!(db.get(b"other").unwrap(), None);
-            assert_eq!(db.scan(b"", None).unwrap().len(), 1);
-        }
-        db.flush().unwrap();
-        assert!(db.inner.state.lock().imm.is_none());
-    }
-
-    #[test]
-    fn write_stall_flushes_pending_memtable() {
-        let d = tmpdir("db-stall");
-        let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-        db.put(b"k", b"v").unwrap();
-        // leave an immutable memtable behind as a busy background would
-        {
-            let mut s = db.inner.state.lock();
-            let mem = std::mem::replace(&mut s.mem, Arc::new(Memtable::new()));
-            s.imm = Some(mem);
-        }
-        fill(&db, 200, 0); // overflows the buffer: rotate must flush imm first
-        assert!(db.stats().flushes >= 2);
-        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
-    }
-
-    #[test]
-    fn failed_stall_flush_poisons_later_writes() {
-        let d = tmpdir("db-stall-fail");
-        let env = FaultEnv::new(Arc::new(OsEnv));
-        let opts = DbOptions {
-            write_buffer_size: 1,
-            ..small(Arc::new(env.clone()))
-        };
-        let db = Db::open(&d, opts).unwrap();
-        {
-            let mut s = db.inner.state.lock();
-            let mem = std::mem::replace(&mut s.mem, Arc::new(Memtable::new()));
-            mem.apply(WriteBatch::new().put(b"old", b"x"), 1);
-            s.imm = Some(mem);
-        }
-        env.fail_after(1); // the WAL append succeeds, the stalled flush fails
-        db.put(b"k", b"v").unwrap();
-        assert!(db.put(b"k2", b"v").is_err());
-        assert!(db.inner.run_work().is_err());
-    }
-
-    #[test]
-    fn manifest_rolls_over() {
-        let d = tmpdir("db-manifest-roll");
-        let opts = DbOptions {
-            max_manifest_size: 1,
-            ..small(Arc::new(OsEnv))
-        };
-        let db = Db::open(&d, opts.clone()).unwrap();
-        fill(&db, 1000, 0);
-        db.flush().unwrap();
-        drop(db);
-        let manifests = std::fs::read_dir(&d)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("MANIFEST"))
-            .count();
-        assert_eq!(manifests, 1);
-        let db = Db::open(&d, opts).unwrap();
-        assert_eq!(db.scan(b"", None).unwrap().len(), 1000);
-    }
-
-    /// Run a workload against an env that fails at operation `n`; returns
-    /// whether the workload completed and the keys acknowledged as written.
-    fn faulty_run(d: &Path, env: &FaultEnv, n: u64, max_manifest_size: u64) -> (bool, u32) {
-        let opts = DbOptions {
-            sync: true,
-            max_manifest_size,
-            target_file_size: 2 << 10,
-            ..small(Arc::new(env.clone()))
-        };
-        env.fail_after(n);
-        let mut acked = 0;
-        let ok = (|| -> Result<()> {
-            let db = Db::open(d, opts.clone())?;
-            for i in 0..100 {
-                db.put(&key(i), &val(i, 0))?;
-                acked = i + 1;
-            }
-            drop(db);
-            let db = Db::open(d, opts)?; // recovery runs under faults too
-            for i in 100..200 {
-                db.put(&key(i), &val(i, 0))?;
-                acked = i + 1;
-            }
-            let mut it = db.iter(b"", None);
-            it.next().transpose()?;
-            db.get(&key(1))?;
-            let mut t = db.begin_transaction();
-            t.get(&key(5))?;
-            t.put(&key(5), &val(5, 0));
-            t.commit()?;
-            db.flush()?;
-            db.close()
-        })()
-        .is_ok();
-        (ok, acked)
-    }
-
-    #[test]
-    fn fault_injection_then_power_loss_keeps_acknowledged_writes() {
-        for max_manifest_size in [u64::MAX, 1] {
-            power_loss_sweep(max_manifest_size);
-        }
-    }
-
-    fn power_loss_sweep(max_manifest_size: u64) {
-        let d = tmpdir(&format!("db-faults-{max_manifest_size}"));
-        let mut n = 0;
-        loop {
-            let _ = std::fs::remove_dir_all(&d);
-            let env = FaultEnv::new(Arc::new(OsEnv));
-            let (ok, acked) = faulty_run(&d, &env, n, max_manifest_size);
-            env.heal();
-            env.crash().unwrap();
-            // after the crash every acknowledged (synced) write is present
-            let db = Db::open(&d, small(Arc::new(OsEnv))).unwrap();
-            for i in 0..acked {
-                assert_eq!(db.get(&key(i)).unwrap(), Some(val(i, 0)), "fault at {n}, key {i}");
-            }
-            drop(db);
-            if ok {
-                break;
-            }
-            n += 1;
-        }
-        assert!(n > 50, "only {n} fault points");
-    }
-
-    #[test]
-    fn background_failure_is_sticky() {
-        let d = tmpdir("db-bg-fail");
-        let env = FaultEnv::new(Arc::new(OsEnv));
-        let opts = DbOptions {
-            background: true,
-            ..small(Arc::new(env.clone()))
-        };
-        let db = Db::open(&d, opts).unwrap();
-        db.put(b"a", b"1").unwrap();
-        // writes succeed (WAL), then the flush on the background thread fails
-        env.fail_after(3);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut i = 0;
-        while db.background_error().is_none() && Instant::now() < deadline {
-            let _ = db.put(&key(i), &val(i, 0));
-            i += 1;
-        }
-        assert!(db.background_error().is_some());
-        assert!(db.put(b"b", b"2").unwrap_err().to_string().contains("background"));
-        assert!(db.flush().is_err());
-        env.heal();
-        assert!(db.close().is_err());
-    }
-
-    #[test]
-    fn flush_reports_rotation_failure() {
-        let d = tmpdir("db-flush-fail");
-        let env = FaultEnv::new(Arc::new(OsEnv));
-        let db = Db::open(&d, small(Arc::new(env.clone()))).unwrap();
-        db.put(b"a", b"1").unwrap();
-        env.fail_after(0);
-        assert!(db.flush().is_err());
-        assert!(db.background_error().is_some());
-        env.heal();
-        assert!(db.sync().is_ok());
     }
 }

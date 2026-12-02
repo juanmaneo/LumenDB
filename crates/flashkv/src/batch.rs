@@ -14,7 +14,7 @@ const PUT: u8 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteBatch {
     rep: Vec<u8>,
-    count: u64,
+    count: usize,
 }
 
 /// One decoded operation: `value == None` is a deletion.
@@ -42,7 +42,7 @@ impl WriteBatch {
 
     /// Number of operations.
     pub fn len(&self) -> usize {
-        self.count as usize
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -60,14 +60,25 @@ impl WriteBatch {
     }
 
     /// Operations in insertion order.
-    pub fn ops(&self) -> Vec<Op<'_>> {
-        decode_ops(&self.rep, self.count).unwrap_or_default()
+    pub fn ops(&self) -> impl Iterator<Item = Op<'_>> + '_ {
+        // The encoding is valid by construction: `put` and `delete` are the only
+        // writers. Untrusted bytes go through `decode`, which validates them.
+        let mut d = Decoder::new(&self.rep);
+        std::iter::from_fn(move || {
+            if d.is_done() {
+                return None;
+            }
+            let kind = d.u8();
+            let key = d.lp();
+            let value = (kind == PUT).then(|| d.lp());
+            Some((key, value))
+        })
     }
 
     pub(crate) fn encode(&self, seq: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.approximate_size());
         out.extend_from_slice(&seq.to_le_bytes());
-        put_uvarint64(&mut out, self.count);
+        put_uvarint64(&mut out, self.count as u64);
         out.extend_from_slice(&self.rep);
         out
     }
@@ -76,10 +87,15 @@ impl WriteBatch {
     pub(crate) fn decode(payload: &[u8]) -> Result<(u64, WriteBatch)> {
         let mut d = Decoder::new(payload);
         let seq = d.u64();
-        let count = d.varint();
+        let encoded_count = d.varint();
+        #[cfg(target_pointer_width = "64")]
+        let count = encoded_count as usize;
+        #[cfg(not(target_pointer_width = "64"))]
+        let count = usize::try_from(encoded_count)
+            .map_err(|_| Error::corruption("write batch operation count exceeds address space"))?;
         d.finish("write batch header")?;
-        let rep = &payload[payload.len() - d.remaining()..];
-        decode_ops(rep, count)?;
+        let rep = d.bytes(d.remaining());
+        validate(rep, count)?;
         Ok((
             seq,
             WriteBatch {
@@ -90,63 +106,54 @@ impl WriteBatch {
     }
 }
 
-fn decode_ops(rep: &[u8], count: u64) -> Result<Vec<Op<'_>>> {
-    let mut d = Decoder::new(rep);
-    let mut out = Vec::with_capacity(count.min(1 << 16) as usize);
-    while !d.is_done() {
-        let kind = d.u8();
-        let key = d.lp();
-        let value = (kind == PUT).then(|| d.lp());
-        if kind > PUT {
-            return Err(Error::corruption(format!("unknown batch op {kind}")));
-        }
-        out.push((key, value));
-    }
-    d.finish("write batch")?;
-    if out.len() as u64 != count {
-        return Err(Error::corruption("write batch count mismatch"));
-    }
-    Ok(out)
+/// Sequence numbers bound to an immutable batch, consecutive from `first`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeqRange<'a> {
+    pub(crate) batch: &'a WriteBatch,
+    first: u64,
+    count: u64,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_encode_decode() {
-        let mut b = WriteBatch::new();
-        assert!(b.is_empty());
-        b.put(b"k1", b"v1").delete(b"k2").put(b"", b"");
-        assert_eq!(b.len(), 3);
-        assert!(b.approximate_size() > 10);
-        let ops = b.ops();
-        assert_eq!(ops[0], (&b"k1"[..], Some(&b"v1"[..])));
-        assert_eq!(ops[1], (&b"k2"[..], None));
-        let enc = b.encode(77);
-        let (seq, back) = WriteBatch::decode(&enc).unwrap();
-        assert_eq!(seq, 77);
-        assert_eq!(back, b);
-        b.clear();
-        assert!(b.is_empty());
-        assert!(b.ops().is_empty());
+impl<'a> SeqRange<'a> {
+    /// The range for `batch` starting at `first`, or `None` if it overflows `u64`.
+    pub fn for_batch(first: u64, batch: &'a WriteBatch) -> Option<Self> {
+        // usize is at most 64 bits on every supported target, so this widening is lossless.
+        let count = batch.len() as u64;
+        first.checked_add(count.saturating_sub(1))?;
+        Some(Self { batch, first, count })
     }
 
-    #[test]
-    fn decode_rejects_corruption() {
-        assert!(WriteBatch::decode(&[1, 2, 3]).is_err());
-        let mut b = WriteBatch::new();
-        b.put(b"a", b"b");
-        let enc = b.encode(1);
-        // count mismatch
-        let mut bad = enc.clone();
-        bad[8] = 2;
-        assert!(WriteBatch::decode(&bad).unwrap_err().to_string().contains("count"));
-        // unknown op kind
-        let mut bad = enc.clone();
-        bad[9] = 7;
-        assert!(WriteBatch::decode(&bad).unwrap_err().to_string().contains("unknown"));
-        // truncated op
-        assert!(WriteBatch::decode(&enc[..enc.len() - 1]).is_err());
+    /// Last sequence number. For an empty range this is `first`, so callers
+    /// skip empty batches.
+    pub fn last(&self) -> u64 {
+        self.first + self.count.saturating_sub(1)
     }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> {
+        let first = self.first;
+        (0..self.count).map(move |i| first + i)
+    }
+}
+
+fn validate(rep: &[u8], count: usize) -> Result<()> {
+    let mut d = Decoder::new(rep);
+    let mut seen = 0usize;
+    while !d.is_done() {
+        match d.u8() {
+            PUT => {
+                d.lp();
+                d.lp();
+            }
+            DEL => {
+                d.lp();
+            }
+            kind => return Err(Error::corruption(format!("unknown batch op {kind}"))),
+        }
+        seen += 1;
+    }
+    d.finish("write batch")?;
+    if seen != count {
+        return Err(Error::corruption("write batch count mismatch"));
+    }
+    Ok(())
 }

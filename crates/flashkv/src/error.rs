@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub enum Error {
@@ -15,7 +16,8 @@ pub enum Error {
     Conflict(String),
     /// A previous write or background flush/compaction failed; the database
     /// refuses further writes until reopened (LevelDB's sticky `bg_error_`).
-    Background(String),
+    /// Holds the first failure, shared because an `io::Error` cannot be cloned.
+    Background(Arc<Error>),
 }
 
 impl Error {
@@ -31,7 +33,7 @@ impl fmt::Display for Error {
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::InvalidInput(m) => write!(f, "invalid input: {m}"),
             Error::Conflict(m) => write!(f, "transaction conflict: {m}"),
-            Error::Background(m) => write!(f, "background error: {m}"),
+            Error::Background(e) => write!(f, "background error: {e}"),
         }
     }
 }
@@ -40,6 +42,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::Background(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -52,21 +55,3 @@ impl From<io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::error::Error as _;
-
-    #[test]
-    fn display_and_source() {
-        let io: Error = io::Error::other("disk").into();
-        assert_eq!(io.to_string(), "io error: disk");
-        assert!(io.source().is_some());
-        assert_eq!(Error::corruption("c").to_string(), "corruption: c");
-        assert_eq!(Error::InvalidInput("i".into()).to_string(), "invalid input: i");
-        assert_eq!(Error::Conflict("k".into()).to_string(), "transaction conflict: k");
-        assert_eq!(Error::Background("b".into()).to_string(), "background error: b");
-        assert!(Error::Conflict("k".into()).source().is_none());
-    }
-}

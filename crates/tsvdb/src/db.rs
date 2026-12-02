@@ -154,7 +154,7 @@ pub(crate) struct State {
     wal_older: Vec<u64>,
     wal_records: usize,
     seq: u64,
-    poisoned: Option<String>,
+    poisoned: Option<Arc<flashkv::Error>>,
     flushes: u64,
     /// The statistics of the chunks of the columns that queries have read,
     /// by column, then (partition, sequence number). Whoever writes or
@@ -671,8 +671,8 @@ impl Db {
     /// Every later call fails until the database is opened again, which
     /// recovers what was acknowledged.
     fn poison(&self, st: &mut State, e: flashkv::Error) -> Error {
-        st.poisoned = Some(e.to_string());
-        Error::Kv(e)
+        let first_error = st.poisoned.get_or_insert_with(|| Arc::new(e));
+        Error::Kv(flashkv::Error::Background(Arc::clone(first_error)))
     }
 
     /// Moves the write buffer into chunks.
@@ -687,7 +687,6 @@ impl Db {
         let mut written = Vec::new();
         let partition = self.opts.partition;
         let columns: Vec<(u64, ColumnPoints)> = std::mem::take(&mut st.buffer).into_iter().collect();
-        // The chunks of the columns are made on several threads.
         let build = |(col, points): (u64, ColumnPoints)| {
             let chunk = Chunk::from_columns(points.ts, points.values);
             let runs = partition.runs(chunk.timestamps());
@@ -1139,7 +1138,6 @@ pub(crate) mod tests {
         // The budget is for the whole query: 8 rows for the first series leave 7.
         let e = db.query(&both).unwrap_err().to_string();
         assert!(e.contains("filling would make 8 rows, more than the 7 allowed"), "{e}");
-        // And a query that fills needs an aggregate and a window.
         assert!(db.query(&Query::new("cpu", "usage").fill(Fill::Prev)).is_err());
     }
 
@@ -1200,7 +1198,6 @@ pub(crate) mod tests {
         let latest = db.query(&all.clone().latest()).unwrap();
         assert_eq!(latest.len(), 3, "{latest:?}");
         assert_eq!(latest, last_of_each_series(&db, &all));
-        // The same from disk and the replayed log after a restart.
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
         assert_eq!(db.query(&all.clone().latest()).unwrap(), latest);
@@ -1208,7 +1205,6 @@ pub(crate) mod tests {
             let all = all.clone().range(start, end);
             assert_eq!(db.query(&all.clone().latest()).unwrap(), last_of_each_series(&db, &all));
         }
-        // Nothing in range, no row; and a series that has no such field has none.
         assert!(db.query(&all.clone().range(1000, 2000).latest()).unwrap().is_empty());
         assert!(db.query(&Query::new("cpu", "nope").latest()).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -1240,7 +1236,6 @@ pub(crate) mod tests {
         // A rewrite in the buffer wins the tie at ts 35; an older point does not win.
         db.write_points(&[cpu("a", 35, 9.0), cpu("a", 1, 7.0)]).unwrap();
         assert_eq!(value(&q), FieldValue::Float(9.0));
-        // A newer point in the buffer wins.
         db.write_points(&[cpu("a", 36, 5.5)]).unwrap();
         let row = &db.query(&q).unwrap()[0];
         assert_eq!((row.ts, row.value.clone()), (36, FieldValue::Float(5.5)));
@@ -1279,7 +1274,6 @@ pub(crate) mod tests {
             [9.0, 3.0, 4.0].map(FieldValue::Float)
         );
         db.close().unwrap();
-        // Reopen: chunks from disk plus the replayed WAL.
         let db = Db::open(&dir, opts()).unwrap();
         assert_eq!(db.stats().wal_records, 1);
         assert_eq!(values(&db, &q).len(), 4);
@@ -1321,7 +1315,6 @@ pub(crate) mod tests {
         db.write_lines("log msg=\"hi\" 1").unwrap();
         assert!(db.query(&Query::new("log", "msg").agg(Agg::Sum)).is_err());
         assert!(db.top(&Query::new("log", "msg").agg(Agg::Sum), 1).is_err());
-        // No timestamp: stamped with the current time.
         db.write_points(&[Point::new("now").field("v", FieldValue::Bool(true))])
             .unwrap();
         let r = db.query(&Query::new("now", "v")).unwrap();
@@ -1498,7 +1491,6 @@ pub(crate) mod tests {
         let db = Db::open(&dir, o).unwrap();
         let serial: Vec<_> = queries.iter().map(|q| db.query(q).unwrap()).collect();
         assert_eq!(threaded, serial);
-        // The first error is the one reported.
         let e = db.query(&Query::new("cpu", "usage").agg(Agg::Sum).every(1).fill(Fill::Prev));
         assert!(e.is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1600,14 +1592,12 @@ pub(crate) mod tests {
             assert_eq!(got.unwrap_err().to_string(), want.unwrap_err().to_string(), "{text:?}");
         }
         assert_eq!(fast.dump().unwrap(), slow.dump().unwrap());
-        // The same from the files: the records of the log, and then the chunks.
         fast.close().unwrap();
         let fast = Db::open(&a, opts()).unwrap();
         assert_eq!(fast.dump().unwrap(), slow.dump().unwrap(), "replayed");
         fast.flush().unwrap();
         slow.flush().unwrap();
         assert_eq!(fast.dump().unwrap(), slow.dump().unwrap(), "flushed");
-        // Without a timestamp, now.
         let before = now_ns();
         fast.write_lines("cpu,host=a usage=1,cores=1i,up=t,n=1u\n").unwrap();
         let q = Query::new("cpu", "usage").filter("host", "a").latest();
@@ -1637,13 +1627,11 @@ pub(crate) mod tests {
         db.write_points(&[cpu("a", 2, 2.0)]).unwrap();
         assert_eq!(db.stats().wal_records, 2);
         db.close().unwrap();
-        // Read back, and the new writes go to a log of their own.
         let db = Db::open(&dir, opts()).unwrap();
         assert_eq!(db.stats().wal_records, 2);
         assert_eq!(db.stats().buffered_points, 2);
         assert_eq!(logs(&dir), ["0000000000000000.tswal", "0000000000000001.tswal"]);
         db.write_points(&[cpu("a", 3, 3.0)]).unwrap();
-        // A flush puts the points in chunks, and the logs of them go.
         db.flush().unwrap();
         assert_eq!(logs(&dir), ["0000000000000002.tswal"]);
         assert_eq!(db.stats().wal_records, 0);
@@ -1771,7 +1759,6 @@ pub(crate) mod tests {
         let rows = db.query(&all).unwrap();
         assert_eq!(columns(&db), 2);
         assert_catalog_matches_store(&db);
-        // Merging chunks, then dropping partitions.
         assert!(db.compact().unwrap() > 0);
         assert_catalog_matches_store(&db);
         assert_eq!(db.query(&all).unwrap().len(), rows.len());
@@ -1780,7 +1767,6 @@ pub(crate) mod tests {
         assert_catalog_matches_store(&db);
         let dropped = db.query(&all).unwrap();
         assert_eq!(dropped.iter().map(|r| r.ts).min(), Some(20));
-        // After a restart the copies are made again, from the store.
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
         assert_eq!(columns(&db), 0);
@@ -1791,7 +1777,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_format_of_the_database_is_checked() {
-        // A new database says which format it is; reopening it is fine.
         let dir = tmpdir("format");
         let db = Db::open(&dir, opts()).unwrap();
         db.write_points(&[cpu("a", 1, 1.0)]).unwrap();
@@ -1799,7 +1784,6 @@ pub(crate) mod tests {
         assert_eq!(db.kv.get(FORMAT_KEY).unwrap(), Some(vec![FORMAT]));
         db.close().unwrap();
         assert!(Db::open(&dir, opts()).is_ok());
-        // A newer format is not understood; an older one is refused with a word.
         raw_put(&dir, FORMAT_KEY, &[FORMAT + 1]);
         let e = Db::open(&dir, opts()).err().unwrap().to_string();
         assert!(e.contains("bad format entry"), "{e}");
@@ -1884,7 +1868,6 @@ pub(crate) mod tests {
                     }
                 }
             }
-            // The latest point, too.
             for &(start, end) in &ranges {
                 let q = Query::new("cpu", field).range(start, end).latest();
                 let mut want: Vec<(String, i64, FieldValue)> = truth
@@ -1994,7 +1977,6 @@ pub(crate) mod tests {
             assert_eq!(db.query(q)?.len(), want);
             Ok(())
         };
-        // Reading everything, and reading only the newest point, both from disk.
         let all = Query::new("cpu", "usage");
         for q in [all.clone(), all.clone().latest()] {
             for n in 0.. {

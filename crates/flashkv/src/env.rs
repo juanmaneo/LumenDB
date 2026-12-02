@@ -21,8 +21,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Append-only file (WAL, SSTable under construction, manifest).
 pub trait WritableFile: Send {
@@ -94,9 +94,10 @@ impl Env for OsEnv {
         Ok(Box::new(OsWritable(f)))
     }
     fn open(&self, path: &Path) -> io::Result<Arc<dyn RandomAccessFile>> {
-        let file = File::open(path)?;
-        let len = file.metadata().map_or(0, |m| m.len());
-        Ok(Arc::new(OsRandom { file, len }))
+        File::open(path).and_then(|file| {
+            file.metadata()
+                .map(|meta| Arc::new(OsRandom { file, len: meta.len() }) as Arc<dyn RandomAccessFile>)
+        })
     }
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
         fs::read(path)
@@ -108,10 +109,9 @@ impl Env for OsEnv {
         fs::remove_file(path)
     }
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-        Ok(fs::read_dir(dir)?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect())
+        fs::read_dir(dir)?
+            .map(|entry_result| entry_result.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect()
     }
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)
@@ -121,13 +121,11 @@ impl Env for OsEnv {
     }
     fn lock(&self, path: &Path) -> io::Result<LockGuard> {
         let f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-        match f.try_lock() {
-            Ok(()) => Ok(Box::new(f)),
-            Err(e) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("{} is locked: {e}", path.display()),
-            )),
-        }
+        f.try_lock().map_err(|error| {
+            let io_error = io::Error::from(error);
+            io::Error::new(io_error.kind(), format!("{}: {io_error}", path.display()))
+        })?;
+        Ok(Box::new(f))
     }
 }
 
@@ -197,6 +195,7 @@ impl FaultEnv {
             st.synced.remove(&to);
             match prev {
                 Some(bytes) => fs::write(&to, bytes)?,
+                // Best-effort: the rename is already undone; a stale copy is removed by recovery.
                 None => {
                     let _ = fs::remove_file(&to);
                 }
@@ -204,11 +203,15 @@ impl FaultEnv {
         }
         for p in st.unsynced_creates.drain() {
             st.synced.remove(&p);
+            // Best-effort: simulating a crash, a file that cannot be removed is still unsynced.
             let _ = fs::remove_file(&p);
         }
         for (p, len) in st.synced.iter() {
-            if let Ok(f) = OpenOptions::new().write(true).open(p) {
-                f.set_len(*len)?;
+            match OpenOptions::new().write(true).open(p) {
+                Ok(f) => f.set_len(*len)?,
+                // The file was removed outside this env, so there is nothing left to truncate.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -280,7 +283,11 @@ impl Env for FaultEnv {
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.0.tick()?;
-        let prev = fs::read(to).ok();
+        let prev = match fs::read(to) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         self.0.inner.rename(from, to)?;
         let mut st = self.0.state.lock();
         if let Some(len) = st.synced.remove(from) {
@@ -317,193 +324,5 @@ impl Env for FaultEnv {
     fn lock(&self, path: &Path) -> io::Result<LockGuard> {
         self.0.tick()?;
         self.0.inner.lock(path)
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// Fresh empty directory under the system temp dir.
-    pub fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("flashkv-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn os_env_roundtrip() {
-        let d = tmpdir("env-os");
-        let e = OsEnv;
-        let p = d.join("a");
-        let mut w = e.create(&p).unwrap();
-        w.append(b"hello").unwrap();
-        w.sync().unwrap();
-        drop(w);
-        let r = e.open(&p).unwrap();
-        assert_eq!(r.len(), 5);
-        assert!(!r.is_empty());
-        let mut buf = [0u8; 3];
-        r.read_at(&mut buf, 1).unwrap();
-        assert_eq!(&buf, b"ell");
-        assert!(r.read_at(&mut buf, 4).is_err());
-        assert_eq!(e.read_all(&p).unwrap(), b"hello");
-        e.rename(&p, &d.join("b")).unwrap();
-        assert_eq!(e.list(&d).unwrap(), vec!["b".to_string()]);
-        e.sync_dir(&d).unwrap();
-        e.remove(&d.join("b")).unwrap();
-        e.create_dir_all(&d.join("x/y")).unwrap();
-        let g = e.lock(&d.join("LOCK")).unwrap();
-        let err = e.lock(&d.join("LOCK")).err().unwrap();
-        assert!(err.to_string().contains("locked"));
-        drop(g);
-        e.lock(&d.join("LOCK")).unwrap();
-    }
-
-    #[test]
-    fn os_env_errors() {
-        let e = OsEnv;
-        let missing = Path::new("/nonexistent-flashkv/dir/f");
-        assert!(e.create(missing).is_err());
-        assert!(e.open(missing).is_err());
-        assert!(e.read_all(missing).is_err());
-        assert!(e.rename(missing, missing).is_err());
-        assert!(e.remove(missing).is_err());
-        assert!(e.list(missing).is_err());
-        assert!(e.sync_dir(missing).is_err());
-        assert!(e.lock(missing).is_err());
-        assert!(e.create_dir_all(Path::new("/proc/flashkv-nope")).is_err());
-    }
-
-    #[test]
-    fn fault_env_counts_fails_and_heals() {
-        let d = tmpdir("env-fault");
-        let f = FaultEnv::new(Arc::new(OsEnv));
-        let p = d.join("a");
-        let mut w = f.create(&p).unwrap();
-        w.append(b"abc").unwrap();
-        w.sync().unwrap();
-        let r = f.open(&p).unwrap();
-        let mut b = [0u8; 3];
-        r.read_at(&mut b, 0).unwrap();
-        assert_eq!(r.len(), 3);
-        assert_eq!(f.ops(), 5);
-        f.fail_after(0);
-        assert!(w.append(b"x").is_err());
-        assert!(w.sync().is_err());
-        assert!(r.read_at(&mut b, 0).is_err());
-        assert!(f.create(&p).is_err());
-        assert!(f.open(&p).is_err());
-        assert!(f.read_all(&p).is_err());
-        assert!(f.rename(&p, &p).is_err());
-        assert!(f.remove(&p).is_err());
-        assert!(f.list(&d).is_err());
-        assert!(f.create_dir_all(&d).is_err());
-        assert!(f.sync_dir(&d).is_err());
-        assert!(f.lock(&d.join("L")).is_err());
-        f.heal();
-        f.read_all(&p).unwrap();
-        f.list(&d).unwrap();
-        f.create_dir_all(&d).unwrap();
-        f.lock(&d.join("L")).unwrap();
-    }
-
-    #[test]
-    fn fault_env_inner_errors_propagate() {
-        let f = FaultEnv::new(Arc::new(OsEnv));
-        let missing = Path::new("/nonexistent-flashkv/f");
-        assert!(f.create(missing).is_err());
-        assert!(f.open(missing).is_err());
-        assert!(f.rename(missing, missing).is_err());
-        assert!(f.remove(missing).is_err());
-        assert!(f.sync_dir(missing).is_err());
-        struct Bad;
-        impl WritableFile for Bad {
-            fn append(&mut self, _: &[u8]) -> io::Result<()> {
-                Err(io::Error::other("a"))
-            }
-            fn sync(&mut self) -> io::Result<()> {
-                Err(io::Error::other("s"))
-            }
-        }
-        let mut w = FaultWritable {
-            env: f.0.clone(),
-            path: PathBuf::from("x"),
-            file: Box::new(Bad),
-            written: 0,
-        };
-        assert!(w.append(b"x").is_err());
-        assert!(w.sync().is_err());
-    }
-
-    #[test]
-    fn crash_drops_unsynced_data_and_files() {
-        let d = tmpdir("env-crash");
-        let f = FaultEnv::new(Arc::new(OsEnv));
-        let durable = d.join("durable");
-        let mut w = f.create(&durable).unwrap();
-        w.append(b"synced").unwrap();
-        w.sync().unwrap();
-        w.append(b"-lost").unwrap();
-        f.sync_dir(&d).unwrap();
-        let ghost = d.join("ghost");
-        let mut g = f.create(&ghost).unwrap();
-        g.append(b"x").unwrap();
-        g.sync().unwrap();
-        let moved = d.join("moved");
-        let mut m = f.create(&d.join("tmp")).unwrap();
-        m.append(b"mm").unwrap();
-        m.sync().unwrap();
-        f.rename(&d.join("tmp"), &moved).unwrap();
-        let gone = d.join("gone");
-        f.create(&gone).unwrap();
-        f.remove(&gone).unwrap();
-        // a tracked file deleted behind the env's back is simply skipped
-        let behind = d.join("behind");
-        f.create(&behind).unwrap();
-        f.sync_dir(&d).unwrap();
-        fs::remove_file(&behind).unwrap();
-        // `ghost` became durable with the second dir sync; `late` never did
-        let late = d.join("late");
-        f.create(&late).unwrap();
-        // renames that were never made durable are undone
-        fs::write(d.join("plain"), b"untracked").unwrap();
-        f.rename(&d.join("plain"), &d.join("plain2")).unwrap();
-        fs::write(d.join("cur"), b"old").unwrap();
-        let mut t = f.create(&d.join("cur.tmp")).unwrap();
-        t.append(b"new").unwrap();
-        t.sync().unwrap();
-        f.rename(&d.join("cur.tmp"), &d.join("cur")).unwrap();
-        f.create(&d.join("n.tmp")).unwrap();
-        f.rename(&d.join("n.tmp"), &d.join("fresh")).unwrap();
-        f.crash().unwrap();
-        assert_eq!(fs::read(d.join("cur")).unwrap(), b"old");
-        assert!(!d.join("fresh").exists());
-        assert_eq!(fs::read(&durable).unwrap(), b"synced");
-        assert_eq!(fs::read(&moved).unwrap(), b"mm");
-        assert!(ghost.exists());
-        assert!(!late.exists());
-    }
-
-    #[test]
-    fn crash_reports_truncate_errors() {
-        let d = tmpdir("env-crash-dir");
-        let f = FaultEnv::new(Arc::new(OsEnv));
-        // a tracked path that is a directory cannot be opened for writing: skipped
-        f.0.state.lock().synced.insert(d.clone(), 0);
-        f.crash().unwrap();
-        // a character device opens for writing but rejects ftruncate
-        let mut st = f.0.state.lock();
-        st.synced.clear();
-        st.synced.insert(PathBuf::from("/dev/full"), 0);
-        drop(st);
-        assert!(f.crash().is_err());
-        // restoring a renamed-over file can fail too
-        f.0.state
-            .lock()
-            .unsynced_renames
-            .push((PathBuf::from("/nonexistent-flashkv/x"), Some(vec![1])));
-        assert!(f.crash().is_err());
     }
 }

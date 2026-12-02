@@ -68,8 +68,18 @@ impl<'a> Decoder<'a> {
 
     /// Varint length followed by that many bytes.
     pub fn lp(&mut self) -> &'a [u8] {
-        let n = self.varint();
-        self.bytes(usize::try_from(n).unwrap_or(usize::MAX))
+        let encoded_len = self.varint();
+        #[cfg(target_pointer_width = "64")]
+        let length = encoded_len as usize;
+        #[cfg(not(target_pointer_width = "64"))]
+        let length = match usize::try_from(encoded_len) {
+            Ok(length) => length,
+            Err(_) => {
+                self.bad = true;
+                return &[];
+            }
+        };
+        self.bytes(length)
     }
 
     /// `Ok(())` if nothing failed, else a corruption error naming `what`.
@@ -78,46 +88,5 @@ impl<'a> Decoder<'a> {
             return Err(Error::corruption(format!("truncated or malformed {what}")));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::varint::{put_len_prefixed, put_uvarint64};
-
-    #[test]
-    fn decodes_values_in_order() {
-        let mut b = vec![7u8];
-        b.extend_from_slice(&42u64.to_le_bytes());
-        put_uvarint64(&mut b, 300);
-        put_len_prefixed(&mut b, b"key");
-        let mut d = Decoder::new(&b);
-        assert_eq!(d.u8(), 7);
-        assert_eq!(d.u64(), 42);
-        assert_eq!(d.varint(), 300);
-        assert_eq!(d.lp(), b"key");
-        assert!(d.is_done());
-        assert_eq!(d.remaining(), 0);
-        d.finish("x").unwrap();
-    }
-
-    #[test]
-    fn errors_are_sticky() {
-        let mut d = Decoder::new(&[1, 2]);
-        assert_eq!(d.u64(), 0);
-        assert!(d.is_done());
-        assert_eq!(d.u8(), 0);
-        assert_eq!(d.varint(), 0);
-        assert!(d.lp().is_empty());
-        assert!(d.finish("thing").unwrap_err().to_string().contains("thing"));
-        let mut d = Decoder::new(&[0x80]);
-        assert_eq!(d.varint(), 0);
-        d.finish("v").unwrap_err();
-        let mut d = Decoder::new(&[5, 1]);
-        assert!(d.lp().is_empty());
-        d.finish("lp").unwrap_err();
-        let d = Decoder::new(&[1]);
-        assert!(!d.is_done());
     }
 }

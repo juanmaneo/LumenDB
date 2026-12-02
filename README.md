@@ -98,7 +98,7 @@ speed on GitHub's runner.
   `Ok` only once it is on stable storage. Recovery cuts a torn tail (a write
   that was never acknowledged), but fails on damaged acknowledged data
   instead of dropping it, as TigerBeetle does. Errors are sticky, like
-  LevelDB's `bg_error`.
+  LevelDB's `bg_error`, and retain their original typed cause.
 - **No mmap of database files**: no `MDB_MAP_FULL`, no SIGBUS. Tables are read
   with `pread`, and corruption is an `Err`, never a crash.
 - **Fault injection** (FoundationDB): all I/O goes through the `Env` trait.
@@ -320,7 +320,8 @@ Prerequisites: `cargo install cargo-llvm-cov` and
 `cargo install --locked kani-verifier && cargo kani setup`.
 
 **Coverage**: every line and region of every file is covered, binaries
-included.
+included. Flashkv's tests live in `crates/flashkv/tests` and exercise its
+public APIs.
 
 **Proofs**: the kani harnesses in [`proofs`](proofs/src/lib.rs) prove, within
 the bounds stated in each:
