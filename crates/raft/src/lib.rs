@@ -29,7 +29,7 @@ pub use clock::LamportClock;
 pub use error::{Error, LogError, Result, StorageError};
 pub use log::{EntryKind, Log, LogEntry};
 pub use message::{Message, MsgType};
-pub use net::{NetOptions, NetStats, SendError, Transport};
+pub use net::{NetOptions, NetStats, SendError, Stopped, Transport};
 pub use node::{Config, Node, NodeState, ReadState, TickOutcome};
 pub use quorum::{is_majority, quorum};
 pub use server::{Server, ServerOptions, StateMachine};

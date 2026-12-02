@@ -339,9 +339,23 @@ impl<E: std::error::Error + Send + Sync + 'static> Inner<E> {
                 return;
             }
             let wait = next_tick.saturating_duration_since(Instant::now());
-            if let Some(msg) = self.transport.recv_timeout(wait) {
-                if let Err(e) = self.step(msg) {
-                    self.fail(e);
+            match self.transport.recv_timeout(wait) {
+                Ok(Some(msg)) => {
+                    if let Err(e) = self.step(msg) {
+                        self.fail(e);
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                // Server::shutdown joins this thread before it stops the transport, so
+                // a stopped transport here was failed or stopped by the caller. Either
+                // way the server cannot carry messages any more.
+                Err(stopped) => {
+                    let error = match stopped.failure() {
+                        Some(failure) => Error::Transport(failure),
+                        None => RaftError::Stopped.into(),
+                    };
+                    self.fail(error);
                     return;
                 }
             }

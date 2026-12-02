@@ -265,7 +265,7 @@ fn transport_shutdown_joins_a_blocked_reader_and_rejects_new_peers() {
     peer.set_read_timeout(Some(LONG)).unwrap();
     let message = Message::request_vote(2, 1, 1, 0, 0);
     peer.write_all(&lumen_raft::wire::encode(&message)).unwrap();
-    assert_eq!(transport.recv_timeout(LONG), Some(message));
+    assert_eq!(transport.recv_timeout(LONG).expect("the transport runs"), Some(message));
     transport.shutdown().unwrap();
     transport.shutdown().unwrap();
     assert!(transport.failure().is_none());

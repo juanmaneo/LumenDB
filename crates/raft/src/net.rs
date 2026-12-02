@@ -97,6 +97,8 @@ pub struct NetStats {
     pub dropped_unqueued: u64,
     /// Dropped because the peer could not be reached.
     pub dropped_unreachable: u64,
+    /// Failed TCP connects to a peer. The peer is retried after a delay.
+    pub connect_errors: u64,
     /// Failed writes: the message is lost, the connection is closed.
     pub write_errors: u64,
     /// Inbound connections closed for sending bad frames (or, with a secret,
@@ -113,6 +115,7 @@ struct Counters {
     received: AtomicU64,
     dropped_unqueued: AtomicU64,
     dropped_unreachable: AtomicU64,
+    connect_errors: AtomicU64,
     write_errors: AtomicU64,
     bad_frames: AtomicU64,
     auth_failed: AtomicU64,
@@ -161,6 +164,22 @@ pub enum SendError {
         #[source]
         source: Option<Arc<Error>>,
     },
+}
+
+/// The transport no longer delivers messages. `source` is the failure that
+/// stopped it, if one did.
+#[derive(Debug, thiserror::Error)]
+#[error("transport stopped")]
+pub struct Stopped {
+    #[source]
+    source: Option<Arc<Error>>,
+}
+
+impl Stopped {
+    /// The failure that stopped the transport, if one did.
+    pub fn failure(&self) -> Option<Arc<Error>> {
+        self.source.clone()
+    }
 }
 
 struct Shared {
@@ -302,16 +321,15 @@ impl Transport {
         queued
     }
 
-    /// The next message received, waiting up to `timeout`.
-    // The Option API intentionally treats timeout and transport shutdown alike; callers
-    // observe shutdown through `failure` and `shutdown` instead.
-    #[allow(clippy::manual_ok_err)]
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<Message> {
+    /// The next message received, or `None` if `timeout` passes first.
+    ///
+    /// # Errors
+    /// Returns [`Stopped`] once the transport has shut down or its acceptor failed.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Message>, Stopped> {
         match self.inbox.lock().recv_timeout(timeout) {
-            Ok(msg) => Some(msg),
-            // A disconnected inbox means the transport stopped; `failure` and
-            // `shutdown` report why.
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+            Ok(msg) => Ok(Some(msg)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(Stopped { source: self.failure() }),
         }
     }
 
@@ -323,6 +341,7 @@ impl Transport {
             received: get(&c.received),
             dropped_unqueued: get(&c.dropped_unqueued),
             dropped_unreachable: get(&c.dropped_unreachable),
+            connect_errors: get(&c.connect_errors),
             write_errors: get(&c.write_errors),
             bad_frames: get(&c.bad_frames),
             auth_failed: get(&c.auth_failed),
@@ -464,9 +483,6 @@ fn read_loop(mut input: AuthStream, inbox: &mpsc::Sender<Message>, max: usize, c
 }
 
 /// Sends the frames queued for one peer over a connection it keeps open.
-// Raft tolerates lost messages; connection errors are represented by the unreachable
-// counter and a later retry, not propagated out of this worker.
-#[allow(clippy::manual_ok_err)]
 fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, opts: NetOptions) {
     let mut conn: Option<AuthStream> = None;
     let mut retry_at = Instant::now();
@@ -476,13 +492,16 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
             return;
         }
         if conn.is_none() && Instant::now() >= retry_at {
-            conn = match connect(addr, &opts, counters) {
-                Ok(stream) => Some(stream),
-                // Raft tolerates lost messages: an unreachable peer is retried
-                // later and its messages are counted as unreachable meanwhile.
-                Err(_) => None,
-            };
-            retry_at = Instant::now() + opts.retry_after * u32::from(conn.is_none());
+            // Raft tolerates lost messages: a failed connect is not propagated out of
+            // this worker. It is counted, the peer is retried after `retry_after`, and
+            // the messages meanwhile are counted as unreachable.
+            match connect(addr, &opts, counters) {
+                Ok(stream) => conn = Some(stream),
+                Err(_) => {
+                    Counters::bump(&counters.connect_errors);
+                    retry_at = Instant::now() + opts.retry_after;
+                }
+            }
         }
         let Some(stream) = conn.as_mut() else {
             Counters::bump(&counters.dropped_unreachable);

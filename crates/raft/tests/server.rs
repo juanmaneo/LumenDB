@@ -276,6 +276,7 @@ fn await_read_round(observer: &Transport) {
     wait_until("a read round", || {
         observer
             .recv_timeout(Duration::from_millis(50))
+            .expect("the observer transport runs")
             .filter(|m| m.read_ctx > 0)
             .map(|_| ())
     });
@@ -686,4 +687,22 @@ fn shutdown_is_idempotent_and_drop_stops_the_threads() {
     });
     let o = ServerOptions::default();
     assert!(o.tick > Duration::ZERO && o.snapshot_every > 0);
+}
+
+#[test]
+fn stopping_the_transport_from_outside_stops_the_server() {
+    let node = Node::new(Config::single(1), MemoryStorage::new()).unwrap();
+    let counter = Counter::default();
+    let server = Server::start(node, transport(), counter, opts(0)).unwrap();
+    server.transport().shutdown().unwrap();
+    let why = wait_until("the server to notice the stopped transport", || server.failure());
+    assert!(
+        matches!(&*why, Error::Raft(RaftError::Stopped)),
+        "a transport stopped without a failure should stop the server with Stopped"
+    );
+    assert!(matches!(server.propose(number(1)), Err(Error::Failed(_))));
+    assert!(matches!(
+        server.wait_applied(1, Duration::from_millis(10)),
+        Err(Error::Failed(_))
+    ));
 }

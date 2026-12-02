@@ -84,12 +84,20 @@ fn plain_and_authenticated_transports_exchange_messages_in_order() {
             sender.send(&vote(1, 2, term)).expect("queue vote");
         }
         for term in 1..=50 {
-            assert_eq!(receiver.recv_timeout(LONG), Some(vote(1, 2, term)));
+            assert_eq!(
+                receiver.recv_timeout(LONG).expect("the transport runs"),
+                Some(vote(1, 2, term))
+            );
         }
         let big = Message::append_entries(2, 1, 1, 0, 0, vec![LogEntry::new(1, 1, vec![7; 3 << 20])], 0);
         receiver.send(&big).expect("queue multi-record append");
-        assert_eq!(sender.recv_timeout(LONG), Some(big));
-        assert_eq!(sender.recv_timeout(Duration::from_millis(30)), None);
+        assert_eq!(sender.recv_timeout(LONG).expect("the transport runs"), Some(big));
+        assert_eq!(
+            sender
+                .recv_timeout(Duration::from_millis(30))
+                .expect("the transport runs"),
+            None
+        );
         wait_until("delivery counters", || {
             sender.stats().sent == 50
                 && receiver.stats().received == 50
@@ -151,11 +159,16 @@ fn an_unreachable_peer_is_retried() {
     sender.set_peer(2, address).expect("register offline peer");
     sender.send(&vote(1, 2, 1)).expect("queue first attempt");
     wait_until("first unreachable drop", || sender.stats().dropped_unreachable == 1);
+    assert_eq!(sender.stats().connect_errors, 1, "the refused connect is counted");
     sender.send(&vote(1, 2, 2)).expect("queue second attempt");
     wait_until("second unreachable drop", || sender.stats().dropped_unreachable == 2);
     let restarted = Transport::bind(address, fast()).expect("restart peer");
     let start = Instant::now();
-    while restarted.recv_timeout(Duration::from_millis(20)).is_none() {
+    while restarted
+        .recv_timeout(Duration::from_millis(20))
+        .expect("the transport runs")
+        .is_none()
+    {
         assert!(start.elapsed() < LONG, "sender must reconnect");
         sender.send(&vote(1, 2, 3)).expect("queue retry");
     }
@@ -214,7 +227,10 @@ fn bad_frames_close_the_connection_and_good_frames_still_arrive() {
     let mut valid = TcpStream::connect(receiver.local_addr()).expect("connect valid sender");
     for _ in 0..3 {
         valid.write_all(&good).expect("send intact frame");
-        assert_eq!(receiver.recv_timeout(LONG), Some(vote(3, 1, 4)));
+        assert_eq!(
+            receiver.recv_timeout(LONG).expect("the transport runs"),
+            Some(vote(3, 1, 4))
+        );
     }
     receiver.shutdown().expect("join readers");
     assert_eq!(receiver.stats().bad_frames, 3, "a torn frame is not corruption");
@@ -229,7 +245,12 @@ fn peers_with_different_secrets_refuse_each_other() {
     wait_until("both handshake failures", || {
         sender.stats().auth_failed == 1 && receiver.stats().auth_failed == 1 && sender.stats().dropped_unreachable == 1
     });
-    assert_eq!(receiver.recv_timeout(Duration::from_millis(30)), None);
+    assert_eq!(
+        receiver
+            .recv_timeout(Duration::from_millis(30))
+            .expect("the transport runs"),
+        None
+    );
     assert_eq!((sender.stats().sent, receiver.stats().received), (0, 0));
 }
 
@@ -243,7 +264,12 @@ fn authenticated_and_plain_peers_do_not_hear_each_other() {
         .expect("register plain peer");
     secure_sender.send(&vote(1, 2, 1)).expect("queue vote");
     wait_until("handshake timeout", || secure_sender.stats().auth_failed == 1);
-    assert_eq!(plain_receiver.recv_timeout(Duration::from_millis(30)), None);
+    assert_eq!(
+        plain_receiver
+            .recv_timeout(Duration::from_millis(30))
+            .expect("the transport runs"),
+        None
+    );
     assert_eq!(plain_receiver.stats().bad_frames, 0);
     let plain_sender = transport(fast());
     let secure_receiver = transport(secured(&key, LONG));
@@ -253,7 +279,12 @@ fn authenticated_and_plain_peers_do_not_hear_each_other() {
     let frame = Message::append_entries(1, 2, 1, 0, 0, vec![LogEntry::new(1, 1, vec![7; 1000])], 0);
     plain_sender.send(&frame).expect("queue unauthenticated append");
     wait_until("proof rejection", || secure_receiver.stats().auth_failed == 1);
-    assert_eq!(secure_receiver.recv_timeout(Duration::from_millis(30)), None);
+    assert_eq!(
+        secure_receiver
+            .recv_timeout(Duration::from_millis(30))
+            .expect("the transport runs"),
+        None
+    );
     assert_eq!(secure_receiver.stats().received, 0);
 }
 
@@ -281,7 +312,10 @@ fn records_with_bad_authentication_close_the_connection() {
     stream
         .write_all(&encode(&vote(3, 1, 4)))
         .expect("send valid authenticated record");
-    assert_eq!(receiver.recv_timeout(LONG), Some(vote(3, 1, 4)));
+    assert_eq!(
+        receiver.recv_timeout(LONG).expect("the transport runs"),
+        Some(vote(3, 1, 4))
+    );
     assert_eq!(receiver.stats().auth_failed, 0);
 }
 
@@ -291,10 +325,16 @@ fn reconnects_keep_working_and_shutdown_joins_readers() {
     for term in 1..=50 {
         let mut connection = TcpStream::connect(receiver.local_addr()).expect("reconnect");
         connection.write_all(&encode(&vote(3, 1, term))).expect("send frame");
-        assert_eq!(receiver.recv_timeout(LONG), Some(vote(3, 1, term)));
+        assert_eq!(
+            receiver.recv_timeout(LONG).expect("the transport runs"),
+            Some(vote(3, 1, term))
+        );
     }
     receiver.shutdown().expect("join completed connection workers");
-    assert_eq!(receiver.recv_timeout(LONG), None, "shutdown disconnects the inbox");
+    assert!(
+        receiver.recv_timeout(LONG).is_err(),
+        "shutdown disconnects the inbox: recv must fail"
+    );
 }
 
 #[test]
@@ -304,12 +344,23 @@ fn peers_can_move_and_shutdown_is_final() {
         .set_peer(2, original.local_addr())
         .expect("register original peer");
     sender.send(&vote(1, 2, 1)).expect("queue original vote");
-    assert_eq!(original.recv_timeout(LONG), Some(vote(1, 2, 1)));
+    assert_eq!(
+        original.recv_timeout(LONG).expect("the transport runs"),
+        Some(vote(1, 2, 1))
+    );
     sender.set_peer(2, replacement.local_addr()).expect("move peer");
     assert_eq!(sender.peers()[&2], replacement.local_addr());
     sender.send(&vote(1, 2, 2)).expect("queue replacement vote");
-    assert_eq!(replacement.recv_timeout(LONG), Some(vote(1, 2, 2)));
-    assert_eq!(original.recv_timeout(Duration::from_millis(30)), None);
+    assert_eq!(
+        replacement.recv_timeout(LONG).expect("the transport runs"),
+        Some(vote(1, 2, 2))
+    );
+    assert_eq!(
+        original
+            .recv_timeout(Duration::from_millis(30))
+            .expect("the transport runs"),
+        None
+    );
     sender.shutdown().expect("stop sender");
     sender.shutdown().expect("stop sender again");
     assert!(matches!(
@@ -331,7 +382,10 @@ fn peers_can_move_and_shutdown_is_final() {
     incoming
         .write_all(&encode(&vote(3, 1, 4)))
         .expect("synchronize reader registration");
-    assert_eq!(original.recv_timeout(LONG), Some(vote(3, 1, 4)));
+    assert_eq!(
+        original.recv_timeout(LONG).expect("the transport runs"),
+        Some(vote(3, 1, 4))
+    );
     drop(original);
     assert_closed(incoming);
 }
