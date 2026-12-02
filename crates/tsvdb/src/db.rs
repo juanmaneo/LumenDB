@@ -447,18 +447,27 @@ impl State {
                 },
             };
             for (field, value) in &point.fields {
-                let ty = value.field_type();
-                if self
+                // A field keeps the type it was first written with, in the
+                // schema or earlier in this batch; `push` rejects any other.
+                let declared = self
                     .schema
                     .get(&point.measurement)
                     .and_then(|fields| fields.get(field))
-                    .is_none()
-                {
-                    let fields = registration.schema.entry(point.measurement.clone()).or_default();
-                    if let Entry::Vacant(new) = fields.entry(field.clone()) {
-                        batch.put(&field_key(&point.measurement, field), &[ty as u8]);
-                        new.insert(ty);
-                    }
+                    .or_else(|| {
+                        registration
+                            .schema
+                            .get(&point.measurement)
+                            .and_then(|fields| fields.get(field))
+                    })
+                    .copied();
+                let ty = declared.unwrap_or_else(|| value.field_type());
+                if declared.is_none() {
+                    registration
+                        .schema
+                        .entry(point.measurement.clone())
+                        .or_default()
+                        .insert(field.clone(), ty);
+                    batch.put(&field_key(&point.measurement, field), &[ty as u8]);
                 }
                 let col = match self.cols.get(&sid).and_then(|cols| cols.get(field)) {
                     Some(&known) => {
@@ -486,7 +495,8 @@ impl State {
                 staged
                     .entry(col)
                     .or_insert_with(|| ColumnPoints::new(ty))
-                    .push(ts, value.clone())?;
+                    .push(ts, value.clone())
+                    .map_err(|err| Error::Schema(format!("field {field:?} of {:?}: {err}", point.measurement)))?;
             }
         }
         Ok((staged, registration))
@@ -502,10 +512,7 @@ impl State {
         let mut buffered = self.buffered;
         for batch in &staged {
             buffered = buffered.saturating_add(batch::points_in(batch));
-            for (&col, points) in batch {
-                if points.ts.len() != points.values.len() {
-                    return Err(corrupt("buffer timestamps and values differ in length"));
-                }
+            for &col in batch.keys() {
                 checkpoint
                     .lengths
                     .entry(col)
@@ -559,23 +566,11 @@ impl State {
     }
 }
 
-/// Every point well-formed and every field consistent with the schema and
-/// with the other points of the batch.
-fn check_points(schema: &HashMap<String, HashMap<String, FieldType>>, points: &[Point]) -> Result<()> {
-    let mut seen: HashMap<(&str, &str), FieldType> = HashMap::new();
+/// Every point well-formed. Field types are checked when the points are
+/// staged, against the schema and the other points of the batch.
+fn check_points(points: &[Point]) -> Result<()> {
     for p in points {
         p.validate()?;
-        for (f, v) in &p.fields {
-            let ty = v.field_type();
-            let known = schema.get(&p.measurement).and_then(|m| m.get(f)).copied();
-            let want = *seen.entry((&p.measurement, f)).or_insert(known.unwrap_or(ty));
-            if want != ty {
-                return Err(Error::Schema(format!(
-                    "field {f:?} of {:?} is {want:?}, got {ty:?}",
-                    p.measurement
-                )));
-            }
-        }
     }
     Ok(())
 }
@@ -717,7 +712,7 @@ impl Db {
         let mut guard = self.state.lock();
         let st = &mut *guard;
         st.healthy()?;
-        check_points(&st.schema, points)?;
+        check_points(points)?;
         let mut batch = WriteBatch::new();
         let (staged, registration) = st.stage(points, now_ns(), &mut batch)?;
         let record = batch::encode(&staged);
@@ -826,7 +821,8 @@ impl Db {
                 .iter()
                 .filter_map(|field_name| {
                     let owned_name: Box<str> = (*field_name).into();
-                    cols.get(&*owned_name).map(|&col| (owned_name, col, st.col_types[&col]))
+                    cols.get(&*owned_name)
+                        .and_then(|&col| st.col_types.get(&col).map(|&ty| (owned_name, col, ty)))
                 })
                 .collect();
             // A name that is twice is not for the fast way. String values may be
@@ -1182,7 +1178,11 @@ impl Db {
             Some(m) => st.index.lookup(m, &[]),
             None => st.cols.keys().copied().collect(),
         };
-        series.iter().flat_map(|sid| st.cols[sid].values().copied()).collect()
+        series
+            .iter()
+            .filter_map(|sid| st.cols.get(sid))
+            .flat_map(|cols| cols.values().copied())
+            .collect()
     }
 
     pub fn measurements(&self) -> Vec<String> {

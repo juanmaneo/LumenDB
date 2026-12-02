@@ -256,6 +256,37 @@ fn a_flush_waits_for_chunks_of_a_useful_size() {
 }
 
 #[test]
+fn a_field_type_declared_by_one_series_binds_the_others_of_the_write() {
+    let scratch = Scratch::new("write-two-series");
+    let db = Db::open(scratch.path(), opts()).expect("open a new database");
+    let error = db
+        .write_lines("m,h=a x=1i 10\nm,h=b x=2.5 20")
+        .expect_err("the field is an integer for every series");
+    assert!(matches!(error, Error::Schema(_)), "a schema conflict, got: {error}");
+    assert!(
+        db.query(&Query::new("m", "x")).expect("query the field").is_empty(),
+        "a refused write must store no point"
+    );
+}
+
+#[test]
+fn a_value_of_another_type_than_the_schema_is_refused_and_stores_nothing() {
+    let scratch = Scratch::new("write-schema-conflict");
+    let db = Db::open(scratch.path(), opts()).expect("open a new database");
+    db.write_lines("m,h=a x=1i 10")
+        .expect("write the first type of the field");
+    let error = db
+        .write_lines("m,h=b x=2.5 20")
+        .expect_err("the schema keeps the first type of the field");
+    assert!(matches!(error, Error::Schema(_)), "a schema conflict, got: {error}");
+    assert_eq!(
+        values(&db, &Query::new("m", "x")),
+        vec![(10, FieldValue::Int(1))],
+        "only the first write must be stored"
+    );
+}
+
+#[test]
 fn a_field_of_two_types_in_one_write_refuses_the_whole_write() {
     let scratch = Scratch::new("write-two-types");
     let db = Db::open(scratch.path(), opts()).expect("open a new database");
