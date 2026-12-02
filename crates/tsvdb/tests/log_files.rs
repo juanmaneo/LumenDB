@@ -1,11 +1,14 @@
 //! The write-ahead log as files: one per generation, replaced by a flush,
 //! read back on open, and cut or refused according to where it is damaged.
 
+#[path = "support/points.rs"]
+mod points;
 #[path = "support/scratch.rs"]
 mod scratch;
 
 use flashkv::log;
-use scratch::{cpu, opts, Scratch};
+use points::cpu;
+use scratch::{opts, Scratch};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tsvdb::{Db, FieldValue, Point, Query};

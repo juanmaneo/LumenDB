@@ -3,10 +3,13 @@
 //! it needs cannot be read. The entries are written with the key-value store
 //! underneath, which is the only way to damage them.
 
+#[path = "support/points.rs"]
+mod points;
 #[path = "support/scratch.rs"]
 mod scratch;
 
-use scratch::{cpu, opts, Scratch};
+use points::cpu;
+use scratch::{opts, Scratch};
 use tsvdb::chunk::{ChunkStats, Num, Numbers};
 use tsvdb::partition::encode_bucket;
 use tsvdb::{Agg, Db, FieldValue, Query};

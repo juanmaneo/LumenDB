@@ -2,7 +2,7 @@
 //! includes this file on its own, so every helper here is used by all of them.
 
 use std::path::{Path, PathBuf};
-use tsvdb::{DbOptions, FieldValue, Point};
+use tsvdb::DbOptions;
 
 /// A directory under the system temp dir, removed when dropped.
 pub struct Scratch(PathBuf);
@@ -40,12 +40,4 @@ pub fn opts() -> DbOptions {
         chunk_points: 0,
         ..Default::default()
     }
-}
-
-/// A point of the `cpu` measurement with a float `usage` field.
-pub fn cpu(host: &str, ts: i64, value: f64) -> Point {
-    Point::new("cpu")
-        .tag("host", host)
-        .field("usage", FieldValue::Float(value))
-        .at(ts)
 }

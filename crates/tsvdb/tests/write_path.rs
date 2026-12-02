@@ -1,10 +1,13 @@
 //! The write path: points in, the buffer, flushes, queries and reopening.
 
+#[path = "support/points.rs"]
+mod points;
 #[path = "support/scratch.rs"]
 mod scratch;
 
 use pcapfast::{FlowKey, FlowTable};
-use scratch::{cpu, opts, Scratch};
+use points::cpu;
+use scratch::{opts, Scratch};
 use tsvdb::db::capture_points;
 use tsvdb::partition::Partitioner;
 use tsvdb::query::top_flows;
