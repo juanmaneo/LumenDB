@@ -5,8 +5,7 @@
 //! protocol that `tsdb-bench` ingests, and another database can be given the
 //! same data to compare with.
 
-use crate::{combine_results, db_options, open_db, secs, Args, Error, Res};
-use std::fmt::Write as _;
+use crate::{best_and_median, combine_results, db_options, open_db, secs, Args, Error, Res};
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::Path;
@@ -95,28 +94,25 @@ impl<'a> Gen<'a> {
         (self.rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// Appends up to `rows` lines to `out`; returns how many.
-    fn batch(&mut self, rows: usize, out: &mut String) -> Res<usize> {
+    /// Appends up to `rows` lines to `out`.
+    fn batch(&mut self, rows: usize, out: &mut String) {
         let end = self.w.rows().min(self.next + rows as u64);
-        let made = (end - self.next) as usize;
         while self.next < end {
             let (host, step) = (self.next % self.w.hosts, self.next / self.w.hosts);
-            write!(
-                out,
+            out.push_str(&format!(
                 "cpu,datacenter=dc_{},hostname=host_{host},region=region_{} ",
                 host % 20,
                 host % 5
-            )?;
+            ));
             for (i, name) in FIELDS.iter().enumerate() {
                 let step_by = self.random() * 2.0 - 1.0;
                 let gauge = &mut self.walk[host as usize][i];
                 *gauge = (*gauge + step_by).clamp(0.0, 100.0);
-                write!(out, "{}{name}={gauge:.4}", if i == 0 { "" } else { "," })?;
+                out.push_str(&format!("{}{name}={gauge:.4}", if i == 0 { "" } else { "," }));
             }
-            writeln!(out, " {}", START_NS + step as i64 * self.w.interval)?;
+            out.push_str(&format!(" {}\n", START_NS + step as i64 * self.w.interval));
             self.next += 1;
         }
-        Ok(made)
     }
 }
 
@@ -129,7 +125,7 @@ pub(crate) fn gen_cpu(a: &Args) -> Res<String> {
     let (mut gen, mut text, mut bytes) = (Gen::new(&w), String::new(), 0);
     while !gen.done() {
         text.clear();
-        gen.batch(5000, &mut text)?;
+        gen.batch(5000, &mut text);
         out.write_all(text.as_bytes())?;
         bytes += text.len();
     }
@@ -197,14 +193,6 @@ fn cases(w: &Workload) -> Vec<Case> {
     ]
 }
 
-/// The best and the median of `times` (seconds).
-fn best_and_median(mut times: Vec<f64>) -> Res<(f64, f64)> {
-    times.sort_by(f64::total_cmp);
-    let best = times.first().copied().ok_or(Error::NoBenchmarkTimings)?;
-    let median = times.get(times.len() / 2).copied().ok_or(Error::NoBenchmarkMedian)?;
-    Ok((best, median))
-}
-
 /// Runs a case `runs` times: a line with its timings, or the first error.
 fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
     let measured = (0..runs)
@@ -218,8 +206,8 @@ fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
             rows.map(|n| (secs(t.elapsed()), n))
         })
         .collect::<tsvdb::Result<Vec<_>>>()?;
-    let rows = measured.first().ok_or(Error::NoBenchmarkRuns)?.1;
-    let (best, median) = best_and_median(measured.into_iter().map(|sample| sample.0).collect())?;
+    let rows = measured.first().map_or(0, |sample| sample.1);
+    let (best, median) = best_and_median(measured.into_iter().map(|sample| sample.0).collect());
     Ok(format!(
         "  {:<24} best {:>10.3} ms   median {:>10.3} ms   {rows} rows\n",
         case.name,
@@ -261,7 +249,7 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
     let mut batches = Vec::new();
     while !gen.done() {
         let mut text = String::new();
-        gen.batch(batch, &mut text)?;
+        gen.batch(batch, &mut text);
         batches.push(text);
     }
     let t = Instant::now();

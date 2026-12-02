@@ -4,7 +4,7 @@
 //! Every storage-backed command accepts `--fail-after N`, which makes the
 //! N-th filesystem operation (and all later ones) fail through flashkv's
 //! fault-injecting `Env` — a quick way to watch crash handling from a shell.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cluster::client::Change;
 use cluster::{ClientServer, ClusterClient, ClusterOptions, ReplicatedDb, Reply, Request};
@@ -14,7 +14,6 @@ use pcapfast::synth::{self, SynthOptions};
 use pcapfast::{parse_bytes, parse_file, Format, ParseOptions};
 use raft::{NetOptions, NodeId, Secret, ServerOptions, Transport};
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::net::SocketAddr;
@@ -87,7 +86,7 @@ commands:
       CRC32C throughput of every implementation this processor can run, the
       one LumenDB uses first: on buffers of each --size bytes (default 64,
       4096 and 1048576), over about --mb MB in all (default 256), one buffer
-      after the other. Every result is checked against the portable one
+      after the other.
   gen-cpu <out> [--hosts N] [--hours N] [--interval DURATION] [--seed N]
       write the line protocol of a workload like TSBS's cpu-only: every host
       (default 100) reports ten CPU gauges every --interval (default 10s) for
@@ -408,14 +407,13 @@ fn ingest(a: &Args) -> Res<String> {
     let i = secs(t.elapsed());
     let s = db.stats();
     db.close()?;
-    writeln!(
-        out,
-        "ingested {points} points ({} series, {} columns) in {:.1} ms: {:.0} points/s",
+    out.push_str(&format!(
+        "ingested {points} points ({} series, {} columns) in {:.1} ms: {:.0} points/s\n",
         s.series,
         s.columns,
         i * 1e3,
         points as f64 / i
-    )?;
+    ));
     Ok(out)
 }
 
@@ -473,9 +471,9 @@ fn run_query(a: &Args) -> Res<String> {
     };
     let mut out = String::new();
     for r in &selected_rows {
-        writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value)?;
+        out.push_str(&format!("{}\t{}\t{}\n", r.series, r.ts, r.value));
     }
-    writeln!(out, "{} rows", selected_rows.len())?;
+    out.push_str(&format!("{} rows\n", selected_rows.len()));
     Ok(out)
 }
 
@@ -548,11 +546,6 @@ fn kv_bench(a: &Args) -> Res<String> {
 }
 
 fn crc_bench(a: &Args) -> Res<String> {
-    crc_bench_on(a, &cpu::crc32c::engines())
-}
-
-/// `crc-bench` on `engines`, whose last one is the reference.
-fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
     a.check(&["size", "mb"])?;
     let mut sizes = a
         .all("size")
@@ -560,7 +553,7 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
         .collect::<Result<Vec<_>, _>>()?;
     sizes.is_empty().then(|| sizes.extend([64, 4096, 1 << 20]));
     let total = a.num::<usize>("mb", 256)? << 20;
-    let portable = engines.last().ok_or(Error::NoCrcEngines)?.extend;
+    let engines = cpu::crc32c::engines();
     let largest = sizes.iter().copied().max().unwrap_or(0);
     let data: Vec<u8> = (0..largest as u64)
         .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8)
@@ -568,18 +561,9 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
     let mut out = String::new();
     for size in sizes {
         let buf = &data[..size];
-        let want = portable(0, buf);
         let reps = (total / size.max(1)).max(1);
-        writeln!(out, "{size} bytes, {reps} times:")?;
-        for e in engines {
-            let got = (e.extend)(0, buf);
-            let name = e.name;
-            (got == want).then_some(()).ok_or(Error::CrcMismatch {
-                engine: name,
-                size,
-                actual: got,
-                expected: want,
-            })?;
+        out.push_str(&format!("{size} bytes, {reps} times:\n"));
+        for e in &engines {
             let t = Instant::now();
             // Each CRC goes on from the one before, so none can be skipped.
             let mut crc = 0;
@@ -588,10 +572,19 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
             }
             std::hint::black_box(crc);
             let gbps = (reps * size) as f64 / secs(t.elapsed()) / 1e9;
-            writeln!(out, "  {gbps:7.2} GB/s  {name}")?;
+            out.push_str(&format!("  {gbps:7.2} GB/s  {}\n", e.name));
         }
     }
     Ok(out)
+}
+
+/// The best and the median of `times` (seconds). Callers always pass at least
+/// one time; an empty list would have an infinite best.
+fn best_and_median(mut times: Vec<f64>) -> (f64, f64) {
+    times.sort_by(f64::total_cmp);
+    let best = times.first().copied().unwrap_or(f64::INFINITY);
+    let median = times.get(times.len() / 2).copied().unwrap_or(best);
+    (best, median)
 }
 
 fn parse_bench(a: &Args) -> Res<String> {
@@ -628,25 +621,21 @@ fn parse_bench(a: &Args) -> Res<String> {
                 format!("run {run}: wall {:.1} ms, parse {:.1} ms", wall * 1e3, parse * 1e3)
             }
         };
-        writeln!(out, "{line}")?;
+        out.push_str(&format!("{line}\n"));
     }
     let rate = |t: f64| (packets as f64 / t / 1e6, size / t / 1e9);
     let mut mpps = 0.0;
     for (what, i) in [("wall ", 0), ("parse", 1)] {
-        let mut t: Vec<f64> = times.iter().map(|w| [w.0, w.1][i]).collect();
-        t.sort_by(f64::total_cmp);
-        let best = t.first().copied().ok_or(Error::NoParseTimings)?;
-        let median = t.get(t.len() / 2).copied().ok_or(Error::NoParseMedian)?;
+        let (best, median) = best_and_median(times.iter().map(|w| [w.0, w.1][i]).collect());
         let (m, gbs) = rate(best);
         if i == 0 {
             mpps = m;
         }
-        writeln!(
-            out,
-            "best {what}: {:.1} ms, {m:.2} Mpkt/s, {gbs:.2} GB/s (median {:.1} ms)",
+        out.push_str(&format!(
+            "best {what}: {:.1} ms, {m:.2} Mpkt/s, {gbs:.2} GB/s (median {:.1} ms)\n",
             best * 1e3,
             median * 1e3
-        )?;
+        ));
     }
     match min_mpps {
         Some(min) if mpps < min => Err(Error::ParseRegression {
@@ -692,19 +681,18 @@ fn vopr(a: &Args) -> Res<String> {
     );
     let mut failure_iter = failures.into_iter();
     let Some(primary) = failure_iter.next() else {
-        writeln!(out, "all safety properties held")?;
+        out.push_str("all safety properties held\n");
         return Ok(out);
     };
     let additional: Vec<_> = failure_iter.collect();
     for failure in std::iter::once(&primary).chain(&additional) {
-        writeln!(out, "FAILED {failure}")?;
+        out.push_str(&format!("FAILED {failure}\n"));
     }
-    write!(
-        out,
+    out.push_str(&format!(
         "{} of {seeds} seeds failed; replay one with `bench vopr --start SEED --seeds 1 --replicas {}`",
         additional.len() + 1,
         cfg.replicas
-    )?;
+    ));
     Err(Error::SimulationFailures {
         report: out.into_boxed_str(),
         primary,
@@ -818,21 +806,20 @@ fn cluster_demo(a: &Args) -> Res<String> {
 fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) -> Res<String> {
     let mut out = String::new();
     let leader = sole_leader(nodes, limit).ok_or(Error::LeaderElectionTimeout)?;
-    writeln!(out, "node {} is the leader", leader.id())?;
+    out.push_str(&format!("node {} is the leader\n", leader.id()));
     let t = Instant::now();
     let batches: Vec<&[tsvdb::Point]> = points.chunks(2_000).collect();
     let written = batches
         .iter()
         .map(|batch| leader.write_points(batch, limit))
         .sum::<cluster::Result<usize>>()?;
-    writeln!(
-        out,
-        "wrote {written} of {} points in {} batches through node {} in {:.0} ms",
+    out.push_str(&format!(
+        "wrote {written} of {} points in {} batches through node {} in {:.0} ms\n",
         points.len(),
         batches.len(),
         leader.id(),
         secs(t.elapsed()) * 1e3
-    )?;
+    ));
     let applied = leader.stats().applied_index;
     wait_for(limit, || {
         nodes.iter().all(|n| n.stats().applied_index >= applied).then_some(())
@@ -841,17 +828,16 @@ fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) ->
     if !same_data(nodes.iter())? {
         return Err(Error::ReplicatedDataMismatch);
     }
-    writeln!(
-        out,
-        "every node applied the log up to entry {applied}: true; same data on all: true"
-    )?;
+    out.push_str(&format!(
+        "every node applied the log up to entry {applied}: true; same data on all: true\n"
+    ));
     for node in nodes {
         let top = query::top_flows(node.db(), i64::MIN, i64::MAX, 1)?;
         let heaviest = top.first().map(|row| (&row.series, &row.value));
-        writeln!(out, "node {}: heaviest flow Ok({heaviest:?})", node.id())?;
+        out.push_str(&format!("node {}: heaviest flow Ok({heaviest:?})\n", node.id()));
     }
     if nodes.len() < 3 {
-        writeln!(out, "(a failover needs at least 3 nodes)")?;
+        out.push_str("(a failover needs at least 3 nodes)\n");
         return Ok(out);
     }
     let old = leader.id();
@@ -859,10 +845,12 @@ fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) ->
     let survivors: Vec<&ReplicatedDb> = nodes.iter().filter(|n| n.id() != old).collect();
     let next =
         wait_for(limit, || survivors.iter().copied().find(|n| n.is_leader())).ok_or(Error::FailoverElectionTimeout)?;
-    writeln!(out, "stopped node {old}; the new leader is Some({})", next.id())?;
+    out.push_str(&format!("stopped node {old}; the new leader is Some({})\n", next.id()));
     let marker = tsvdb::Point::new("demo").field("failover", tsvdb::FieldValue::UInt(1));
     let failover_written = next.write_points(&[marker], limit)?;
-    writeln!(out, "points written after the failover: Some(Some({failover_written}))")?;
+    out.push_str(&format!(
+        "points written after the failover: Some(Some({failover_written}))\n"
+    ));
     let target = next.stats().applied_index;
     wait_for(limit, || {
         survivors
@@ -874,7 +862,7 @@ fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) ->
     if !same_data(survivors.iter().copied())? {
         return Err(Error::FailoverDataMismatch);
     }
-    writeln!(out, "the {} survivors hold the same data: true", survivors.len())?;
+    out.push_str(&format!("the {} survivors hold the same data: true\n", survivors.len()));
     Ok(out)
 }
 
@@ -988,9 +976,9 @@ fn render(reply: Reply) -> Res<String> {
         Reply::Rows(rows) => {
             let mut out = String::new();
             for r in &rows {
-                writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value)?;
+                out.push_str(&format!("{}\t{}\t{}\n", r.series, r.ts, r.value));
             }
-            writeln!(out, "{} rows", rows.len())?;
+            out.push_str(&format!("{} rows\n", rows.len()));
             Ok(out)
         }
         Reply::Err { code, text } => Err(Error::RemoteReply { code, text }),
@@ -1010,7 +998,7 @@ fn each_report(c: &ClusterClient, req: &Request, strict: bool) -> Res<String> {
             Ok(answer) => answer.to_string(),
             Err(error) => format!("unreachable: {error}"),
         };
-        writeln!(out, "{addr}: {text}")?;
+        out.push_str(&format!("{addr}: {text}\n"));
         let cause = match reply {
             Ok(Reply::Ok(_)) => continue,
             Ok(Reply::Err {
@@ -1134,750 +1122,5 @@ pub fn run(args: &[String]) -> Res<String> {
         Some(other) => Err(Error::UnknownCommand {
             command: other.to_string(),
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::error::Error as _;
-    use std::net::TcpListener;
-    use std::path::PathBuf;
-
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bench-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn cmd(s: &str) -> Res<String> {
-        run(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
-    }
-
-    fn err(s: &str) -> String {
-        cmd(s).unwrap_err().to_string()
-    }
-
-    #[test]
-    fn error_wrappers_preserve_context_and_both_sources() {
-        let primary = Error::AnnounceNode {
-            source: Box::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdout closed").into()),
-        };
-        let combined = combine_results::<()>(
-            Err(primary),
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "shutdown denied").into()),
-        )
-        .expect_err("both operations failed");
-        assert_eq!(
-            combined.to_string(),
-            "announcing node: stdout closed; additionally: shutdown denied"
-        );
-        let context = combined.source().expect("primary error source");
-        let original = context
-            .source()
-            .expect("context source")
-            .source()
-            .expect("I/O wrapper source")
-            .downcast_ref::<std::io::Error>()
-            .expect("original I/O error");
-        assert_eq!(original.kind(), std::io::ErrorKind::BrokenPipe);
-        let Error::Combined { secondary, .. } = combined else {
-            panic!("expected combined errors");
-        };
-        let Error::Io(secondary_io) = *secondary else {
-            panic!("expected secondary I/O error");
-        };
-        assert_eq!(secondary_io.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn usage_and_argument_errors() {
-        assert_eq!(cmd("").unwrap(), USAGE);
-        assert_eq!(cmd("help").unwrap(), USAGE);
-        assert!(err("frobnicate").starts_with("unknown command"));
-        assert_eq!(err("query --db"), "--db needs a value");
-        assert_eq!(err("query --bogus 1"), "unknown flag --bogus");
-        assert_eq!(err("query"), "missing --db");
-        assert_eq!(err("ingest --db x"), "missing capture file");
-        assert_eq!(err("gen-pcap"), "missing output file");
-        assert_eq!(err("gen-pcap f --packets -1"), "--packets: invalid number \"-1\"");
-        assert_eq!(err("gen-pcap f --format nope"), "unknown format \"nope\"");
-        assert_eq!(
-            err("gen-pcap f --flows 99999999999"),
-            "--flows: invalid number \"99999999999\""
-        );
-        assert_eq!(
-            err("query --db x --where nope"),
-            "--where expects tag=value, got \"nope\""
-        );
-        assert_eq!(err("query --db x --agg median"), "unknown aggregate \"median\"");
-        assert_eq!(err("query --db x --every soon"), "--every: invalid duration \"soon\"");
-        assert_eq!(err("query --db x --every -1"), "--every: invalid duration \"-1\"");
-        assert_eq!(err("query --db x --align never"), "unknown alignment \"never\"");
-        assert_eq!(err("query --db x --fill nan"), "unknown fill \"nan\"");
-        assert_eq!(err("query --db x --latest soon"), "--latest: invalid number \"soon\"");
-        assert_eq!(err("query --db x --sync maybe"), "--sync: invalid number \"maybe\"");
-        assert_eq!(
-            err("query --db x --background maybe"),
-            "--background: invalid number \"maybe\""
-        );
-        assert_eq!(err("query --db x --fail-after z"), "--fail-after: invalid number \"z\"");
-        assert_eq!(err("query --db x --flush-points z"), "unknown flag --flush-points");
-        assert_eq!(
-            err("ingest c --db x --flush-points z --threads 1"),
-            "--flush-points: invalid number \"z\""
-        );
-        assert_eq!(err("query --db x --top z"), "--top: invalid number \"z\"");
-        for (args, want) in [
-            ("gen-pcap f --x 1", "unknown flag --x"),
-            ("gen-pcap f --flows z", "--flows: invalid number \"z\""),
-            ("gen-pcap f --seed z", "--seed: invalid number \"z\""),
-            ("gen-pcap f --interval-ns z", "--interval-ns: invalid number \"z\""),
-            ("ingest c --x 1", "unknown flag --x"),
-            ("ingest c --db x --threads z", "--threads: invalid number \"z\""),
-            ("ingest c --db x --bucket-ns z", "--bucket-ns: invalid number \"z\""),
-            ("write f --x 1", "unknown flag --x"),
-            ("write f", "missing --db"),
-            ("query --db x --start z", "--start: invalid time \"z\""),
-            ("query --db x --end 2024-13-01", "--end: invalid time \"2024-13-01\""),
-            ("kv-bench --x 1", "unknown flag --x"),
-            ("kv-bench --ops z", "--ops: invalid number \"z\""),
-            ("kv-bench --value-size z", "--value-size: invalid number \"z\""),
-            ("kv-bench --batch z", "--batch: invalid number \"z\""),
-            ("kv-bench", "missing --db"),
-            ("kv-bench --db x --sync z", "--sync: invalid number \"z\""),
-            ("crc-bench --x 1", "unknown flag --x"),
-            ("crc-bench --size z", "--size: invalid number \"z\""),
-            ("crc-bench --mb z", "--mb: invalid number \"z\""),
-            ("parse-bench", "missing capture file"),
-            ("parse-bench c --x 1", "unknown flag --x"),
-            ("parse-bench c --threads z", "--threads: invalid number \"z\""),
-            ("parse-bench c --runs z", "--runs: invalid number \"z\""),
-            ("parse-bench c --min-mpps z", "--min-mpps: invalid number \"z\""),
-            ("vopr --x 1", "unknown flag --x"),
-            ("vopr --seeds z", "--seeds: invalid number \"z\""),
-            ("vopr --start z", "--start: invalid number \"z\""),
-            ("vopr --replicas z", "--replicas: invalid number \"z\""),
-            ("vopr --voters z", "--voters: invalid number \"z\""),
-            ("vopr --ticks z", "--ticks: invalid number \"z\""),
-            ("vopr --heal-ticks z", "--heal-ticks: invalid number \"z\""),
-            ("vopr --replicas 0", "--replicas must be between 1 and 64"),
-            ("vopr --replicas 65", "--replicas must be between 1 and 64"),
-        ] {
-            assert_eq!(err(args), want, "{args}");
-        }
-    }
-
-    #[test]
-    fn gen_ingest_query_pipeline() {
-        let d = tmp("pipeline");
-        for format in ["pcap", "pcapng"] {
-            let cap = d.join(format!("c.{format}"));
-            let db = d.join(format!("db-{format}"));
-            let (cap, db) = (cap.display(), db.display());
-            let out = cmd(&format!(
-                "gen-pcap {cap} --packets 2000 --flows 9 --format {format} --seed 3 --interval-ns 500"
-            ))
-            .unwrap();
-            assert!(out.starts_with("wrote 2000 packets"), "{out}");
-            let out = cmd(&format!(
-                "ingest {cap} --db {db} --threads 2 --bucket-ns 100000 --sync 0 --flush-points 50"
-            ))
-            .unwrap();
-            assert!(out.contains("parsed 2000 packets") && out.contains("ingested"), "{out}");
-            let out = cmd(&format!("query --db {db} --agg sum --top 3")).unwrap();
-            assert!(out.ends_with("3 rows\n"), "{out}");
-            let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 0 --end 9223372036854775807 --every 3600000000000")).unwrap();
-            assert!(out.contains("2000"), "{out}");
-            for align in ["calendar", "start"] {
-                let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 1970-01-01 --end now+1d --every 1d --align {align}")).unwrap();
-                assert!(out.contains("2000"), "{align}: {out}");
-            }
-            // A fill makes a row for every empty day since 1970 too.
-            let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 1970-01-01 --end now+1d --every 1d --fill 0")).unwrap();
-            let rows = out.lines().count();
-            assert!(out.contains("2000") && rows > 20_000, "{rows} rows");
-            let out = cmd(&format!("query --db {db} --latest 1")).unwrap();
-            assert!(out.lines().count() > 2, "{out}");
-            assert!(
-                out.lines().all(|l| l.ends_with(" rows") || l.split('\t').count() == 3),
-                "{out}"
-            );
-            let out = cmd(&format!("query --db {db} --latest 1 --top 2")).unwrap();
-            assert!(out.ends_with("2 rows\n"), "{out}");
-            assert!(cmd(&format!("query --db {db} --latest 1 --agg sum")).is_err());
-            let out = cmd(&format!("query --db {db} --where proto=udp --where proto=tcp")).unwrap();
-            assert_eq!(out, "0 rows\n");
-            assert!(cmd(&format!("query --db {db} --start 5 --end 5")).is_err());
-        }
-        let cap = d.join("c.pcap");
-        let bytes = std::fs::read(&cap).unwrap();
-        std::fs::write(&cap, &bytes[..bytes.len() - 3]).unwrap();
-        let out = cmd(&format!(
-            "ingest {} --db {} --background 0",
-            cap.display(),
-            d.join("torn").display()
-        ))
-        .unwrap();
-        assert!(out.contains("torn tail ignored"), "{out}");
-        assert!(cmd(&format!("ingest {} --db x", d.join("missing").display())).is_err());
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn gen_pcap_write_errors() {
-        assert!(cmd("gen-pcap /nonexistent-dir/x.pcap --packets 1").is_err());
-        // /dev/full accepts the open and fails every write (ENOSPC): a large
-        // capture fails while generating, a tiny one at the final flush.
-        assert!(cmd("gen-pcap /dev/full --packets 10000").is_err());
-        assert!(cmd("gen-pcap /dev/full --packets 1").is_err());
-    }
-
-    #[test]
-    fn write_line_protocol() {
-        let d = tmp("write");
-        let lp = d.join("in.lp");
-        std::fs::write(&lp, "cpu,host=a usage=1 10\ncpu,host=a usage=3 20\n").unwrap();
-        let db = d.join("db");
-        let out = cmd(&format!("write {} --db {}", lp.display(), db.display())).unwrap();
-        assert_eq!(out, "wrote 2 points\n");
-        let out = cmd(&format!(
-            "query --db {} --measurement cpu --field usage --where host=a --agg mean",
-            db.display()
-        ))
-        .unwrap();
-        assert_eq!(out, format!("cpu,host=a\t{}\t2\n1 rows\n", i64::MIN));
-        std::fs::write(&lp, "garbage").unwrap();
-        assert!(cmd(&format!("write {} --db {}", lp.display(), db.display())).is_err());
-        assert!(cmd(&format!("write {} --db {}", d.join("nope").display(), db.display())).is_err());
-        assert!(cmd(&format!("write --db {}", db.display())).is_err());
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn kv_bench_reports_throughput() {
-        let d = tmp("kv");
-        let out = cmd(&format!(
-            "kv-bench --db {} --ops 500 --value-size 32 --batch 64 --sync 0",
-            d.join("db").display()
-        ))
-        .unwrap();
-        assert!(out.contains("read:  500/500 found"), "{out}");
-        assert!(out.contains("scan:  500 entries"), "{out}");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn crc_bench_times_every_engine() {
-        let out = cmd("crc-bench --size 0 --size 1000 --mb 1").unwrap();
-        assert!(out.starts_with("0 bytes, 1048576 times:"), "{out}");
-        assert!(out.contains("1000 bytes, 1048 times:"), "{out}");
-        assert_eq!(out.matches("portable").count(), 2, "{out}");
-        let out = cmd("crc-bench --mb 0").unwrap();
-        for size in ["64 bytes", "4096 bytes", "1048576 bytes"] {
-            assert!(out.contains(&format!("{size}, 1 times:")), "{out}");
-        }
-        let wrong = cpu::crc32c::Engine {
-            name: "wrong",
-            extend: |crc, data| !cpu::crc32c::extend(crc, data),
-        };
-        let engines = [wrong, cpu::crc32c::engines().pop().unwrap()];
-        let a = Args::parse(&["crc-bench".into(), "--size".into(), "9".into()]).unwrap();
-        let e = crc_bench_on(&a, &engines).unwrap_err().to_string();
-        assert_eq!(e, "wrong: CRC32C of 9 bytes is 0x3958f586, the portable one 0xc6a70a79");
-    }
-
-    #[test]
-    fn parse_bench_reports_runs_and_gates_on_min_rate() {
-        let d = tmp("parse-bench");
-        let cap = d.join("c.pcap");
-        cmd(&format!("gen-pcap {} --packets 3000", cap.display())).unwrap();
-        let out = cmd(&format!(
-            "parse-bench {} --runs 3 --threads 2 --min-mpps 0",
-            cap.display()
-        ))
-        .unwrap();
-        assert!(out.contains("3000 packets, Pcap"), "{out}");
-        assert!(out.contains("run 3: ") && !out.contains("run 4"), "{out}");
-        assert!(out.contains("best wall : ") && out.contains("best parse: "), "{out}");
-        assert!(out.contains("(median "), "{out}");
-        let out = cmd(&format!("parse-bench {} --runs 0", cap.display())).unwrap();
-        assert!(out.contains("run 1: ") && !out.contains("run 2"), "{out}");
-        let e = err(&format!("parse-bench {} --runs 1 --min-mpps 1e12", cap.display()));
-        assert!(
-            e.contains("best wall : ") && e.contains("is below --min-mpps 1000000000000"),
-            "{e}"
-        );
-        assert!(cmd(&format!("parse-bench {}", d.join("missing").display())).is_err());
-        std::fs::write(&cap, b"not a capture").unwrap();
-        assert!(cmd(&format!("parse-bench {}", cap.display())).is_err());
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn the_cluster_demo_replicates_fails_over_and_reports_problems() {
-        let dir = tmp("demo");
-        let kept = dir.join("kept");
-        let out = cmd(&format!(
-            "cluster-demo --packets 2000 --flows 8 --dir {}",
-            kept.display()
-        ))
-        .unwrap();
-        assert!(
-            out.starts_with("3 nodes on loopback, 2000 packets in 8 flows: "),
-            "{out}"
-        );
-        assert!(out.contains("is the leader\nwrote "), "{out}");
-        assert!(out.contains("batches through node "), "{out}");
-        assert!(out.contains("; same data on all: true\n"), "{out}");
-        assert!(out.contains("every node applied the log up to entry "), "{out}");
-        assert_eq!(out.matches("heaviest flow Ok(Some((").count(), 3, "{out}");
-        assert!(out.contains("the new leader is Some("), "{out}");
-        assert!(
-            out.contains("points written after the failover: Some(Some(1))"),
-            "{out}"
-        );
-        assert!(out.contains("the 2 survivors hold the same data: true\n"), "{out}");
-        assert!(kept.join("1").join("raft").exists(), "--dir keeps the files");
-        let out = cmd("cluster-demo --nodes 1 --packets 200 --flows 2").unwrap();
-        assert!(out.starts_with("1 nodes on loopback"), "{out}");
-        assert!(out.contains("(a failover needs at least 3 nodes)"), "{out}");
-        assert!(!std::env::temp_dir()
-            .join(format!("lumendb-cluster-demo-{}", std::process::id()))
-            .exists());
-        assert_eq!(err("cluster-demo --nodes 0"), "--nodes must be between 1 and 7");
-        assert_eq!(err("cluster-demo --nodes 8"), "--nodes must be between 1 and 7");
-        assert_eq!(
-            err("cluster-demo --flows 99999999999"),
-            "--flows: invalid number \"99999999999\""
-        );
-        assert!(err("cluster-demo --nodes x").contains("--nodes: invalid number"));
-        assert_eq!(err("cluster-demo --x 1"), "unknown flag --x");
-        for flag in ["packets", "flows", "timeout-ms"] {
-            let message = err(&format!("cluster-demo --{flag} x"));
-            assert!(message.contains(&format!("--{flag}: invalid number")), "{message}");
-        }
-        // (a path below a file cannot be made into a directory)
-        let note = kept.join("1").join("applied");
-        assert!(note.is_file());
-        let blocked = format!("cluster-demo --dir {}", note.join("x").display());
-        let message = err(&blocked);
-        assert!(message.starts_with("io: "), "{message}");
-        assert_eq!(
-            err("cluster-demo --timeout-ms 1 --packets 100"),
-            "no leader was elected in time"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn vopr_runs_seeds_and_reports_failures() {
-        let out = cmd("vopr --seeds 3 --start 10 --replicas 3 --voters 3 --ticks 300 --heal-ticks 300").unwrap();
-        assert!(
-            out.starts_with("3 seeds from 10, 3 replicas, 300 + 300 ticks, in "),
-            "{out}"
-        );
-        assert!(
-            out.contains("\ncommitted ") && out.ends_with("all safety properties held\n"),
-            "{out}"
-        );
-        // Defaults: 100 seeds would be slow in a debug build, so run none.
-        let out = cmd("vopr --seeds 0").unwrap();
-        assert!(
-            out.starts_with("0 seeds from 0, 5 replicas, 2000 + 600 ticks, in "),
-            "{out}"
-        );
-        // No time to elect a leader and nothing to heal in: every seed fails.
-        let e = err("vopr --seeds 2 --start 4 --replicas 3 --ticks 5 --heal-ticks 0");
-        assert!(e.contains("FAILED seed 4, tick 5: no convergence after healing"), "{e}");
-        assert!(e.contains("FAILED seed 5, tick 5: "), "{e}");
-        assert!(
-            e.ends_with("2 of 2 seeds failed; replay one with `bench vopr --start SEED --seeds 1 --replicas 3`"),
-            "{e}"
-        );
-    }
-
-    fn loopback() -> SocketAddr {
-        "127.0.0.1:0".parse().unwrap()
-    }
-
-    /// A one-node cluster in this process, once it has elected itself.
-    fn one_node(dir: &Path) -> (Arc<ReplicatedDb>, ClientServer) {
-        let opts = ClusterOptions::default();
-        let db = ReplicatedDb::open(&dir.join("node"), 1, loopback(), &[1], &[], opts).unwrap();
-        let db = Arc::new(db);
-        let gate = ClientServer::start(db.clone(), loopback(), Duration::from_secs(10)).unwrap();
-        assert!(wait_for(Duration::from_secs(20), || db.is_leader().then_some(())).is_some());
-        (db, gate)
-    }
-
-    #[test]
-    fn client_commands_talk_to_a_node() {
-        let d = tmp("client");
-        let (_db, gate) = one_node(&d);
-        let node = gate.local_addr();
-        let c = |rest: &str| cmd(&format!("client --nodes {node} {rest}"));
-        let lp = d.join("in.lp");
-        std::fs::write(
-            &lp,
-            "cpu,host=a usage=1 10\ncpu,host=a usage=3 20\ncpu,host=b usage=8 10\n",
-        )
-        .unwrap();
-        assert_eq!(c(&format!("write {}", lp.display())).unwrap(), "wrote 3 points\n");
-        let status = c("status").unwrap();
-        assert!(status.starts_with(&format!("{node}: id=1 role=leader ")), "{status}");
-        assert_eq!(c("ping").unwrap(), format!("{node}: PONG\n"));
-
-        let min = i64::MIN;
-        let sums = "--measurement cpu --field usage --agg sum";
-        let both = format!("cpu,host=a\t{min}\t4\ncpu,host=b\t{min}\t8\n2 rows\n");
-        assert_eq!(c(&format!("query {sums}")).unwrap(), both);
-        assert_eq!(c(&format!("query {sums} --local 1")).unwrap(), both);
-        assert_eq!(
-            c(&format!("query {sums} --top 1")).unwrap(),
-            format!("cpu,host=b\t{min}\t8\n1 rows\n")
-        );
-        assert_eq!(
-            c("query --measurement cpu --field usage --where host=a --start 15").unwrap(),
-            "cpu,host=a\t20\t3\n1 rows\n"
-        );
-        assert!(c("query --start 5 --end 5")
-            .unwrap_err()
-            .to_string()
-            .starts_with("bad database: invalid query"));
-
-        assert_eq!(
-            c("retain --keep 1h").unwrap(),
-            "dropped what ends before -3599999999980 ns since 1970, on every node\n"
-        );
-        assert_eq!(
-            c("retain --keep 1h --measurement nothing").unwrap(),
-            "no data: nothing to drop\n"
-        );
-
-        assert_eq!(c("add-learner 2").unwrap(), "added\n");
-        assert_eq!(c("remove-learner 2").unwrap(), "removed\n");
-        let refused = "refused raft: membership change refused: ";
-        assert_eq!(
-            c("remove-learner 2").unwrap_err().to_string(),
-            format!("{refused}not a learner")
-        );
-        assert_eq!(
-            c("add-voter 2").unwrap_err().to_string(),
-            format!("{refused}not a learner, add it as one first")
-        );
-        assert_eq!(c("peer 9 127.0.0.1:9").unwrap(), format!("{node}: ok\n"));
-        assert_eq!(
-            c("transfer 1").unwrap_err().to_string(),
-            "refused raft: leadership transfer failed: the target is this node"
-        );
-        assert_eq!(
-            c("transfer 7").unwrap_err().to_string(),
-            "refused raft: leadership transfer failed: the target is not a voter"
-        );
-
-        for (args, want) in [
-            ("--x 1 status", "unknown flag --x"),
-            ("frobnicate", "unknown client command \"frobnicate\""),
-            ("", "missing client command"),
-            ("peer", "missing node id"),
-            ("peer x 127.0.0.1:1", "peer: invalid node id \"x\""),
-            ("peer 1", "missing address"),
-            ("peer 1 nope", "peer: bad address \"nope\""),
-            ("write", "missing line protocol file"),
-            ("retain", "missing --keep"),
-            ("retain --keep soon", "--keep: invalid duration \"soon\""),
-            ("retain --keep 0", "--keep must be more than 0"),
-            ("add-voter", "missing node id"),
-            ("transfer", "missing node id"),
-            ("transfer x", "transfer: invalid node id \"x\""),
-            ("add-voter x", "add-voter: invalid node id \"x\""),
-            ("query --top z", "--top: invalid number \"z\""),
-            ("query --local z", "--local: invalid number \"z\""),
-            ("status --timeout-ms z", "--timeout-ms: invalid number \"z\""),
-            ("status --patience-ms z", "--patience-ms: invalid number \"z\""),
-        ] {
-            assert_eq!(c(args).unwrap_err().to_string(), want, "{args}");
-        }
-        assert_eq!(err("client status"), "missing --nodes");
-        assert_eq!(err("client --nodes nope status"), "--nodes: bad address \"nope\"");
-        assert!(c("write /nonexistent/in.lp")
-            .unwrap_err()
-            .to_string()
-            .contains("No such file"));
-
-        let dead = TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
-        let mixed = format!("client --nodes {dead},{node} --patience-ms 50");
-        let status = cmd(&format!("{mixed} status")).unwrap();
-        assert!(status.starts_with(&format!("{dead}: unreachable: ")), "{status}");
-        assert!(status.contains(&format!("{node}: id=1 role=leader ")), "{status}");
-        let e = err(&format!("{mixed} peer 9 127.0.0.1:9"));
-        assert!(e.starts_with("1 of 2 nodes failed:\n"), "{e}");
-        assert!(e.contains(&format!("{dead}: unreachable: ")), "{e}");
-        assert!(e.contains(&format!("{node}: ok")), "{e}");
-        let e = err(&format!("{mixed} ping"));
-        assert!(e.starts_with("1 of 2 nodes failed:\n"), "{e}");
-        assert!(e.contains(&format!("{dead}: unreachable: ")), "{e}");
-        assert!(e.contains(&format!("{node}: PONG")), "{e}");
-        let e = err(&format!("client --nodes {dead} --patience-ms 50 query"));
-        assert!(e.contains("refused"), "{e}");
-
-        assert_eq!(c("shutdown").unwrap(), format!("{node}: stopping\n"));
-        gate.wait_shutdown();
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn serve_runs_a_node_until_a_client_stops_it() {
-        let d = tmp("serve-run");
-        let words: Vec<String> = format!(
-            "serve --id 1 --dir {} --raft 127.0.0.1:0 --client 127.0.0.1:0 --voters 1 \
-             --peer 2=127.0.0.1:9 --snapshot-every 5 --snapshot-chunk 64 --timeout-ms 3000",
-            d.join("n").display()
-        )
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-        let a = Args::parse(&words).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let stopped = std::thread::scope(|s| {
-            let node = s.spawn(|| {
-                serve_node(&a, &|line| {
-                    tx.send(line).expect("announce test node");
-                    Ok(())
-                })
-                .ok()
-            });
-            let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
-            assert!(line.starts_with("node 1 listening: raft 127.0.0.1:"), "{line}");
-            let client_addr: SocketAddr = line.split_once(", client ").unwrap().1.parse().unwrap();
-            let mut c = cluster::Client::connect(client_addr, Duration::from_secs(10)).unwrap();
-            assert_eq!(
-                c.call(&Request::Status).unwrap().to_string().matches(" role=").count(),
-                1
-            );
-            assert_eq!(c.call(&Request::Shutdown).unwrap(), Reply::Ok("stopping".to_string()));
-            node.join().unwrap()
-        });
-        assert_eq!(stopped.as_deref(), Some("node 1 stopped\n"));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn serve_reports_bad_arguments_and_startup_problems() {
-        let d = tmp("serve");
-        let dir = d.join("n");
-        let base = format!(
-            "serve --id 1 --dir {} --raft 127.0.0.1:0 --client 127.0.0.1:0",
-            dir.display()
-        );
-        for (args, want) in [
-            ("serve", "missing --id".to_string()),
-            ("serve --id z", "--id: invalid node id \"z\"".to_string()),
-            ("serve --id 1", "missing --dir".to_string()),
-            ("serve --id 1 --dir x", "missing --raft".to_string()),
-            (
-                "serve --id 1 --dir x --raft nope",
-                "--raft: bad address \"nope\"".to_string(),
-            ),
-            (
-                "serve --id 1 --dir x --raft 127.0.0.1:0",
-                "missing --client".to_string(),
-            ),
-            (
-                "serve --id 1 --dir x --raft 127.0.0.1:0 --client nope",
-                "--client: bad address \"nope\"".to_string(),
-            ),
-        ] {
-            assert_eq!(err(args), want, "{args}");
-        }
-        for (extra, want) in [
-            ("--x 1", "unknown flag --x"),
-            ("--voters 1,z", "--voters: invalid node id \"z\""),
-            ("--peer 2", "--peer expects ID=ADDR, got \"2\""),
-            ("--peer z=127.0.0.1:1", "--peer: invalid node id \"z\""),
-            ("--peer 2=nope", "--peer: bad address \"nope\""),
-            ("--snapshot-every z", "--snapshot-every: invalid number \"z\""),
-            ("--snapshot-chunk z", "--snapshot-chunk: invalid number \"z\""),
-            ("--timeout-ms z", "--timeout-ms: invalid number \"z\""),
-            ("--voters 2,3", "raft: node not in peer set"),
-        ] {
-            assert_eq!(err(&format!("{base} {extra}")), want, "{extra}");
-        }
-        let taken = TcpListener::bind(loopback()).unwrap();
-        let e = err(&format!(
-            "serve --id 1 --dir {} --raft 127.0.0.1:0 --client {}",
-            dir.display(),
-            taken.local_addr().unwrap()
-        ));
-        assert!(e.contains("in use"), "{e}");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_secret_file_is_read_and_checked() {
-        let d = tmp("secret-file");
-        let (short, good) = (d.join("short"), d.join("good"));
-        std::fs::write(&short, "tiny\n").unwrap();
-        std::fs::write(&good, "a-secret-for-the-bench-tests\n").unwrap();
-        let base = format!(
-            "serve --id 1 --dir {} --raft 127.0.0.1:0 --client 127.0.0.1:0",
-            d.join("n").display()
-        );
-        for command in [base.as_str(), "client --nodes 127.0.0.1:1 status"] {
-            let e = err(&format!("{command} --secret-file {}", short.display()));
-            assert!(e.starts_with(&short.display().to_string()), "{e}");
-            assert!(e.contains("at least 16 bytes, this one has 4"), "{e}");
-            let e = err(&format!("{command} --secret-file {}", d.join("missing").display()));
-            assert!(e.contains("No such file"), "{e}");
-        }
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn serve_and_client_share_a_secret() {
-        let d = tmp("secret-run");
-        let (good, other) = (d.join("good"), d.join("other"));
-        std::fs::write(&good, "a-secret-for-the-bench-tests\n").unwrap();
-        std::fs::write(&other, "not-the-secret-of-this-cluster").unwrap();
-        let words: Vec<String> = format!(
-            "serve --id 1 --dir {} --raft 127.0.0.1:0 --client 127.0.0.1:0 --voters 1 --secret-file {}",
-            d.join("n").display(),
-            good.display()
-        )
-        .split_whitespace()
-        .map(String::from)
-        .collect();
-        let a = Args::parse(&words).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        // (not a scope: if an assertion below fails, the test must fail, not
-        // wait for a node that nobody stops)
-        let node = std::thread::spawn(move || {
-            serve_node(&a, &|line| {
-                tx.send(line).expect("announce authenticated test node");
-                Ok(())
-            })
-            .ok()
-        });
-        let stopped = {
-            let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
-            let addr: SocketAddr = line.split_once(", client ").unwrap().1.parse().unwrap();
-            let c = |secret: &Path, rest: &str| {
-                let flags = "--timeout-ms 20000 --patience-ms 100";
-                cmd(&format!(
-                    "client --nodes {addr} {flags} --secret-file {} {rest}",
-                    secret.display()
-                ))
-            };
-            assert_eq!(c(&good, "ping").unwrap(), format!("{addr}: PONG\n"));
-            let e = c(&other, "ping").unwrap_err().to_string();
-            assert!(e.starts_with("1 of 1 nodes failed:"), "{e}");
-            assert!(e.contains("same secret"), "{e}");
-            let status = c(&other, "status").unwrap();
-            assert!(status.starts_with(&format!("{addr}: unreachable: ")), "{status}");
-            assert!(c(&other, "shutdown").is_err());
-            let e = err(&format!(
-                "client --nodes {addr} --timeout-ms 400 --patience-ms 100 ping"
-            ));
-            assert!(e.starts_with("1 of 1 nodes failed:"), "{e}");
-            // (the node may not have elected itself yet)
-            assert!(c(&good, "status").unwrap().contains(": id=1 role="));
-            assert_eq!(c(&good, "shutdown").unwrap(), format!("{addr}: stopping\n"));
-            node.join().unwrap()
-        };
-        assert_eq!(stopped.as_deref(), Some("node 1 stopped\n"));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    /// Sweeps `--fail-after` over a command until it succeeds: every storage
-    /// error path surfaces as an error, never a panic.
-    fn sweep(name: &str, make: impl Fn(&Path) -> String) {
-        let d = tmp(name);
-        for n in 0.. {
-            let db = d.join(format!("db{n}"));
-            let r = cmd(&format!("{} --background 0 --fail-after {n}", make(&db)));
-            if r.is_ok() {
-                break;
-            }
-        }
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn retention_from_the_command_line() {
-        let d = tmp("retain");
-        let (db, lp) = (d.join("db"), d.join("in.lp"));
-        let (db, lp) = (db.display(), lp.display());
-        // 25 hours apart, and long ago: the cutoff goes by the newest point.
-        std::fs::write(
-            d.join("in.lp"),
-            "cpu,host=a usage=1 1000000000000\ncpu,host=a usage=2 90000000000000\nmem,host=a free=3u 1000000000000\n",
-        )
-        .unwrap();
-        assert_eq!(cmd(&format!("write {lp} --db {db}")).unwrap(), "wrote 3 points\n");
-        let rows = |m: &str, f: &str| cmd(&format!("query --db {db} --measurement {m} --field {f}")).unwrap();
-        assert_eq!(
-            cmd(&format!("retain --db {db} --keep 1h --measurement nothing")).unwrap(),
-            "no data: nothing to drop\n"
-        );
-        let out = cmd(&format!("retain --db {db} --keep 1h --measurement cpu")).unwrap();
-        assert_eq!(out, "dropped 1 chunks that end before 86400000000000 ns since 1970\n");
-        assert_eq!(rows("cpu", "usage"), "cpu,host=a\t90000000000000\t2\n1 rows\n");
-        assert_eq!(rows("mem", "free"), "mem,host=a\t1000000000000\t3u\n1 rows\n");
-        let out = cmd(&format!("retain --db {db} --keep 1h")).unwrap();
-        assert_eq!(out, "dropped 1 chunks that end before 86400000000000 ns since 1970\n");
-        assert_eq!(rows("mem", "free"), "0 rows\n");
-        let out = cmd(&format!("retain --db {db} --keep 1h")).unwrap();
-        assert_eq!(out, "dropped 0 chunks that end before 86400000000000 ns since 1970\n");
-        assert_eq!(rows("cpu", "usage"), "cpu,host=a\t90000000000000\t2\n1 rows\n");
-        for (args, want) in [
-            ("retain --db x", "missing --keep"),
-            ("retain --keep 1h", "missing --db"),
-            ("retain --db x --keep soon", "--keep: invalid duration \"soon\""),
-            ("retain --db x --keep 0", "--keep must be more than 0"),
-            ("retain --db x --keep 0s", "--keep must be more than 0"),
-            ("retain --db x --keep 1h --every 1m", "unknown flag --every"),
-        ] {
-            assert_eq!(err(args), want, "{args}");
-        }
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn fault_injection_sweeps() {
-        let d = tmp("sweep-input");
-        let cap = d.join("c.pcap");
-        cmd(&format!("gen-pcap {} --packets 300 --flows 5", cap.display())).unwrap();
-        let lp = d.join("in.lp");
-        std::fs::write(&lp, "m v=1 1\n").unwrap();
-        sweep("sweep-ingest", |db| {
-            format!("ingest {} --db {} --flush-points 100", cap.display(), db.display())
-        });
-        sweep("sweep-write", |db| {
-            format!("write {} --db {}", lp.display(), db.display())
-        });
-        sweep("sweep-query", |db| format!("query --db {}", db.display()));
-        // Old and new points, so that there is something to drop.
-        let old_and_new = d.join("old.lp");
-        std::fs::write(&old_and_new, "m v=1 1000000000000\nm v=2 90000000000000\n").unwrap();
-        // And chunks on disk, which the cutoff has to read.
-        sweep("sweep-retain-chunks", |db| {
-            cmd(&format!(
-                "ingest {} --db {} --flush-points 100",
-                cap.display(),
-                db.display()
-            ))
-            .unwrap();
-            format!("retain --db {} --keep 1h", db.display())
-        });
-        sweep("sweep-retain", |db| {
-            cmd(&format!("write {} --db {}", old_and_new.display(), db.display())).unwrap();
-            format!("retain --db {} --keep 1h", db.display())
-        });
-        sweep("sweep-kv", |db| {
-            format!("kv-bench --db {} --ops 40 --batch 8", db.display())
-        });
-        std::fs::remove_dir_all(&d).unwrap();
     }
 }

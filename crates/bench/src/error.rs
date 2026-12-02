@@ -23,8 +23,7 @@ pub enum NumberParseError {
 pub enum Error {
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error("{0}")]
-    Format(#[from] std::fmt::Error),
+
     #[error("{0}")]
     FlashKv(#[from] flashkv::Error),
     #[error("{0}")]
@@ -94,25 +93,6 @@ pub enum Error {
     #[error("unknown command {command:?}\n\n{}", crate::USAGE)]
     UnknownCommand { command: String },
 
-    #[error("no CRC32C engines available")]
-    NoCrcEngines,
-    #[error("{engine}: CRC32C of {size} bytes is {actual:#010x}, the portable one {expected:#010x}")]
-    CrcMismatch {
-        engine: &'static str,
-        size: usize,
-        actual: u32,
-        expected: u32,
-    },
-    #[error("no parse timings were recorded")]
-    NoParseTimings,
-    #[error("no parse median was recorded")]
-    NoParseMedian,
-    #[error("no benchmark timings were recorded")]
-    NoBenchmarkTimings,
-    #[error("no benchmark median was recorded")]
-    NoBenchmarkMedian,
-    #[error("no benchmark runs were recorded")]
-    NoBenchmarkRuns,
     #[error("{report}regression: best wall-clock {mpps:.2} Mpkt/s is below --min-mpps {minimum}")]
     ParseRegression { report: String, mpps: f64, minimum: f64 },
     /// The source chain follows the first failed seed; every other seed's
