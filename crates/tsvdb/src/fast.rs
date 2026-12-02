@@ -85,15 +85,11 @@ fn float_prefix(bytes: &[u8]) -> Option<(f64, usize)> {
     Some((if negative { -value } else { value }, end))
 }
 
-/// The value of `text` as a float, as `str::parse` makes it, if that is
-/// finite (what a line can have): the plain forms are made without it.
-pub(crate) fn parse_float(text: &str) -> Option<f64> {
-    match float_prefix(text.as_bytes()) {
-        Some((value, used)) if used == text.len() => Some(value),
-        _ => match text.parse::<f64>() {
-            Ok(value) if value.is_finite() => Some(value),
-            Ok(_) | Err(_) => None,
-        },
+/// Falls back to the standard parser for non-plain floats; rejects non-finite values.
+fn parse_float(text: &str) -> Option<f64> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => Some(value),
+        Ok(_) | Err(_) => None,
     }
 }
 

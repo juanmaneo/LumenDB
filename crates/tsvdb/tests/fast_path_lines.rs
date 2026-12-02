@@ -98,6 +98,47 @@ fn teaching_payloads_are_stored_as_the_parser_stores_them() {
 }
 
 #[test]
+fn comments_with_incomplete_fields_do_not_poison_the_fast_path_cache() {
+    let pair = Pair::open("comment-fields");
+    pair.write("# ignored=a,incomplete\n");
+    pair.write(KNOWN);
+    pair.write("cpu,host=a usage=2.5,cores=8i,up=f 20");
+    pair.assert_same("comment with an incomplete field");
+    assert!(
+        pair.fast.stats().fast_writes > 0,
+        "a comment must not prevent learning valid fields"
+    );
+}
+
+#[test]
+fn an_unterminated_line_longer_than_a_segment_is_not_split() {
+    let pair = Pair::open("long-unterminated");
+    let tag = "x".repeat(300_000);
+    let line = format!("cpu,host={tag} usage=1.5 10");
+    pair.write(&line);
+    pair.write(&line);
+    pair.assert_same("long unterminated line");
+    assert!(
+        pair.fast.stats().fast_writes > 0,
+        "the complete long line must be learned"
+    );
+}
+
+#[test]
+fn a_payload_ending_at_a_segment_boundary_has_no_spurious_empty_piece() {
+    let pair = Pair::open("segment-boundary");
+    let tag = "x".repeat(300_000);
+    let line = format!("cpu,host={tag} usage=1.5 10\n");
+    pair.write(&line);
+    pair.write(&line);
+    pair.assert_same("line ending at a segment boundary");
+    assert!(
+        pair.fast.stats().fast_writes > 0,
+        "the line before the final newline must be learned"
+    );
+}
+
+#[test]
 fn a_large_payload_is_parsed_in_pieces_and_stored_as_the_parser_stores_it() {
     let pair = Pair::open("large");
     let mut teach = String::new();

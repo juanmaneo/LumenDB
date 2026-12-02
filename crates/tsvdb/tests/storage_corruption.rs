@@ -12,7 +12,8 @@ use points::cpu;
 use scratch::{opts, Scratch};
 use tsvdb::chunk::{ChunkStats, Num, Numbers};
 use tsvdb::partition::encode_bucket;
-use tsvdb::{Agg, Db, FieldValue, Query};
+use tsvdb::tags::Series;
+use tsvdb::{Agg, Db, Error, FieldValue, Query};
 
 /// The key of a chunk: `D`, the column, the partition and the sequence number.
 fn data_key(column: u64, bucket: i64, seq: u64) -> Vec<u8> {
@@ -94,6 +95,95 @@ fn a_damaged_catalog_entry_fails_the_open() {
             "the entry {key:?} = {value:?} must fail the open"
         );
     }
+}
+
+#[test]
+fn an_exhausted_persisted_column_id_prevents_opening() {
+    let scratch = Scratch::new("column-id-overflow");
+    let key = [b"C".as_slice(), &0u64.to_le_bytes(), b"usage"].concat();
+    let value = [&u64::MAX.to_le_bytes()[..], &[0]].concat();
+    raw_put(&scratch, &key, &value);
+    let failure = open_error(&scratch);
+    assert!(failure.contains("exhausted column ids"), "{failure}");
+}
+
+#[test]
+fn exhausting_column_ids_refuses_the_entire_write() {
+    let scratch = Scratch::new("column-id-exhaustion");
+    db_with_a_point(&scratch);
+    let key = [b"C".as_slice(), &0u64.to_le_bytes(), b"reserved"].concat();
+    let value = [&(u64::MAX - 1).to_le_bytes()[..], &[0]].concat();
+    raw_put(&scratch, &key, &value);
+    let db = Db::open(scratch.path(), opts()).expect("the last reservable column id can be loaded");
+    let failure = db
+        .write_lines("cpu,host=a extra=2 2")
+        .expect_err("a new column must not wrap its id");
+    assert!(
+        matches!(&failure, Error::Corrupt(message) if message.contains("exhausted column ids")),
+        "column exhaustion must remain a corruption error: {failure}"
+    );
+    assert!(
+        db.query(&Query::new("cpu", "extra"))
+            .expect("query refused field")
+            .is_empty(),
+        "a refused write must not publish a field"
+    );
+    db.close().expect("close after the refused write");
+    let recovered = Db::open(scratch.path(), opts()).expect("a refused allocation must not corrupt metadata");
+    assert!(
+        recovered
+            .query(&Query::new("cpu", "extra"))
+            .expect("query recovered field")
+            .is_empty(),
+        "the refused field must not appear after recovery"
+    );
+    recovered.close().expect("close recovered database");
+}
+
+#[test]
+fn exhausting_series_ids_refuses_the_entire_write() {
+    let scratch = Scratch::new("series-id-exhaustion");
+    let series = Series::new(u64::MAX - 1, "existing".into(), Default::default());
+    raw_put(
+        &scratch,
+        &[b"S".as_slice(), series.key().as_bytes()].concat(),
+        &series.encode(),
+    );
+    let db = Db::open(scratch.path(), opts()).expect("the last reservable series id can be loaded");
+    let failure = db
+        .write_lines("new v=1 1")
+        .expect_err("a new series must not wrap its id");
+    assert!(
+        matches!(&failure, Error::Corrupt(message) if message.contains("exhausted series ids")),
+        "series exhaustion must remain a corruption error: {failure}"
+    );
+    assert!(
+        db.query(&Query::new("new", "v"))
+            .expect("query refused series")
+            .is_empty(),
+        "a refused write must not publish a series"
+    );
+    db.close().expect("close after the refused write");
+}
+
+#[test]
+fn querying_a_persisted_series_without_columns_reports_corruption() {
+    let scratch = Scratch::new("series-without-columns");
+    let series = Series::new(0, "cpu".into(), Default::default());
+    raw_put(
+        &scratch,
+        &[b"S".as_slice(), series.key().as_bytes()].concat(),
+        &series.encode(),
+    );
+    let db = Db::open(scratch.path(), opts()).expect("load series metadata");
+    let failure = db
+        .query(&Query::new("cpu", "usage"))
+        .expect_err("missing columns must not be guessed");
+    assert!(
+        matches!(&failure, Error::Corrupt(message) if message.contains("indexed series has no columns")),
+        "the query must identify incomplete metadata: {failure}"
+    );
+    db.close().expect("close damaged database");
 }
 
 #[test]
