@@ -1,5 +1,6 @@
 use lumen_raft::auth::{AuthStream, Secret};
-use lumen_raft::net::{NetOptions, NetStats, SendError, Transport};
+use lumen_raft::error::WorkerPanic;
+use lumen_raft::net::{Error as TransportError, NetOptions, NetStats, SendError, Transport};
 use lumen_raft::wire::{encode, MAX_FRAME};
 use lumen_raft::{LogEntry, Message, NodeId};
 use std::collections::BTreeMap;
@@ -400,4 +401,44 @@ fn options_have_sane_defaults_and_an_occupied_address_is_an_error() {
     let rejected = Transport::bind(occupied.local_addr().expect("reserved address"), defaults);
     assert!(matches!(rejected, Err(error) if error.kind() == io::ErrorKind::AddrInUse));
     assert_eq!(NetStats::default().sent, 0);
+}
+
+#[test]
+fn transport_errors_expose_only_an_io_cause() {
+    let io = TransportError::Io {
+        operation: "accept connection",
+        source: io::Error::from(io::ErrorKind::ConnectionAborted),
+    };
+    assert_eq!(
+        io.io_error().expect("the I/O cause must be visible").kind(),
+        io::ErrorKind::ConnectionAborted
+    );
+    let panic = TransportError::WorkerPanic(WorkerPanic {
+        message: "worker stopped".to_owned(),
+    });
+    assert!(panic.io_error().is_none(), "a panic is not an I/O error");
+}
+
+#[test]
+fn a_zero_timeout_fails_the_connect_and_is_counted_not_fatal() {
+    let peer = TcpListener::bind(local()).expect("bind peer");
+    let broken = [
+        NetOptions {
+            write_timeout: Duration::ZERO,
+            ..fast()
+        },
+        secured(&secret(), Duration::ZERO),
+    ];
+    for options in broken {
+        let sender = transport(options);
+        sender
+            .set_peer(2, peer.local_addr().expect("peer address"))
+            .expect("register peer");
+        sender.send(&vote(1, 2, 1)).expect("queue the message");
+        wait_until("the failed connect is counted", || sender.stats().connect_errors > 0);
+        assert!(
+            sender.failure().is_none(),
+            "a failed connect must not stop the transport"
+        );
+    }
 }
