@@ -254,3 +254,17 @@ fn a_flush_waits_for_chunks_of_a_useful_size() {
     assert_eq!(db.stats().flushes, 1);
     assert_eq!(db.stats().buffered_points, 0);
 }
+
+#[test]
+fn a_field_of_two_types_in_one_write_refuses_the_whole_write() {
+    let scratch = Scratch::new("write-two-types");
+    let db = Db::open(scratch.path(), opts()).expect("open a new database");
+    let error = db
+        .write_lines("m x=1i 10\nm x=2.5 20")
+        .expect_err("a field keeps the type it was first written with");
+    assert!(matches!(error, Error::Schema(_)), "a schema conflict, got: {error}");
+    assert!(
+        db.query(&Query::new("m", "x")).expect("query the field").is_empty(),
+        "a refused write must store no point"
+    );
+}
