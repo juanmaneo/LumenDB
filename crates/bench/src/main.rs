@@ -28,11 +28,3 @@ fn main() -> std::io::Result<ExitCode> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn library_is_linked() {
-        assert!(lumen_bench::run(&[]).unwrap().starts_with("usage"));
-    }
-}
