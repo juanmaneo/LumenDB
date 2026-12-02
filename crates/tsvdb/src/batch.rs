@@ -183,7 +183,7 @@ pub(crate) fn decode(record: &[u8]) -> Result<Batch> {
                 Entry::Occupied(mut held) => held
                     .get_mut()
                     .append(points)
-                    .map_err(|e| Error::Corrupt(format!("record of the log: {e}")))?,
+                    .map_err(|source| Error::WalRecord(Box::new(crate::error::WalRecordError(source))))?,
             }
         }
     }

@@ -18,6 +18,9 @@ pub enum Error {
     /// Stored data failed validation.
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// A WAL record contains incompatible column bodies.
+    #[error(transparent)]
+    WalRecord(Box<WalRecordError>),
     /// Invalid query.
     #[error("invalid query: {0}")]
     Query(String),
@@ -39,6 +42,11 @@ pub enum Error {
 #[derive(Debug, thiserror::Error)]
 #[error("background: {0}")]
 pub struct BackgroundError(#[source] pub Error);
+
+/// WAL decoding context retaining the original column error as its source.
+#[derive(Debug, thiserror::Error)]
+#[error("corrupt data: record of the log: {0}")]
+pub struct WalRecordError(#[source] pub Error);
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
