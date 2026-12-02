@@ -111,6 +111,16 @@ impl Column {
         Ok(())
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match self {
+            Column::Float(values) => values.truncate(len),
+            Column::Int(values) => values.truncate(len),
+            Column::UInt(values) => values.truncate(len),
+            Column::Bool(values) => values.truncate(len),
+            Column::Str(values) => values.truncate(len),
+        }
+    }
+
     /// The values `from..to`.
     pub fn range(&self, from: usize, to: usize) -> Column {
         match self {
@@ -354,13 +364,13 @@ impl<'a> BitReader<'a> {
 
     /// The 8 bytes from byte `i` on (zeros past the end), as a number.
     fn word(&self, i: usize) -> u64 {
-        match self.buf.get(i..i + 8) {
-            Some(w) => u64::from_be_bytes(w.try_into().expect("8 bytes")),
+        let rest = self.buf.get(i..).unwrap_or_default();
+        match rest.first_chunk::<8>() {
+            Some(word) => u64::from_be_bytes(*word),
             None => {
-                let mut w = [0u8; 8];
-                let rest = self.buf.get(i..).unwrap_or_default();
-                w[..rest.len()].copy_from_slice(rest);
-                u64::from_be_bytes(w)
+                let mut padded = [0u8; 8];
+                padded[..rest.len()].copy_from_slice(rest);
+                u64::from_be_bytes(padded)
             }
         }
     }
@@ -513,12 +523,17 @@ impl Chunk {
     /// What a query can know of the chunk without decoding it; `None` for
     /// an empty chunk.
     pub fn stats(&self) -> Option<ChunkStats> {
-        let (&min_ts, &max_ts) = self.ts.first().zip(self.ts.last())?;
+        Self::column_stats(&self.ts, &self.col)
+    }
+
+    /// Statistics without copying a buffer already sorted by timestamp.
+    pub(crate) fn column_stats(ts: &[i64], col: &Column) -> Option<ChunkStats> {
+        let (&min_ts, &max_ts) = ts.first().zip(ts.last())?;
         Some(ChunkStats {
-            count: self.ts.len() as u64,
+            count: ts.len() as u64,
             min_ts,
             max_ts,
-            numbers: Slice::of(&self.col).map(|s| s.numbers()),
+            numbers: Slice::of(col).map(|slice| slice.numbers()),
         })
     }
 
@@ -527,17 +542,23 @@ impl Chunk {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![self.field_type() as u8];
-        put_uvarint64(&mut out, self.ts.len() as u64);
-        let t0 = self.ts.first().copied().unwrap_or(0);
+        Self::encode_column(&self.ts, &self.col)
+    }
+
+    /// Encodes a sorted buffer directly; it stays owned by the write buffer
+    /// until the flush commits, without an extra copy on the common path.
+    pub(crate) fn encode_column(ts: &[i64], col: &Column) -> Vec<u8> {
+        let mut out = vec![col.field_type() as u8];
+        put_uvarint64(&mut out, ts.len() as u64);
+        let t0 = ts.first().copied().unwrap_or(0);
         put_uvarint64(&mut out, zigzag(t0));
         let (mut prev, mut prev_delta) = (t0, 0i64);
-        for &t in &self.ts {
+        for &t in ts {
             let delta = t.wrapping_sub(prev);
             put_uvarint64(&mut out, zigzag(delta.wrapping_sub(prev_delta)));
             (prev, prev_delta) = (t, delta);
         }
-        match &self.col {
+        match col {
             Column::Float(v) => put_len_prefixed(&mut out, &encode_floats(v)),
             Column::Int(v) => put_deltas(&mut out, v.iter().copied()),
             Column::UInt(v) => put_deltas(&mut out, v.iter().map(|&x| x as i64)),

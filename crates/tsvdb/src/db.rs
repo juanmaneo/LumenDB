@@ -33,7 +33,7 @@
 use crate::agg::{self, Aggregator, Slice};
 use crate::batch::{self, Batch, ColumnPoints};
 use crate::chunk::{normalize, Chunk, ChunkStats};
-use crate::error::{Error, Result};
+use crate::error::{BackgroundError, Error, Result};
 use crate::fast;
 use crate::lineproto::{self, FieldType, FieldValue, Point};
 use crate::par;
@@ -154,12 +154,44 @@ pub(crate) struct State {
     wal_older: Vec<u64>,
     wal_records: usize,
     seq: u64,
-    poisoned: Option<Arc<flashkv::Error>>,
+    poisoned: Option<Arc<flashkv::error::BackgroundError>>,
+    deferred: Option<Arc<BackgroundError>>,
     flushes: u64,
     /// The statistics of the chunks of the columns that queries have read,
     /// by column, then (partition, sequence number). Whoever writes or
     /// deletes a chunk does so under the lock of the state, and updates this.
     pub(crate) catalog: HashMap<u64, Arc<Catalog>>,
+}
+
+/// Metadata prepared without changing the live index; published after the WAL.
+#[derive(Default)]
+struct Registration {
+    series: HashMap<String, Series>,
+    schema: HashMap<String, HashMap<String, FieldType>>,
+    cols: HashMap<u64, HashMap<String, u64>>,
+    col_types: HashMap<u64, FieldType>,
+    next_col: u64,
+}
+
+impl Registration {
+    fn publish(self, st: &mut State) {
+        for series in self.series.into_values() {
+            st.index.restore(series);
+        }
+        for (measurement, fields) in self.schema {
+            st.schema.entry(measurement).or_default().extend(fields);
+        }
+        for (sid, cols) in self.cols {
+            st.cols.entry(sid).or_default().extend(cols);
+        }
+        st.col_types.extend(self.col_types);
+        st.next_col = self.next_col;
+    }
+}
+
+struct BufferCheckpoint {
+    lengths: HashMap<u64, Option<usize>>,
+    buffered: usize,
 }
 
 /// The statistics of the chunks of one column, by (partition, sequence number).
@@ -200,12 +232,16 @@ pub(crate) fn data_key(col: u64, bucket: i64, seq: u64) -> Vec<u8> {
 
 /// The column, partition and sequence number that a `D` or `E` key is of.
 pub(crate) fn key_parts(key: &[u8]) -> Option<(u64, i64, u64)> {
-    let key: &[u8; 25] = key.try_into().ok()?;
-    let word = |at: usize| <[u8; 8]>::try_from(&key[at..at + 8]).expect("8 bytes");
+    if key.len() != 25 {
+        return None;
+    }
+    let column = key.get(1..9)?.try_into().ok()?;
+    let bucket = key.get(9..17)?.try_into().ok()?;
+    let sequence = key.get(17..25)?.try_into().ok()?;
     Some((
-        u64::from_be_bytes(word(1)),
-        decode_bucket(word(9)),
-        u64::from_be_bytes(word(17)),
+        u64::from_be_bytes(column),
+        decode_bucket(bucket),
+        u64::from_be_bytes(sequence),
     ))
 }
 
@@ -298,7 +334,10 @@ impl State {
     pub(crate) fn healthy(&self) -> Result<()> {
         match &self.poisoned {
             Some(e) => Err(Error::Kv(flashkv::Error::Background(e.clone()))),
-            None => Ok(()),
+            None => match &self.deferred {
+                Some(error) => Err(Error::Background(Arc::clone(error))),
+                None => Ok(()),
+            },
         }
     }
 
@@ -333,61 +372,133 @@ impl State {
         }
     }
 
-    /// Resolves series / columns for `points` (registering new ones in
-    /// memory and in `batch`) and returns the points by column.
-    fn stage(&mut self, points: &[Point], now: i64, batch: &mut WriteBatch) -> Batch {
+    /// Resolves series and columns into a private registration. A failed
+    /// stage cannot reserve a series id, field type, or column in live state.
+    fn stage(&self, points: &[Point], now: i64, batch: &mut WriteBatch) -> Result<(Batch, Registration)> {
         let mut staged = Batch::default();
-        for p in points {
-            let ts = p.timestamp.unwrap_or(now);
-            let (sid, new) = self.index.insert(&p.measurement, &p.tags);
-            if new {
-                let s = self.index.series(sid).expect("just inserted");
-                batch.put(&series_kv_key(s.key()), &s.encode());
-            }
-            let schema = self.schema.entry(p.measurement.clone()).or_default();
-            let cols = self.cols.entry(sid).or_default();
-            for (f, v) in &p.fields {
-                let ty = v.field_type();
-                schema.entry(f.clone()).or_insert_with(|| {
-                    batch.put(&field_key(&p.measurement, f), &[ty as u8]);
-                    ty
-                });
-                let col = *cols.entry(f.clone()).or_insert_with(|| {
-                    let c = self.next_col;
-                    self.next_col += 1;
-                    self.col_types.insert(c, ty);
-                    batch.put(&column_key(sid, f), &[&c.to_le_bytes()[..], &[ty as u8]].concat());
-                    c
-                });
-                let points = staged.entry(col).or_insert_with(|| ColumnPoints::new(ty));
-                points
-                    .push(ts, v.clone())
-                    .expect("the points of a column are of its type");
+        let mut registration = Registration {
+            next_col: self.next_col,
+            ..Default::default()
+        };
+        let mut next_series = self.index.next_id();
+        for point in points {
+            let ts = point.timestamp.unwrap_or(now);
+            let key = series_key(&point.measurement, &point.tags);
+            let sid = match self.index.get(&key) {
+                Some(id) => id,
+                None => match registration.series.entry(key) {
+                    Entry::Occupied(known) => known.get().id,
+                    Entry::Vacant(new) => {
+                        let id = next_series;
+                        next_series = next_series
+                            .checked_add(1)
+                            .ok_or_else(|| corrupt("exhausted series ids"))?;
+                        let series = Series::new(id, point.measurement.clone(), point.tags.clone());
+                        batch.put(&series_kv_key(series.key()), &series.encode());
+                        new.insert(series);
+                        id
+                    }
+                },
+            };
+            for (field, value) in &point.fields {
+                let ty = value.field_type();
+                if self
+                    .schema
+                    .get(&point.measurement)
+                    .and_then(|fields| fields.get(field))
+                    .is_none()
+                {
+                    let fields = registration.schema.entry(point.measurement.clone()).or_default();
+                    if let Entry::Vacant(new) = fields.entry(field.clone()) {
+                        batch.put(&field_key(&point.measurement, field), &[ty as u8]);
+                        new.insert(ty);
+                    }
+                }
+                let col = match self.cols.get(&sid).and_then(|cols| cols.get(field)) {
+                    Some(&known) => {
+                        if self.col_types.get(&known) != Some(&ty) {
+                            return Err(corrupt("column type disagrees with schema"));
+                        }
+                        known
+                    }
+                    None => {
+                        let cols = registration.cols.entry(sid).or_default();
+                        match cols.entry(field.clone()) {
+                            Entry::Occupied(known) => *known.get(),
+                            Entry::Vacant(new) => {
+                                let id = registration.next_col;
+                                registration.next_col =
+                                    id.checked_add(1).ok_or_else(|| corrupt("exhausted column ids"))?;
+                                registration.col_types.insert(id, ty);
+                                batch.put(&column_key(sid, field), &[&id.to_le_bytes()[..], &[ty as u8]].concat());
+                                new.insert(id);
+                                id
+                            }
+                        }
+                    }
+                };
+                staged
+                    .entry(col)
+                    .or_insert_with(|| ColumnPoints::new(ty))
+                    .push(ts, value.clone())?;
             }
         }
-        staged
+        Ok((staged, registration))
     }
 
-    /// Adds the points of a write to the buffer; their columns are known and
-    /// they have the types of the columns. `room` is the number of points
-    /// that a column of the buffer is to have room for, when it is made.
-    fn apply(&mut self, staged: Batch, room: usize) {
-        self.buffered += batch::points_in(&staged);
-        for (col, points) in staged {
-            match self.buffer.entry(col) {
-                std::collections::hash_map::Entry::Occupied(mut held) => {
-                    held.get_mut()
-                        .append(points)
-                        .expect("the points of a column are of its type");
+    /// Appends without copying existing values. The checkpoint rolls back
+    /// every appended column if either preparation or durable publication fails.
+    fn apply(&mut self, staged: Vec<Batch>, room: usize) -> Result<BufferCheckpoint> {
+        let mut checkpoint = BufferCheckpoint {
+            lengths: HashMap::new(),
+            buffered: self.buffered,
+        };
+        let mut buffered = self.buffered;
+        for batch in &staged {
+            buffered = buffered
+                .checked_add(batch::points_in(batch)?)
+                .ok_or_else(|| corrupt("buffer count overflow"))?;
+            for (&col, points) in batch {
+                if points.ts.len() != points.values.len() {
+                    return Err(corrupt("buffer timestamps and values differ in length"));
                 }
-                std::collections::hash_map::Entry::Vacant(free) => {
-                    let room = room.max(points.len());
-                    let mut buffered = ColumnPoints::with_capacity(points.values.field_type(), room);
-                    buffered.append(points).expect("the points of a column are of its type");
-                    free.insert(buffered);
+                checkpoint
+                    .lengths
+                    .entry(col)
+                    .or_insert_with(|| self.buffer.get(&col).map(ColumnPoints::len));
+            }
+        }
+        for batch in staged {
+            for (col, mut points) in batch {
+                match self.buffer.entry(col) {
+                    Entry::Occupied(mut held) => {
+                        if let Err(error) = held.get_mut().append(points) {
+                            self.restore_buffer(checkpoint);
+                            return Err(error);
+                        }
+                    }
+                    Entry::Vacant(free) => {
+                        points.reserve(room.saturating_sub(points.len()));
+                        free.insert(points);
+                    }
                 }
             }
         }
+        self.buffered = buffered;
+        Ok(checkpoint)
+    }
+
+    fn restore_buffer(&mut self, checkpoint: BufferCheckpoint) {
+        self.buffer.retain(|col, points| match checkpoint.lengths.get(col) {
+            Some(Some(len)) => {
+                points.ts.truncate(*len);
+                points.values.truncate(*len);
+                true
+            }
+            Some(None) => false,
+            None => true,
+        });
+        self.buffered = checkpoint.buffered;
     }
 
     /// Puts a record of the log back in the buffer.
@@ -399,7 +510,7 @@ impl State {
                 "record of the log: a column that is not there or not of that type".into(),
             ));
         }
-        self.apply(staged, 0);
+        self.apply(vec![staged], 0)?;
         Ok(())
     }
 }
@@ -409,7 +520,7 @@ impl State {
 fn check_points(schema: &HashMap<String, HashMap<String, FieldType>>, points: &[Point]) -> Result<()> {
     let mut seen: HashMap<(&str, &str), FieldType> = HashMap::new();
     for p in points {
-        p.validate().map_err(Error::Schema)?;
+        p.validate()?;
         for (f, v) in &p.fields {
             let ty = v.field_type();
             let known = schema.get(&p.measurement).and_then(|m| m.get(f)).copied();
@@ -568,9 +679,9 @@ impl Db {
         st.healthy()?;
         check_points(&st.schema, points)?;
         let mut batch = WriteBatch::new();
-        let staged = st.stage(points, now_ns(), &mut batch);
+        let (staged, registration) = st.stage(points, now_ns(), &mut batch)?;
         let record = batch::encode(&staged);
-        self.write_staged(st, vec![staged], &record, batch)
+        self.write_staged(st, vec![staged], &record, batch, Some(registration))
     }
 
     /// Makes `staged`, whose series and columns are known and whose points
@@ -578,22 +689,51 @@ impl Db {
     /// batch after the other.
     /// `batch` has what is to be stored before the record of the log: the new
     /// series, fields and columns.
-    fn write_staged(&self, st: &mut State, staged: Vec<Batch>, record: &[u8], batch: WriteBatch) -> Result<()> {
-        // What the points are of (series, fields, columns) first, so that no
-        // record of the log is of something that is not there after a crash.
-        if !batch.is_empty() {
-            self.commit(st, &batch)?;
+    fn write_staged(
+        &self,
+        st: &mut State,
+        staged: Vec<Batch>,
+        record: &[u8],
+        batch: WriteBatch,
+        registration: Option<Registration>,
+    ) -> Result<()> {
+        if st.wal.is_none() {
+            return Err(corrupt("missing open log"));
         }
-        let logged = st.wal.as_mut().expect("the log is open").add(record, self.opts.kv.sync);
-        logged.map_err(|e| self.poison(st, e))?;
-        st.wal_records += 1;
-        let room = self.opts.chunk_points;
-        staged.into_iter().for_each(|batch| st.apply(batch, room));
+        let records = st
+            .wal_records
+            .checked_add(1)
+            .ok_or_else(|| corrupt("log record count overflow"))?;
+        let checkpoint = st.apply(staged, self.opts.chunk_points)?;
+        let publish = (|| {
+            // Metadata precedes the WAL, so replay can resolve every column.
+            if !batch.is_empty() {
+                self.commit(st, &batch)?;
+            }
+            let logged = st
+                .wal
+                .as_mut()
+                .ok_or_else(|| corrupt("missing open log"))?
+                .add(record, self.opts.kv.sync);
+            logged.map_err(|error| self.poison(st, error))
+        })();
+        if let Err(error) = publish {
+            st.restore_buffer(checkpoint);
+            return Err(error);
+        }
+        if let Some(metadata) = registration {
+            metadata.publish(st);
+        }
+        st.wal_records = records;
         let wanted = self.opts.chunk_points.saturating_mul(st.buffer.len());
         if st.buffered >= self.opts.flush_points.max(wanted.min(MAX_BUFFERED_POINTS)) {
             // The points are already durable: a failed flush only poisons
             // the database (reported by the next call), the write stands.
-            let _ = self.flush_locked(st);
+            if let Err(error) = self.flush_locked(st) {
+                if st.poisoned.is_none() {
+                    st.deferred = Some(Arc::new(BackgroundError(error)));
+                }
+            }
         }
         Ok(())
     }
@@ -610,7 +750,9 @@ impl Db {
                 Some((batch::encode_body(&staged), staged, lines))
             };
             let threads = par::threads_for(self.opts.threads);
-            par::map(threads, pieces, parse).into_iter().collect::<Option<Vec<_>>>()
+            par::map(threads, pieces, parse)?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
         };
         let lines = parsed.iter().flatten().map(|p| p.2).sum::<usize>();
         if let Some(parsed) = parsed.filter(|_| lines > 0) {
@@ -618,7 +760,7 @@ impl Db {
             let record = batch::record(&bodies);
             let mut guard = self.state.lock();
             guard.healthy()?;
-            self.write_staged(&mut guard, staged, &record, WriteBatch::new())?;
+            self.write_staged(&mut guard, staged, &record, WriteBatch::new(), None)?;
             self.fast_writes.fetch_add(1, Ordering::Relaxed);
             return Ok(lines);
         }
@@ -671,7 +813,9 @@ impl Db {
     /// Every later call fails until the database is opened again, which
     /// recovers what was acknowledged.
     fn poison(&self, st: &mut State, e: flashkv::Error) -> Error {
-        let first_error = st.poisoned.get_or_insert_with(|| Arc::new(e));
+        let first_error = st
+            .poisoned
+            .get_or_insert_with(|| Arc::new(flashkv::error::BackgroundError(e)));
         Error::Kv(flashkv::Error::Background(Arc::clone(first_error)))
     }
 
@@ -686,9 +830,34 @@ impl Db {
         let mut batch = WriteBatch::new();
         let mut written = Vec::new();
         let partition = self.opts.partition;
-        let columns: Vec<(u64, ColumnPoints)> = std::mem::take(&mut st.buffer).into_iter().collect();
-        let build = |(col, points): (u64, ColumnPoints)| {
-            let chunk = Chunk::from_columns(points.ts, points.values);
+        // Keep the acknowledged buffer until every worker and storage write
+        // succeeds. A worker failure must not consume replayable live points.
+        let columns: Vec<_> = st.buffer.iter().collect();
+        let build = |(&col, points): (&u64, &ColumnPoints)| -> Result<Vec<_>> {
+            if points.ts.windows(2).all(|pair| pair[0] < pair[1]) {
+                let runs = partition.runs(&points.ts);
+                if let [(bucket, _)] = runs.as_slice() {
+                    let stats = Chunk::column_stats(&points.ts, &points.values)
+                        .ok_or_else(|| corrupt("empty flush partition"))?;
+                    return Ok(vec![(
+                        col,
+                        *bucket,
+                        Chunk::encode_column(&points.ts, &points.values),
+                        stats,
+                    )]);
+                }
+                return runs
+                    .into_iter()
+                    .map(|(bucket, range)| {
+                        let timestamps = &points.ts[range.clone()];
+                        let values = points.values.range(range.start, range.end);
+                        let stats =
+                            Chunk::column_stats(timestamps, &values).ok_or_else(|| corrupt("empty flush partition"))?;
+                        Ok((col, bucket, Chunk::encode_column(timestamps, &values), stats))
+                    })
+                    .collect();
+            }
+            let chunk = Chunk::from_columns(points.ts.clone(), points.values.clone());
             let runs = partition.runs(chunk.timestamps());
             let parts: Vec<(i64, Chunk)> = match runs.as_slice() {
                 [(bucket, _)] => vec![(*bucket, chunk)],
@@ -697,30 +866,39 @@ impl Db {
                     .map(|(b, r)| (b, chunk.slice(r.start, r.end)))
                     .collect(),
             };
-            let encoded: Vec<_> = parts
+            parts
                 .into_iter()
                 .map(|(bucket, part)| {
-                    let stats = part.stats().expect("a part has points");
-                    (col, bucket, part.encode(), stats)
+                    let stats = part.stats().ok_or_else(|| corrupt("empty flush partition"))?;
+                    Ok((col, bucket, part.encode(), stats))
                 })
-                .collect();
-            encoded
+                .collect()
         };
         let threads = par::threads_for(self.opts.threads);
-        for (col, bucket, chunk, stats) in par::map(threads, columns, build).into_iter().flatten() {
-            st.seq += 1;
-            let key = data_key(col, bucket, st.seq);
-            batch.put(&key, &chunk);
-            batch.put(&stats_key(&key), &stats.encode());
-            written.push((col, (bucket, st.seq), stats));
+        let mut sequence = st.seq;
+        for outcome in par::map(threads, columns, build)? {
+            for (col, bucket, chunk, stats) in outcome? {
+                sequence = sequence
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("exhausted chunk sequences"))?;
+                let key = data_key(col, bucket, sequence);
+                batch.put(&key, &chunk);
+                batch.put(&stats_key(&key), &stats.encode());
+                written.push((col, (bucket, sequence), stats));
+            }
         }
         // From now on, writes go to a new log: the points of the old ones are
         // in these chunks, and the first log to read is the new one.
-        let next = st.wal_gen + 1;
+        let next = st
+            .wal_gen
+            .checked_add(1)
+            .ok_or_else(|| corrupt("exhausted log generations"))?;
         let wal = self.start_wal(next).map_err(|e| self.poison(st, e))?;
         batch.put(WAL_KEY, &next.to_le_bytes());
-        batch.put(META_SEQ, &st.seq.to_le_bytes());
+        batch.put(META_SEQ, &sequence.to_le_bytes());
         self.commit(st, &batch)?;
+        st.seq = sequence;
+        st.buffer.clear();
         st.wal = Some(wal);
         let older = std::mem::take(&mut st.wal_older);
         for gen in older.into_iter().chain([st.wal_gen]) {
@@ -747,12 +925,21 @@ impl Db {
         st.healthy()?;
         let mut targets = Vec::new();
         for sid in st.index.lookup(&q.measurement, &q.filters) {
-            let Some(&col) = st.cols[&sid].get(&q.field) else {
+            let cols = st
+                .cols
+                .get(&sid)
+                .ok_or_else(|| corrupt("indexed series has no columns"))?;
+            let Some(&col) = cols.get(&q.field) else {
                 continue;
             };
+            let series = st
+                .index
+                .series(sid)
+                .ok_or_else(|| corrupt("missing indexed series"))?
+                .clone();
             let stored = st.stats_of(&self.kv, col)?;
             targets.push(Target {
-                series: st.index.series(sid).expect("indexed").clone(),
+                series,
                 col,
                 buffered: st.buffer.get(&col).cloned(),
                 stored,
@@ -838,13 +1025,13 @@ impl Db {
             pieces.sort_by_key(|p| p.stats.min_ts);
             let mut aggregator = Aggregator::new(q, agg);
             for piece in pieces {
-                if aggregator.covers(&piece.stats) {
-                    aggregator.push_stats(&piece.stats);
+                if aggregator.push_stats(&piece.stats)? {
                     continue;
                 }
                 let chunk = self.load(snapshot, col, piece)?;
-                let values = Slice::of(chunk.column()).expect("the chunks are of numbers");
-                aggregator.push(chunk.timestamps(), values);
+                let values =
+                    Slice::of(chunk.column()).ok_or_else(|| corrupt("numeric statistics for a non-numeric chunk"))?;
+                aggregator.push(chunk.timestamps(), values)?;
             }
             return query::fill_windows(aggregator.finish(), q, budget);
         }
@@ -919,7 +1106,7 @@ impl Db {
             }
         } else {
             let threads = par::threads_for(self.opts.threads);
-            for outcome in par::map(threads, targets, |t| evaluate(t, max)) {
+            for outcome in par::map(threads, targets, |t| evaluate(t, max))? {
                 let (series, points) = outcome?;
                 push_rows(&mut rows, &series, points);
             }
@@ -984,6 +1171,7 @@ impl Db {
     /// the text to an empty database gives one with the same data. The whole
     /// database is built in memory.
     pub fn dump(&self) -> Result<String> {
+        self.state.lock().healthy()?;
         let mut points: BTreeMap<(String, i64), Point> = BTreeMap::new();
         for m in self.measurements() {
             for f in self.fields(&m).into_keys() {
@@ -1025,7 +1213,11 @@ impl Db {
 
     /// Closes the store; buffered points stay in the WAL and are replayed.
     pub fn close(self) -> Result<()> {
-        self.state.lock().wal.as_mut().expect("the log is open").sync()?;
+        {
+            let mut guard = self.state.lock();
+            guard.healthy()?;
+            guard.wal.as_mut().ok_or_else(|| corrupt("missing open log"))?.sync()?;
+        }
         Ok(self.kv.close()?)
     }
 }
@@ -1308,9 +1500,18 @@ pub(crate) mod tests {
             Point::new("new").field("x", FieldValue::Bool(true)),
         ];
         assert!(db.write_points(&mixed).is_err());
-        assert!(db.write_points(&[Point::new("empty")]).is_err());
+        assert!(matches!(
+            db.write_points(&[Point::new("empty")]),
+            Err(Error::Validation(lineproto::ValidationError::MissingFields))
+        ));
         assert_eq!(db.stats().buffered_points, 1, "nothing from the failed batches");
-        assert!(db.write_lines("bad line").is_err());
+        assert!(matches!(
+            db.write_lines("bad line"),
+            Err(Error::Parse {
+                line: 1,
+                source: lineproto::ParseError::ExpectedPair { .. },
+            })
+        ));
         assert!(db.write_lines("cpu,host=a usage=1i 5").is_err());
         db.write_lines("log msg=\"hi\" 1").unwrap();
         assert!(db.query(&Query::new("log", "msg").agg(Agg::Sum)).is_err());

@@ -44,7 +44,8 @@
 //! cluster again without being told: [`ReplicatedDb::open`] starts from the
 //! saved addresses, the `peers` it is given win over them, and
 //! [`ReplicatedDb::set_peer`] saves every change. A missing or damaged file
-//! means no saved addresses (the node can be told again).
+//! means no saved addresses (the node can be told again). Other read failures,
+//! such as permission or device errors, are returned to the caller.
 //!
 //! **Reads.** [`ReplicatedDb::query`] reads this node's copy, which lags the
 //! leader by at most the entries not yet applied. [`ReplicatedDb::query_consistent`]
@@ -59,7 +60,6 @@ use raft::{
     Config, FileStorage, Index, LogEntry, Node, NodeId, Server, ServerOptions, Snapshot, StateMachine, Transport,
 };
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -82,46 +82,29 @@ const RETAIN: &str = "#retain ";
 /// How many refusals are kept for the writers that have not asked yet.
 const KEPT_REFUSALS: usize = 1024;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The Raft layer: `NotLeader(hint)`, `Timeout`, `Stopped`, storage...
-    Raft(raft::Error),
+    #[error("raft: {0}")]
+    Raft(#[from] raft::Error),
+    /// The running Raft server, including typed state-machine failures.
+    #[error("raft: {0}")]
+    Server(#[from] raft::server::Error<tsvdb::Error>),
     /// The database: malformed line protocol, an invalid query, storage.
-    Db(tsvdb::Error),
-    Io(io::Error),
+    #[error("database: {0}")]
+    Db(#[from] tsvdb::Error),
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
     /// The write committed, and every node refused it when applying it.
-    Rejected(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Raft(e) => write!(f, "raft: {e}"),
-            Error::Db(e) => write!(f, "database: {e}"),
-            Error::Io(e) => write!(f, "io: {e}"),
-            Error::Rejected(why) => write!(f, "write refused: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<raft::Error> for Error {
-    fn from(e: raft::Error) -> Self {
-        Error::Raft(e)
-    }
-}
-
-impl From<tsvdb::Error> for Error {
-    fn from(e: tsvdb::Error) -> Self {
-        Error::Db(e)
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Error::Io(e)
-    }
+    #[error("write refused: {0}")]
+    Rejected(#[source] tsvdb::Error),
+    /// Both shutdown steps failed; the note is attempted even if Raft failed.
+    #[error("raft: {server}; io: {note}")]
+    Shutdown {
+        #[source]
+        server: raft::server::Error<tsvdb::Error>,
+        note: io::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -181,21 +164,25 @@ struct Shared {
     db: Arc<Db>,
     counters: Counters,
     /// Why entries were refused, until the writer asks.
-    refused: Mutex<BTreeMap<Index, String>>,
+    refused: Mutex<BTreeMap<Index, tsvdb::Error>>,
     /// The last entry applied, and the last one noted in `note`.
     progress: Mutex<(Index, Index)>,
     note: PathBuf,
 }
 
 /// The payload of a file that holds one CRC-framed record; a missing or
-/// damaged file has none.
-fn read_framed(path: &Path) -> Option<Vec<u8>> {
-    let bytes = fs::read(path).ok()?;
+/// damaged file has none. Unexpected I/O failures are not recoverable here.
+fn read_framed(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let (records, end) = flashkv::log::parse(&bytes);
-    match records.as_slice() {
+    Ok(match records.as_slice() {
         [r] if end == bytes.len() => Some(r.to_vec()),
         _ => None,
-    }
+    })
 }
 
 /// Replaces the file by one that holds `payload` as a CRC-framed record: it is
@@ -210,17 +197,17 @@ fn write_framed(path: &Path, payload: &[u8]) -> io::Result<()> {
 
 /// The note: the index, in one CRC-framed record. A missing or damaged note
 /// means 0: replay from the start of the log.
-fn read_note(path: &Path) -> Index {
-    read_framed(path)
+fn read_note(path: &Path) -> io::Result<Index> {
+    Ok(read_framed(path)?
         .and_then(|r| <[u8; 8]>::try_from(r).ok())
-        .map_or(0, u64::from_le_bytes)
+        .map_or(0, u64::from_le_bytes))
 }
 
 type Peers = BTreeMap<NodeId, SocketAddr>;
 
 /// The saved peers: one `id address` line each, in one framed record. A file
 /// that is missing, damaged or not what it should be has none.
-fn read_peers(path: &Path) -> Peers {
+fn read_peers(path: &Path) -> io::Result<Peers> {
     let parse = |text: String| -> Option<Peers> {
         let line = |line: &str| {
             let (id, addr) = line.split_once(' ')?;
@@ -228,10 +215,10 @@ fn read_peers(path: &Path) -> Peers {
         };
         text.lines().map(line).collect()
     };
-    read_framed(path)
+    Ok(read_framed(path)?
         .and_then(|r| String::from_utf8(r).ok())
         .and_then(parse)
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 fn write_peers(path: &Path, peers: &Peers) -> io::Result<()> {
@@ -265,7 +252,7 @@ impl Shared {
         }
     }
 
-    fn refuse(&self, index: Index, why: String) {
+    fn refuse(&self, index: Index, why: tsvdb::Error) {
         Counters::bump(&self.counters.refused_entries);
         let mut refused = self.refused.lock();
         refused.insert(index, why);
@@ -287,7 +274,9 @@ struct App {
 }
 
 impl StateMachine for App {
-    fn apply(&mut self, entry: &LogEntry) -> std::result::Result<(), String> {
+    type Error = tsvdb::Error;
+
+    fn apply(&mut self, entry: &LogEntry) -> tsvdb::Result<()> {
         let shared = &self.shared;
         // Everything up to the note is in the database already.
         if entry.index <= shared.applied() {
@@ -302,31 +291,31 @@ impl StateMachine for App {
             Ok(()) => Counters::bump(&shared.counters.applied_entries),
             // These follow from the data, so every node refuses the entry.
             Err(e @ (tsvdb::Error::Schema(_) | tsvdb::Error::Parse { .. } | tsvdb::Error::Query(_))) => {
-                shared.refuse(entry.index, e.to_string());
+                shared.refuse(entry.index, e);
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         }
-        shared.advance(entry.index).map_err(|e| e.to_string())
+        Ok(shared.advance(entry.index)?)
     }
 
-    fn restore(&mut self, s: &Snapshot) -> std::result::Result<(), String> {
+    fn restore(&mut self, s: &Snapshot) -> tsvdb::Result<()> {
         let shared = &self.shared;
         // A database that has applied the entries behind the snapshot has it.
         if s.index <= shared.applied() {
             return Ok(());
         }
-        let text = flashkv::lz::decompress(&s.data).map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&text);
-        shared.db.write_lines(&text).map_err(|e| e.to_string())?;
+        let decompressed = flashkv::lz::decompress(&s.data)?;
+        let text = String::from_utf8_lossy(&decompressed);
+        shared.db.write_lines(&text)?;
         Counters::bump(&shared.counters.restores);
         shared.progress.lock().0 = s.index;
-        shared.write_note().map_err(|e| e.to_string())
+        Ok(shared.write_note()?)
     }
 
-    fn snapshot(&mut self) -> std::result::Result<Vec<u8>, String> {
+    fn snapshot(&mut self) -> tsvdb::Result<Vec<u8>> {
         let shared = &self.shared;
-        shared.write_note().map_err(|e| e.to_string())?;
-        let text = shared.db.dump().map_err(|e| e.to_string())?;
+        shared.write_note()?;
+        let text = shared.db.dump()?;
         Ok(flashkv::lz::compress(text.as_bytes()))
     }
 }
@@ -350,7 +339,7 @@ fn now_ns() -> i64 {
 
 /// A tsvdb node of a Raft cluster; see the module docs.
 pub struct ReplicatedDb {
-    server: Server,
+    server: Server<tsvdb::Error>,
     shared: Arc<Shared>,
     /// Where the peers are saved, and the lock that keeps two saves apart.
     peers_file: PathBuf,
@@ -410,16 +399,16 @@ impl ReplicatedDb {
         };
         let node = Node::new(cfg, storage)?;
         let peers_file = dir.join("peers");
-        let saved = read_peers(&peers_file);
+        let saved = read_peers(&peers_file)?;
         let mut known = saved.clone();
         known.extend(peers.iter().copied());
         for (&peer, &addr) in &known {
-            transport.set_peer(peer, addr);
+            transport.set_peer(peer, addr)?;
         }
         if known != saved {
             write_peers(&peers_file, &known)?;
         }
-        let applied = read_note(&note);
+        let applied = read_note(&note)?;
         let shared = Arc::new(Shared {
             db,
             counters: Counters::default(),
@@ -428,7 +417,7 @@ impl ReplicatedDb {
             note,
         });
         let app = App { shared: shared.clone() };
-        let server = Server::start(node, transport, app, opts.raft);
+        let server = Server::start(node, transport, app, opts.raft)?;
         Ok(ReplicatedDb {
             server,
             shared,
@@ -453,12 +442,12 @@ impl ReplicatedDb {
     /// after a restart. The address is in use even if saving it fails.
     pub fn set_peer(&self, id: NodeId, addr: SocketAddr) -> Result<()> {
         let _one_at_a_time = self.peers_lock.lock();
-        self.server.set_peer(id, addr);
+        self.server.set_peer(id, addr)?;
         Ok(write_peers(&self.peers_file, &self.server.transport().peers())?)
     }
 
     /// The Raft server: role, leader, voters, membership changes.
-    pub fn server(&self) -> &Server {
+    pub fn server(&self) -> &Server<tsvdb::Error> {
         &self.server
     }
 
@@ -477,7 +466,7 @@ impl ReplicatedDb {
         }
     }
 
-    /// Writes line protocol through the leader (`Error::Raft(NotLeader(..))`
+    /// Writes line protocol through the leader (a server `NotLeader` error
     /// elsewhere) and waits up to `timeout` for the leader to apply it.
     /// Returns the number of points. Malformed text is refused before it
     /// reaches the log; a write that the database refuses when applying it
@@ -541,17 +530,27 @@ impl ReplicatedDb {
         self.query(q)
     }
 
-    /// Stops the node and notes how far it has applied the log. Also done
-    /// on drop, which ignores a failure to write the note (it costs a replay).
+    /// Stops the node and notes how far it has applied the log, even when
+    /// stopping Raft reports a failure. If both steps fail, [`Error::Shutdown`]
+    /// retains both causes. Also done on drop, which can only log failures.
     pub fn shutdown(&self) -> Result<()> {
-        self.server.shutdown();
-        Ok(self.shared.write_note()?)
+        let stopped = self.server.shutdown();
+        let noted = self.shared.write_note();
+        match (stopped, noted) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(server), Ok(())) => Err(Error::Server(server)),
+            (Ok(()), Err(note)) => Err(Error::Io(note)),
+            (Err(server), Err(note)) => Err(Error::Shutdown { server, note }),
+        }
     }
 }
 
 impl Drop for ReplicatedDb {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Err(error) = self.shutdown() {
+            // Drop cannot return the error; even stderr may be unavailable.
+            let _ = writeln!(io::stderr(), "replicated database shutdown failed: {error}");
+        }
     }
 }
 
@@ -923,9 +922,12 @@ mod tests {
         fault.fail_after(0);
         // The entry commits, but this node cannot write it: it stops.
         let err = node.write_lines("cpu,host=a usage=2 20", LONG).unwrap_err();
-        assert_eq!(err.to_string(), "raft: the server has stopped");
+        assert!(matches!(err, Error::Server(raft::server::Error::Failed(_))), "{err}");
         let why = node.server().failure().unwrap();
-        assert!(why.starts_with("state machine: storage"), "{why}");
+        assert!(
+            matches!(why.as_ref(), raft::server::Error::App(tsvdb::Error::Kv(_))),
+            "{why}"
+        );
         drop(node);
         let _ = fs::remove_dir_all(dir);
     }
@@ -961,7 +963,10 @@ mod tests {
         for (e, want) in [
             (Error::from(raft::Error::Timeout), "raft: timed out"),
             (Error::from(io::Error::other("full")), "io: full"),
-            (Error::Rejected("no".into()), "write refused: no"),
+            (
+                Error::Rejected(tsvdb::Error::Schema("no".into())),
+                "write refused: schema conflict: no",
+            ),
             (
                 Error::from(tsvdb::Error::Query("q".into())),
                 "database: invalid query: q",
@@ -1038,16 +1043,16 @@ mod tests {
         app.apply(&entry(2, "cpu,host=a usage=2i 20\n")).unwrap();
         app.apply(&entry(3, "garbage")).unwrap();
         assert_eq!(shared.counters.refused_entries.load(Ordering::Relaxed), 2);
-        assert!(shared.refused.lock()[&2].contains("schema conflict"));
-        assert!(shared.refused.lock()[&3].contains("line 1"));
+        assert!(matches!(shared.refused.lock()[&2], tsvdb::Error::Schema(_)));
+        assert!(matches!(shared.refused.lock()[&3], tsvdb::Error::Parse { line: 1, .. }));
         assert_eq!(shared.applied(), 3, "a refused entry is applied too");
 
-        assert_eq!(read_note(&shared.note), 0);
+        assert_eq!(read_note(&shared.note).unwrap(), 0);
         app.apply(&entry(NOTE_EVERY + 3, "cpu,host=a usage=4 40\n")).unwrap();
-        assert_eq!(read_note(&shared.note), NOTE_EVERY + 3);
+        assert_eq!(read_note(&shared.note).unwrap(), NOTE_EVERY + 3);
 
         for i in 0..KEPT_REFUSALS as u64 + 5 {
-            shared.refuse(1_000 + i, "x".into());
+            shared.refuse(1_000 + i, tsvdb::Error::Schema("x".into()));
         }
         let kept = shared.refused.lock();
         assert_eq!(kept.len(), KEPT_REFUSALS);
@@ -1092,7 +1097,9 @@ mod tests {
             let index = 10 + i as u64;
             app.apply(&entry(index, &format!("{RETAIN}{bad}\n"))).unwrap();
             assert!(
-                shared.refused.lock()[&index].contains("malformed retention order"),
+                shared.refused.lock()[&index]
+                    .to_string()
+                    .contains("malformed retention order"),
                 "{bad}"
             );
         }
@@ -1108,14 +1115,14 @@ mod tests {
         let (mut app, dir) = app("app-fails", opts);
         fault.fail_after(0);
         let err = app.apply(&entry(1, "cpu,host=a usage=1 10\n")).unwrap_err();
-        assert!(err.starts_with("storage"), "{err}");
+        assert!(matches!(err, tsvdb::Error::Kv(_)), "{err}");
         assert_eq!(app.shared.applied(), 0);
 
         let (mut app, dir2) = app_with_bad_note("note-apply");
         let err = app
             .apply(&entry(NOTE_EVERY + 1, "cpu,host=a usage=1 10\n"))
             .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(matches!(err, tsvdb::Error::Kv(flashkv::Error::Io(_))), "{err}");
         for d in [dir, dir2] {
             let _ = fs::remove_dir_all(d);
         }
@@ -1136,7 +1143,11 @@ mod tests {
             .unwrap();
         source.apply(&entry(2, "cpu,host=a usage=3 20\n")).unwrap();
         let data = source.snapshot().unwrap();
-        assert_eq!(read_note(&source.shared.note), 2, "taking a snapshot writes the note");
+        assert_eq!(
+            read_note(&source.shared.note).unwrap(),
+            2,
+            "taking a snapshot writes the note"
+        );
         let snapshot = Snapshot {
             index: 2,
             term: 1,
@@ -1150,7 +1161,7 @@ mod tests {
             (shared.applied(), shared.counters.restores.load(Ordering::Relaxed)),
             (2, 1)
         );
-        assert_eq!(read_note(&shared.note), 2);
+        assert_eq!(read_note(&shared.note).unwrap(), 2);
         for host in ["a", "b"] {
             assert_eq!(
                 shared.db.query(&usage(host)).unwrap(),
@@ -1222,28 +1233,28 @@ mod tests {
         let dir = tmpdir("notes");
         fs::create_dir_all(&dir).unwrap();
         let note = dir.join("applied");
-        assert_eq!(read_note(&note), 0, "no note");
+        assert_eq!(read_note(&note).unwrap(), 0, "no note");
         let write = |bytes: &[u8]| fs::write(&note, bytes).unwrap();
         let mut good = Vec::new();
         flashkv::log::frame(&mut good, &77u64.to_le_bytes());
         write(&good);
-        assert_eq!(read_note(&note), 77);
+        assert_eq!(read_note(&note).unwrap(), 77);
         let mut trailing = good.clone();
         trailing.push(0);
         write(&trailing);
-        assert_eq!(read_note(&note), 0, "junk after the record");
+        assert_eq!(read_note(&note).unwrap(), 0, "junk after the record");
         let mut flipped = good.clone();
         flipped[9] ^= 1;
         write(&flipped);
-        assert_eq!(read_note(&note), 0, "bad checksum");
+        assert_eq!(read_note(&note).unwrap(), 0, "bad checksum");
         let mut short = Vec::new();
         flashkv::log::frame(&mut short, &[1, 2, 3]);
         write(&short);
-        assert_eq!(read_note(&note), 0, "wrong size");
+        assert_eq!(read_note(&note).unwrap(), 0, "wrong size");
         let mut two = good.clone();
         two.extend(&good);
         write(&two);
-        assert_eq!(read_note(&note), 0, "two records");
+        assert_eq!(read_note(&note).unwrap(), 0, "two records");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1256,12 +1267,12 @@ mod tests {
         let dir = tmpdir("peers-read");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("peers");
-        assert!(read_peers(&file).is_empty(), "no file");
+        assert!(read_peers(&file).unwrap().is_empty(), "no file");
         let framed = |payload: &[u8]| {
             let mut out = Vec::new();
             flashkv::log::frame(&mut out, payload);
             fs::write(&file, out).unwrap();
-            read_peers(&file)
+            read_peers(&file).unwrap()
         };
         let want: Peers = [(2, addr("127.0.0.1:7002")), (3, addr("[::1]:7003"))].into();
         assert_eq!(framed(b"2 127.0.0.1:7002\n3 [::1]:7003\n"), want);
@@ -1273,7 +1284,7 @@ mod tests {
         assert!(framed(&[0xff, 0xfe]).is_empty(), "not text");
         // ... and so does a file that is not one intact record.
         fs::write(&file, b"2 127.0.0.1:7002\n").unwrap();
-        assert!(read_peers(&file).is_empty(), "no framing");
+        assert!(read_peers(&file).unwrap().is_empty(), "no framing");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1292,13 +1303,13 @@ mod tests {
 
         let node = open(&[]).unwrap();
         assert_eq!(peers(&node), [(2, two), (3, three)].into());
-        assert_eq!(read_peers(&dir.join("peers")), peers(&node));
+        assert_eq!(read_peers(&dir.join("peers")).unwrap(), peers(&node));
         drop(node);
         // What the node is told wins over what it saved, and is saved too.
         let node = open(&[(3, four)]).unwrap();
         assert_eq!(peers(&node), [(2, two), (3, four)].into());
         drop(node);
-        assert_eq!(read_peers(&dir.join("peers")), [(2, two), (3, four)].into());
+        assert_eq!(read_peers(&dir.join("peers")).unwrap(), [(2, two), (3, four)].into());
         // A damaged file is the same as none.
         fs::write(dir.join("peers"), b"junk").unwrap();
         let node = open(&[(5, two)]).unwrap();

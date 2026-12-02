@@ -99,16 +99,29 @@ impl Db {
             .iter()
             .map(|k| self.chunk_at(snapshot, k))
             .collect::<Result<Vec<_>>>()?;
-        let ty = chunks[0].field_type();
+        let first = chunks
+            .first()
+            .ok_or_else(|| Error::Corrupt("empty compaction group".into()))?;
+        let ty = first.field_type();
+        if chunks.iter().any(|chunk| chunk.is_empty() || chunk.field_type() != ty) {
+            return Err(Error::Corrupt(
+                "compaction group has empty chunks or inconsistent column types".into(),
+            ));
+        }
         let points = chunks.iter().flat_map(Chunk::points).collect();
-        let merged = Chunk::from_points(ty, points).expect("a column has a single type");
-        let (newest, older) = data_keys.split_last().expect("at least two chunks");
+        let merged = Chunk::from_points(ty, points)?;
+        let (newest, older) = data_keys
+            .split_last()
+            .ok_or_else(|| Error::Corrupt("empty compaction keys".into()))?;
+        let stats = merged
+            .stats()
+            .ok_or_else(|| Error::Corrupt("empty merged chunk".into()))?;
         for k in older {
             batch.delete(k);
             batch.delete(&stats_key(k));
         }
         batch.put(newest, &merged.encode());
-        let stats = merged.stats().expect("a merged chunk has points");
+
         batch.put(&stats_key(newest), &stats.encode());
         Ok(Some(Merged {
             removed: older.to_vec(),
@@ -141,32 +154,36 @@ impl Db {
 /// Periodic background compaction; stops on [`Compactor::stop`] or drop.
 pub struct Compactor {
     stop: mpsc::Sender<()>,
-    handle: JoinHandle<u64>,
+    handle: JoinHandle<Result<u64>>,
 }
 
 impl Compactor {
-    /// Compacts now and then every `every` until stopped.
-    pub fn start(db: Arc<Db>, every: Duration) -> Compactor {
+    /// Compacts now and then every `every` until stopped or a pass fails.
+    /// Thread creation failures are returned to the caller.
+    pub fn start(db: Arc<Db>, every: Duration) -> Result<Compactor> {
         let (stop, rx) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let mut passes = 0;
+        let handle = thread::Builder::new().name("tsvdb-compactor".into()).spawn(move || {
+            let mut passes = 0u64;
             loop {
-                let _ = db.compact();
-                passes += 1;
+                db.compact()?;
+                passes = passes
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corrupt("compactor pass count overflow".into()))?;
                 match rx.recv_timeout(every) {
                     Err(RecvTimeoutError::Timeout) => {}
-                    _ => return passes,
+                    _ => return Ok(passes),
                 }
             }
-        });
-        Compactor { stop, handle }
+        })?;
+        Ok(Compactor { stop, handle })
     }
 
-    /// Stops the thread; returns how many passes it ran.
-    pub fn stop(self) -> u64 {
+    /// Stops the thread; returns the completed pass count, or its failure.
+    pub fn stop(self) -> Result<u64> {
         let Compactor { stop, handle } = self;
-        let _ = stop.send(());
-        handle.join().expect("compactor thread panicked")
+        // Disconnecting wakes recv_timeout even if the worker already exited.
+        drop(stop);
+        handle.join().map_err(|_| Error::WorkerPanic("compactor"))?
     }
 }
 
@@ -296,14 +313,14 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         };
-        let c = Compactor::start(db.clone(), Duration::from_millis(1));
+        let c = Compactor::start(db.clone(), Duration::from_millis(1)).unwrap();
         merged(1);
         // One more chunk makes two in the partition again: only a later pass
         // of the thread can merge them.
         db.write_points(&[cpu("a", 2, 1.0)]).unwrap();
         db.flush().unwrap();
         merged(2);
-        assert!(c.stop() >= 2);
+        assert!(c.stop().unwrap() >= 2);
         assert_eq!(db.stats().compactions, 2);
         assert_eq!(db.query(&Query::new("cpu", "usage")).unwrap().len(), 3);
         std::fs::remove_dir_all(&dir).unwrap();

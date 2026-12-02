@@ -12,7 +12,7 @@ use flashkv::WriteBatch;
 use pcapfast::synth::{self, SynthOptions};
 use pcapfast::{parse_bytes, parse_file, Format, ParseOptions};
 use raft::{NetOptions, NodeId, Secret, ServerOptions, Transport};
-use std::error::Error;
+
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -24,9 +24,24 @@ use std::time::{Duration, Instant};
 use tsvdb::time::{now_ns, parse_duration, parse_time};
 use tsvdb::{query, Agg, Align, Db, DbOptions, Fill, Query};
 
+mod error;
 mod tsbs;
 
-pub type Res<T> = Result<T, Box<dyn Error>>;
+pub use error::{Error, NumberParseError};
+
+pub type Res<T> = Result<T, Error>;
+
+/// Keeps both failures when an operation and its cleanup (or another worker) fail.
+fn combine_results<T>(primary: Res<T>, secondary: Res<()>) -> Res<T> {
+    match (primary, secondary) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(primary_error), Err(secondary_error)) => Err(Error::Combined {
+            primary: Box::new(primary_error),
+            secondary: Box::new(secondary_error),
+        }),
+    }
+}
 
 pub const USAGE: &str = "\
 usage: bench <command> [args]
@@ -199,7 +214,9 @@ impl Args {
         while let Some(a) = it.next() {
             match a.strip_prefix("--") {
                 Some(name) => {
-                    let v = it.next().ok_or(format!("--{name} needs a value"))?;
+                    let v = it
+                        .next()
+                        .ok_or_else(|| Error::MissingFlagValue { flag: name.to_string() })?;
                     out.flags.push((name.to_string(), v.clone()));
                 }
                 None => out.pos.push(a.clone()),
@@ -211,7 +228,7 @@ impl Args {
     fn check(&self, allowed: &[&str]) -> Res<()> {
         let allowed: Vec<&str> = allowed.iter().chain(&STORAGE_FLAGS).copied().collect();
         match self.flags.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-            Some((k, _)) => Err(format!("unknown flag --{k}").into()),
+            Some((k, _)) => Err(Error::UnknownFlag { flag: k.clone() }),
             None => Ok(()),
         }
     }
@@ -233,35 +250,65 @@ impl Args {
     }
 
     fn req(&self, name: &str) -> Res<&str> {
-        Ok(self.get(name).ok_or(format!("missing --{name}"))?)
+        self.get(name)
+            .ok_or_else(|| Error::MissingFlag { flag: name.to_string() })
     }
 
     fn pos(&self, i: usize, what: &str) -> Res<&str> {
-        Ok(self.pos.get(i).ok_or(format!("missing {what}"))?)
+        self.pos
+            .get(i)
+            .map(String::as_str)
+            .ok_or_else(|| Error::MissingArgument {
+                argument: what.to_string(),
+            })
     }
 
-    fn opt<T: FromStr>(&self, name: &str) -> Res<Option<T>> {
-        match self.get(name) {
-            None => Ok(None),
-            Some(s) => Ok(Some(s.parse().map_err(|_| format!("--{name}: invalid number {s:?}"))?)),
-        }
+    fn opt<T: FromStr>(&self, name: &str) -> Res<Option<T>>
+    where
+        T::Err: Into<NumberParseError>,
+    {
+        self.get(name).map(|value| parse_number(name, value)).transpose()
     }
 
-    fn num<T: FromStr>(&self, name: &str, default: T) -> Res<T> {
+    fn num<T: FromStr>(&self, name: &str, default: T) -> Res<T>
+    where
+        T::Err: Into<NumberParseError>,
+    {
         Ok(self.opt(name)?.unwrap_or(default))
     }
 
     /// `--name`, a time (see `parse_time`), if given.
     fn time(&self, name: &str) -> Res<Option<i64>> {
-        let parse = |s| parse_time(s, now_ns()).ok_or(format!("--{name}: invalid time {s:?}"));
-        Ok(self.get(name).map(parse).transpose()?)
+        let parse = |s: &str| {
+            parse_time(s, now_ns()).ok_or_else(|| Error::InvalidTime {
+                flag: name.to_string(),
+                value: s.to_string(),
+            })
+        };
+        self.get(name).map(parse).transpose()
     }
 
     /// `--name`, a duration (see `parse_duration`), if given.
     fn duration(&self, name: &str) -> Res<Option<i64>> {
-        let parse = |s| parse_duration(s).ok_or(format!("--{name}: invalid duration {s:?}"));
-        Ok(self.get(name).map(parse).transpose()?)
+        let parse = |s: &str| {
+            parse_duration(s).ok_or_else(|| Error::InvalidDuration {
+                flag: name.to_string(),
+                value: s.to_string(),
+            })
+        };
+        self.get(name).map(parse).transpose()
     }
+}
+
+fn parse_number<T: FromStr>(flag: &str, value: &str) -> Res<T>
+where
+    T::Err: Into<NumberParseError>,
+{
+    value.parse().map_err(|source: T::Err| Error::InvalidNumber {
+        flag: flag.to_string(),
+        value: value.to_string(),
+        source: source.into(),
+    })
 }
 
 /// The storage options of the command line, over `base` (flashkv's own for
@@ -290,7 +337,7 @@ fn gen_pcap(a: &Args) -> Res<String> {
     let format = match a.get("format").unwrap_or("pcap") {
         "pcap" => Format::Pcap,
         "pcapng" => Format::PcapNg,
-        f => return Err(format!("unknown format {f:?}").into()),
+        f => return Err(Error::UnknownCaptureFormat { format: f.to_string() }),
     };
     let defaults = SynthOptions::default();
     let o = SynthOptions {
@@ -360,14 +407,14 @@ fn ingest(a: &Args) -> Res<String> {
     let i = secs(t.elapsed());
     let s = db.stats();
     db.close()?;
-    let _ = writeln!(
+    writeln!(
         out,
         "ingested {points} points ({} series, {} columns) in {:.1} ms: {:.0} points/s",
         s.series,
         s.columns,
         i * 1e3,
         points as f64 / i
-    );
+    )?;
     Ok(out)
 }
 
@@ -393,22 +440,22 @@ fn query_args(a: &Args) -> Res<(Query, Option<usize>)> {
     for w in a.all("where") {
         let (k, v) = w
             .split_once('=')
-            .ok_or(format!("--where expects tag=value, got {w:?}"))?;
+            .ok_or_else(|| Error::InvalidTagFilter { value: w.to_string() })?;
         q = q.filter(k, v);
     }
     q.agg = a
         .get("agg")
-        .map(|s| Agg::parse(s).ok_or(format!("unknown aggregate {s:?}")))
+        .map(|s| Agg::parse(s).ok_or_else(|| Error::UnknownAggregate { value: s.to_string() }))
         .transpose()?;
     q.every = a.duration("every")?;
     q.align = a
         .get("align")
-        .map(|s| Align::parse(s).ok_or(format!("unknown alignment {s:?}")))
+        .map(|s| Align::parse(s).ok_or_else(|| Error::UnknownAlignment { value: s.to_string() }))
         .transpose()?
         .unwrap_or(Align::Calendar);
     q.fill = a
         .get("fill")
-        .map(|s| Fill::parse(s).ok_or(format!("unknown fill {s:?}")))
+        .map(|s| Fill::parse(s).ok_or_else(|| Error::UnknownFill { value: s.to_string() }))
         .transpose()?;
     q.latest = a.num::<u64>("latest", 0)? != 0;
     Ok((q, a.opt::<usize>("top")?))
@@ -425,18 +472,20 @@ fn run_query(a: &Args) -> Res<String> {
     };
     let mut out = String::new();
     for r in &rows {
-        let _ = writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value);
+        writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value)?;
     }
-    let _ = writeln!(out, "{} rows", rows.len());
+    writeln!(out, "{} rows", rows.len())?;
     Ok(out)
 }
 
 /// What `retain` and `client retain` keep: a measurement (all if none), and
 /// for how long.
 fn retain_args(a: &Args) -> Res<(Option<String>, i64)> {
-    let keep = a.duration("keep")?.ok_or("missing --keep")?;
+    let keep = a.duration("keep")?.ok_or_else(|| Error::MissingFlag {
+        flag: "keep".to_string(),
+    })?;
     if keep == 0 {
-        return Err("--keep must be more than 0".into());
+        return Err(Error::NonPositiveRetention);
     }
     Ok((a.get("measurement").map(str::to_string), keep))
 }
@@ -506,11 +555,11 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
     a.check(&["size", "mb"])?;
     let mut sizes = a
         .all("size")
-        .map(|s| s.parse::<usize>().map_err(|_| format!("--size: invalid number {s:?}")))
+        .map(|s| parse_number::<usize>("size", s))
         .collect::<Result<Vec<_>, _>>()?;
     sizes.is_empty().then(|| sizes.extend([64, 4096, 1 << 20]));
     let total = a.num::<usize>("mb", 256)? << 20;
-    let portable = engines[engines.len() - 1].extend;
+    let portable = engines.last().ok_or(Error::NoCrcEngines)?.extend;
     let largest = sizes.iter().copied().max().unwrap_or(0);
     let data: Vec<u8> = (0..largest as u64)
         .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8)
@@ -520,13 +569,16 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
         let buf = &data[..size];
         let want = portable(0, buf);
         let reps = (total / size.max(1)).max(1);
-        let _ = writeln!(out, "{size} bytes, {reps} times:");
+        writeln!(out, "{size} bytes, {reps} times:")?;
         for e in engines {
             let got = (e.extend)(0, buf);
             let name = e.name;
-            (got == want).then_some(()).ok_or(format!(
-                "{name}: CRC32C of {size} bytes is {got:#010x}, the portable one {want:#010x}"
-            ))?;
+            (got == want).then_some(()).ok_or(Error::CrcMismatch {
+                engine: name,
+                size,
+                actual: got,
+                expected: want,
+            })?;
             let t = Instant::now();
             // Each CRC goes on from the one before, so none can be skipped.
             let mut crc = 0;
@@ -535,7 +587,7 @@ fn crc_bench_on(a: &Args, engines: &[cpu::crc32c::Engine]) -> Res<String> {
             }
             std::hint::black_box(crc);
             let gbps = (reps * size) as f64 / secs(t.elapsed()) / 1e9;
-            let _ = writeln!(out, "  {gbps:7.2} GB/s  {name}");
+            writeln!(out, "  {gbps:7.2} GB/s  {name}")?;
         }
     }
     Ok(out)
@@ -575,29 +627,32 @@ fn parse_bench(a: &Args) -> Res<String> {
                 format!("run {run}: wall {:.1} ms, parse {:.1} ms", wall * 1e3, parse * 1e3)
             }
         };
-        let _ = writeln!(out, "{line}");
+        writeln!(out, "{line}")?;
     }
     let rate = |t: f64| (packets as f64 / t / 1e6, size / t / 1e9);
     let mut mpps = 0.0;
     for (what, i) in [("wall ", 0), ("parse", 1)] {
         let mut t: Vec<f64> = times.iter().map(|w| [w.0, w.1][i]).collect();
         t.sort_by(f64::total_cmp);
-        let (best, median) = (t[0], t[t.len() / 2]);
+        let best = t.first().copied().ok_or(Error::NoParseTimings)?;
+        let median = t.get(t.len() / 2).copied().ok_or(Error::NoParseMedian)?;
         let (m, gbs) = rate(best);
         if i == 0 {
             mpps = m;
         }
-        let _ = writeln!(
+        writeln!(
             out,
             "best {what}: {:.1} ms, {m:.2} Mpkt/s, {gbs:.2} GB/s (median {:.1} ms)",
             best * 1e3,
             median * 1e3
-        );
+        )?;
     }
     match min_mpps {
-        Some(min) if mpps < min => {
-            Err(format!("{out}regression: best wall-clock {mpps:.2} Mpkt/s is below --min-mpps {min}").into())
-        }
+        Some(min) if mpps < min => Err(Error::ParseRegression {
+            report: out,
+            mpps,
+            minimum: min,
+        }),
         _ => Ok(out),
     }
 }
@@ -613,7 +668,7 @@ fn vopr(a: &Args) -> Res<String> {
         ..defaults
     };
     if !(1..=64).contains(&cfg.replicas) {
-        return Err("--replicas must be between 1 and 64".into());
+        return Err(Error::InvalidReplicaCount { replicas: cfg.replicas });
     }
     let start = a.num::<u64>("start", 0)?;
     let seeds = a.num::<u64>("seeds", 100)?;
@@ -634,20 +689,26 @@ fn vopr(a: &Args) -> Res<String> {
         secs(t.elapsed()),
         total.summary()
     );
-    if failures.is_empty() {
-        let _ = writeln!(out, "all safety properties held");
+    let mut failure_iter = failures.into_iter();
+    let Some(primary) = failure_iter.next() else {
+        writeln!(out, "all safety properties held")?;
         return Ok(out);
+    };
+    let additional: Vec<_> = failure_iter.collect();
+    for failure in std::iter::once(&primary).chain(&additional) {
+        writeln!(out, "FAILED {failure}")?;
     }
-    for f in &failures {
-        let _ = writeln!(out, "FAILED {f}");
-    }
-    let _ = write!(
+    write!(
         out,
         "{} of {seeds} seeds failed; replay one with `bench vopr --start SEED --seeds 1 --replicas {}`",
-        failures.len(),
+        additional.len() + 1,
         cfg.replicas
-    );
-    Err(out.into())
+    )?;
+    Err(Error::SimulationFailures {
+        report: out.into_boxed_str(),
+        primary,
+        additional: additional.into_boxed_slice(),
+    })
 }
 
 /// Polls `f` for up to `limit`.
@@ -675,7 +736,7 @@ fn cluster_demo(a: &Args) -> Res<String> {
     a.check(&["nodes", "packets", "flows", "dir", "timeout-ms"])?;
     let n = a.num::<u64>("nodes", 3)?;
     if !(1..=7).contains(&n) {
-        return Err("--nodes must be between 1 and 7".into());
+        return Err(Error::InvalidNodeCount { nodes: n });
     }
     let o = SynthOptions {
         packets: a.num("packets", 20_000)?,
@@ -688,15 +749,16 @@ fn cluster_demo(a: &Args) -> Res<String> {
         None => std::env::temp_dir().join(format!("lumendb-cluster-demo-{}", std::process::id())),
     };
     let mut capture = Vec::new();
-    synth::generate(&o, &mut capture).expect("writing to memory cannot fail");
-    let stats = parse_bytes(&capture, &ParseOptions::default()).expect("a synthetic capture parses");
+    synth::generate(&o, &mut capture)?;
+    let stats = parse_bytes(&capture, &ParseOptions::default())?;
     let points = tsvdb::capture_points(&stats);
 
     let ids: Vec<NodeId> = (1..=n).collect();
     let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
-    let transports: Vec<Transport> = (ids.iter())
-        .map(|_| Transport::bind(loopback, NetOptions::default()).expect("a loopback port"))
-        .collect();
+    let transports = ids
+        .iter()
+        .map(|_| Transport::bind(loopback, NetOptions::default()))
+        .collect::<Result<Vec<_>, _>>()?;
     let addrs: Vec<(NodeId, SocketAddr)> = ids
         .iter()
         .zip(&transports)
@@ -711,18 +773,38 @@ fn cluster_demo(a: &Args) -> Res<String> {
         election_timeout: (20, 40),
         ..ClusterOptions::default()
     };
-    let nodes = (ids.iter().zip(transports))
-        .map(|(&id, t)| ReplicatedDb::open_on(&dir.join(id.to_string()), id, t, &ids, &addrs, opts.clone()))
-        .collect::<Result<Vec<_>, _>>();
-    let result = nodes.map_err(Box::from).and_then(|nodes| {
-        let report = demo_run(&nodes, &points, limit);
-        drop(nodes);
-        report
-    });
-    if a.get("dir").is_none() {
-        let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Vec::new();
+    let opened = ids
+        .iter()
+        .zip(transports)
+        .try_for_each(|(&id, transport)| -> cluster::Result<()> {
+            nodes.push(ReplicatedDb::open_on(
+                &dir.join(id.to_string()),
+                id,
+                transport,
+                &ids,
+                &addrs,
+                opts.clone(),
+            )?);
+            Ok(())
+        });
+    let mut result = opened
+        .map_err(Error::from)
+        .and_then(|()| demo_run(&nodes, &points, limit));
+    for node in &nodes {
+        result = combine_results(result, node.shutdown().map_err(Into::into));
     }
-    let report = result?;
+    drop(nodes);
+    let cleanup = if a.get("dir").is_none() {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::DemoCleanup { path: dir, source }),
+        }
+    } else {
+        Ok(())
+    };
+    let report = combine_results(result, cleanup)?;
     Ok(format!(
         "{n} nodes on loopback, {} packets in {} flows: {} points to replicate\n{report}",
         stats.packets,
@@ -734,80 +816,87 @@ fn cluster_demo(a: &Args) -> Res<String> {
 /// The demo proper, on nodes that are up; nothing waits longer than `limit`.
 fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) -> Res<String> {
     let mut out = String::new();
-    let leader = sole_leader(nodes, limit).ok_or("no leader was elected in time")?;
-    let _ = writeln!(out, "node {} is the leader", leader.id());
+    let leader = sole_leader(nodes, limit).ok_or(Error::LeaderElectionTimeout)?;
+    writeln!(out, "node {} is the leader", leader.id())?;
     let t = Instant::now();
     let batches: Vec<&[tsvdb::Point]> = points.chunks(2_000).collect();
-    let written: usize = (batches.iter())
-        .map(|b| leader.write_points(b, limit).unwrap_or(0))
-        .sum();
-    let _ = writeln!(
+    let written = batches
+        .iter()
+        .map(|batch| leader.write_points(batch, limit))
+        .sum::<cluster::Result<usize>>()?;
+    writeln!(
         out,
         "wrote {written} of {} points in {} batches through node {} in {:.0} ms",
         points.len(),
         batches.len(),
         leader.id(),
         secs(t.elapsed()) * 1e3
-    );
+    )?;
     let applied = leader.stats().applied_index;
-    let caught_up = wait_for(limit, || {
+    wait_for(limit, || {
         nodes.iter().all(|n| n.stats().applied_index >= applied).then_some(())
-    });
-    let _ = writeln!(
+    })
+    .ok_or(Error::ReplicationTimeout)?;
+    if !same_data(nodes.iter())? {
+        return Err(Error::ReplicatedDataMismatch);
+    }
+    writeln!(
         out,
-        "every node applied the log up to entry {applied}: {}; same data on all: {}",
-        caught_up.is_some(),
-        same_data(nodes.iter())
-    );
+        "every node applied the log up to entry {applied}: true; same data on all: true"
+    )?;
     for node in nodes {
-        let top = query::top_flows(node.db(), i64::MIN, i64::MAX, 1);
-        let heaviest = top.map(|rows| rows.first().map(|r| (r.series.clone(), r.value.clone())));
-        let _ = writeln!(out, "node {}: heaviest flow {heaviest:?}", node.id());
+        let top = query::top_flows(node.db(), i64::MIN, i64::MAX, 1)?;
+        let heaviest = top.first().map(|row| (&row.series, &row.value));
+        writeln!(out, "node {}: heaviest flow Ok({heaviest:?})", node.id())?;
     }
     if nodes.len() < 3 {
-        let _ = writeln!(out, "(a failover needs at least 3 nodes)");
+        writeln!(out, "(a failover needs at least 3 nodes)")?;
         return Ok(out);
     }
     let old = leader.id();
-    let _ = leader.shutdown();
+    leader.shutdown()?;
     let survivors: Vec<&ReplicatedDb> = nodes.iter().filter(|n| n.id() != old).collect();
-    let next = wait_for(limit, || survivors.iter().copied().find(|n| n.is_leader()));
-    let _ = writeln!(
-        out,
-        "stopped node {old}; the new leader is {:?}",
-        next.map(ReplicatedDb::id)
-    );
+    let next =
+        wait_for(limit, || survivors.iter().copied().find(|n| n.is_leader())).ok_or(Error::FailoverElectionTimeout)?;
+    writeln!(out, "stopped node {old}; the new leader is Some({})", next.id())?;
     let marker = tsvdb::Point::new("demo").field("failover", tsvdb::FieldValue::UInt(1));
-    let written = next.map(|l| l.write_points(&[marker], limit).ok());
-    let _ = writeln!(out, "points written after the failover: {written:?}");
-    let target = next.map_or(0, |l| l.stats().applied_index);
-    let _ = wait_for(limit, || {
+    let failover_written = next.write_points(&[marker], limit)?;
+    writeln!(out, "points written after the failover: Some(Some({failover_written}))")?;
+    let target = next.stats().applied_index;
+    wait_for(limit, || {
         survivors
             .iter()
             .all(|n| n.stats().applied_index >= target)
             .then_some(())
-    });
-    let _ = writeln!(
-        out,
-        "the {} survivors hold the same data: {}",
-        survivors.len(),
-        same_data(survivors.iter().copied())
-    );
+    })
+    .ok_or(Error::FailoverReplicationTimeout)?;
+    if !same_data(survivors.iter().copied())? {
+        return Err(Error::FailoverDataMismatch);
+    }
+    writeln!(out, "the {} survivors hold the same data: true", survivors.len())?;
     Ok(out)
 }
 
 /// Whether the databases of `nodes` hold exactly the same points.
-fn same_data<'a>(nodes: impl Iterator<Item = &'a ReplicatedDb>) -> bool {
-    let dumps: Vec<String> = nodes.map(|n| n.db().dump().unwrap_or_default()).collect();
-    dumps.windows(2).all(|w| w[0] == w[1])
+fn same_data<'a>(nodes: impl Iterator<Item = &'a ReplicatedDb>) -> Res<bool> {
+    let dumps = nodes.map(|node| node.db().dump()).collect::<tsvdb::Result<Vec<_>>>()?;
+    Ok(dumps.windows(2).all(|pair| pair[0] == pair[1]))
 }
 
 fn socket_addr(flag: &str, s: &str) -> Res<SocketAddr> {
-    Ok(s.parse().map_err(|_| format!("{flag}: bad address {s:?}"))?)
+    s.parse().map_err(|source| Error::InvalidAddress {
+        flag: flag.to_string(),
+        value: s.to_string(),
+        source,
+    })
 }
 
 fn node_id(flag: &str, s: &str) -> Res<NodeId> {
-    Ok(s.parse().map_err(|_| format!("{flag}: invalid node id {s:?}"))?)
+    s.parse().map_err(|source| Error::InvalidNodeId {
+        flag: flag.to_string(),
+        value: s.to_string(),
+        source,
+    })
 }
 
 /// The secret in the file `--secret-file` names, if there is one.
@@ -819,7 +908,7 @@ fn secret(a: &Args) -> Res<Option<Secret>> {
 
 /// Runs a node until a client stops it; `announce` is given the line that
 /// says where it listens, as soon as it does.
-fn serve_node(a: &Args, announce: &dyn Fn(String)) -> Res<String> {
+fn serve_node(a: &Args, announce: &dyn Fn(String) -> Res<()>) -> Res<String> {
     a.check(&[
         "id",
         "dir",
@@ -844,7 +933,9 @@ fn serve_node(a: &Args, announce: &dyn Fn(String)) -> Res<String> {
     };
     let mut peers = Vec::new();
     for p in a.all("peer") {
-        let (peer, addr) = p.split_once('=').ok_or(format!("--peer expects ID=ADDR, got {p:?}"))?;
+        let (peer, addr) = p
+            .split_once('=')
+            .ok_or_else(|| Error::InvalidPeer { value: p.to_string() })?;
         peers.push((node_id("--peer", peer)?, socket_addr("--peer", addr)?));
     }
     let defaults = ClusterOptions::default();
@@ -861,23 +952,30 @@ fn serve_node(a: &Args, announce: &dyn Fn(String)) -> Res<String> {
     let timeout = Duration::from_millis(a.num("timeout-ms", 5_000)?);
     let db = Arc::new(ReplicatedDb::open(dir, id, raft, &voters, &peers, opts)?);
     let server = ClientServer::start_with(db.clone(), client, timeout, secret)?;
-    announce(format!(
+    let announced = announce(format!(
         "node {id} listening: raft {}, client {}",
         db.local_addr(),
         server.local_addr()
-    ));
-    server.wait_shutdown();
+    ))
+    .map_err(|source| Error::AnnounceNode {
+        source: Box::new(source),
+    });
+    if announced.is_ok() {
+        server.wait_shutdown();
+    }
     // The node first: a request in flight is answered `stopped` at once.
-    let _ = db.shutdown();
-    server.stop();
+    let stopped = db.shutdown().map_err(Into::into);
+    let server_stopped = server.stop().map_err(Into::into);
+    combine_results(combine_results(announced, stopped), server_stopped)?;
     Ok(format!("node {id} stopped\n"))
 }
 
 fn serve(a: &Args) -> Res<String> {
     serve_node(a, &|line| {
-        println!("{line}");
-        // (a closed stdout only means that nobody reads the line)
-        let _ = std::io::stdout().flush();
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{line}")?;
+        stdout.flush()?;
+        Ok(())
     })
 }
 
@@ -888,12 +986,12 @@ fn render(reply: Reply) -> Res<String> {
         Reply::Rows(rows) => {
             let mut out = String::new();
             for r in &rows {
-                let _ = writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value);
+                writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value)?;
             }
-            let _ = writeln!(out, "{} rows", rows.len());
+            writeln!(out, "{} rows", rows.len())?;
             Ok(out)
         }
-        Reply::Err { code, text } => Err(format!("{} {text}", code.name()).into()),
+        Reply::Err { code, text } => Err(Error::RemoteReply { code, text }),
     }
 }
 
@@ -901,20 +999,47 @@ fn render(reply: Reply) -> Res<String> {
 /// fails when any node did not do it; `status` shows the nodes that are down.
 fn each_report(c: &ClusterClient, req: &Request, strict: bool) -> Res<String> {
     let replies = c.each(req);
+    let total = replies.len();
     let mut out = String::new();
     let mut failed = 0;
-    for (addr, reply) in &replies {
-        failed += usize::from(!matches!(reply, Ok(Reply::Ok(_))));
-        let text = match reply {
-            Ok(reply) => reply.to_string(),
-            Err(e) => format!("unreachable: {e}"),
+    let mut outcome = Ok(());
+    for (addr, reply) in replies {
+        let text = match &reply {
+            Ok(answer) => answer.to_string(),
+            Err(error) => format!("unreachable: {error}"),
         };
-        let _ = writeln!(out, "{addr}: {text}");
+        writeln!(out, "{addr}: {text}")?;
+        let cause = match reply {
+            Ok(Reply::Ok(_)) => continue,
+            Ok(Reply::Err {
+                code,
+                text: remote_text,
+            }) => Error::RemoteReply {
+                code,
+                text: remote_text,
+            },
+            Ok(unexpected) => Error::UnexpectedReply { reply: unexpected },
+            Err(source) => Error::Io(source),
+        };
+        failed += 1;
+        outcome = combine_results(
+            outcome,
+            Err(Error::NodeRequest {
+                address: addr,
+                source: Box::new(cause),
+            }),
+        );
     }
-    match strict && failed > 0 {
-        true => Err(format!("{failed} of {} nodes failed:\n{}", replies.len(), out.trim_end()).into()),
-        false => Ok(out),
+    // Non-strict status reports node failures as output, rather than failing.
+    if strict {
+        outcome.map_err(|source| Error::NodesFailed {
+            failed,
+            total,
+            report: out.trim_end().to_string(),
+            source: Box::new(source),
+        })?;
     }
+    Ok(out)
 }
 
 fn client(a: &Args) -> Res<String> {
@@ -953,10 +1078,15 @@ fn client(a: &Args) -> Res<String> {
             let top = top.map(|n| n as u64);
             (Request::Query { consistent, query, top }, None)
         }
-        other => match Change::parse(&other.to_uppercase()) {
-            Ok(change) => (Request::Member(change, node_id(other, a.pos(2, "node id")?)?), None),
-            Err(_) => return Err(format!("unknown client command {other:?}").into()),
-        },
+        other => {
+            let change = Change::ALL
+                .into_iter()
+                .find(|change| change.verb().eq_ignore_ascii_case(other))
+                .ok_or_else(|| Error::UnknownClientCommand {
+                    command: other.to_string(),
+                })?;
+            (Request::Member(change, node_id(other, a.pos(2, "node id")?)?), None)
+        }
     };
     if let Some(strict) = every {
         return each_report(&c, &req, strict);
@@ -964,10 +1094,17 @@ fn client(a: &Args) -> Res<String> {
     let out = render(c.call(&req)?)?;
     Ok(match command {
         "write" => format!("wrote {} points\n", out.trim_end()),
-        "retain" => match out.trim_end().parse::<i64>() {
-            Ok(cutoff) => format!("dropped what ends before {cutoff} ns since 1970, on every node\n"),
-            Err(_) => "no data: nothing to drop\n".to_string(),
-        },
+        "retain" if out.trim_end() == "nothing" => "no data: nothing to drop\n".to_string(),
+        "retain" => {
+            let cutoff = out
+                .trim_end()
+                .parse::<i64>()
+                .map_err(|source| Error::InvalidRetentionReply {
+                    value: out.trim_end().to_string(),
+                    source,
+                })?;
+            format!("dropped what ends before {cutoff} ns since 1970, on every node\n")
+        }
         _ => out,
     })
 }
@@ -992,13 +1129,16 @@ pub fn run(args: &[String]) -> Res<String> {
         Some("cluster-demo") => cluster_demo(&a),
         Some("serve") => serve(&a),
         Some("client") => client(&a),
-        Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
+        Some(other) => Err(Error::UnknownCommand {
+            command: other.to_string(),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as _;
     use std::net::TcpListener;
     use std::path::PathBuf;
 
@@ -1015,6 +1155,38 @@ mod tests {
 
     fn err(s: &str) -> String {
         cmd(s).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn error_wrappers_preserve_context_and_both_sources() {
+        let primary = Error::AnnounceNode {
+            source: Box::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdout closed").into()),
+        };
+        let combined = combine_results::<()>(
+            Err(primary),
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "shutdown denied").into()),
+        )
+        .expect_err("both operations failed");
+        assert_eq!(
+            combined.to_string(),
+            "announcing node: stdout closed; additionally: shutdown denied"
+        );
+        let context = combined.source().expect("primary error source");
+        let original = context
+            .source()
+            .expect("context source")
+            .source()
+            .expect("I/O wrapper source")
+            .downcast_ref::<std::io::Error>()
+            .expect("original I/O error");
+        assert_eq!(original.kind(), std::io::ErrorKind::BrokenPipe);
+        let Error::Combined { secondary, .. } = combined else {
+            panic!("expected combined errors");
+        };
+        let Error::Io(secondary_io) = *secondary else {
+            panic!("expected secondary I/O error");
+        };
+        assert_eq!(secondary_io.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -1468,7 +1640,13 @@ mod tests {
         let a = Args::parse(&words).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let stopped = std::thread::scope(|s| {
-            let node = s.spawn(|| serve_node(&a, &|line| tx.send(line).unwrap()).ok());
+            let node = s.spawn(|| {
+                serve_node(&a, &|line| {
+                    tx.send(line).expect("announce test node");
+                    Ok(())
+                })
+                .ok()
+            });
             let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
             assert!(line.starts_with("node 1 listening: raft 127.0.0.1:"), "{line}");
             let client_addr: SocketAddr = line.split_once(", client ").unwrap().1.parse().unwrap();
@@ -1573,7 +1751,13 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         // (not a scope: if an assertion below fails, the test must fail, not
         // wait for a node that nobody stops)
-        let node = std::thread::spawn(move || serve_node(&a, &|line| tx.send(line).unwrap()).ok());
+        let node = std::thread::spawn(move || {
+            serve_node(&a, &|line| {
+                tx.send(line).expect("announce authenticated test node");
+                Ok(())
+            })
+            .ok()
+        });
         let stopped = {
             let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
             let addr: SocketAddr = line.split_once(", client ").unwrap().1.parse().unwrap();

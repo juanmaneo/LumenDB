@@ -31,6 +31,8 @@ impl Db {
     /// (`measurement`'s, or everyone's): the earlier of `now` and the newest
     /// point, minus `ttl`. `None` when there is no point at all.
     pub fn retention_cutoff(&self, measurement: Option<&str>, ttl: i64, now: i64) -> Result<Option<i64>> {
+        // An empty or unknown measurement must not bypass sticky failures.
+        self.state.lock().healthy()?;
         if ttl <= 0 {
             return Err(Error::Query("the time to keep data must be positive".into()));
         }

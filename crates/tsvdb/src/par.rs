@@ -2,7 +2,10 @@
 //! pays: starting a thread costs tens of microseconds, and the work on an
 //! item (a column of a query) may be a fraction of one.
 
-use std::sync::{Mutex, OnceLock};
+use crate::error::{Error, Result};
+use parking_lot::Mutex;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,50 +30,77 @@ pub(crate) fn threads_for(limit: usize) -> usize {
 /// this thread, and measured; if the rest is going to take long enough, it is
 /// shared between up to `threads` threads (this one is one of them), each
 /// taking the next item when it is free.
-pub(crate) fn map<T: Send, R: Send>(threads: usize, items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
-    let mut items = items.into_iter().enumerate();
+pub(crate) fn map<T: Send, R: Send>(threads: usize, items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Result<Vec<R>> {
+    // No partially computed result escapes an unwind, including work done on
+    // the caller during the timing probe. Callers publish only on success.
+    catch_unwind(AssertUnwindSafe(|| map_inner(threads, items, f))).map_err(|_| Error::WorkerPanic("parallel"))?
+}
+
+fn map_inner<T: Send, R: Send>(threads: usize, input: Vec<T>, f: impl Fn(T) -> R + Sync) -> Result<Vec<R>> {
+    let mut items = input.into_iter().enumerate();
     let mut done = Vec::with_capacity(items.len());
     let start = Instant::now();
     while start.elapsed() < PROBE {
         let Some((i, item)) = items.next() else { break };
         done.push((i, f(item)));
     }
-    let per_item = start.elapsed() / done.len().max(1) as u32;
-    let workers = workers(per_item, items.len(), threads);
-    if workers < 2 {
+    let measured = u32::try_from(done.len().max(1)).unwrap_or(u32::MAX);
+    let per_item = start.elapsed() / measured;
+    let worker_count = workers(per_item, items.len(), threads);
+    if worker_count < 2 {
         done.extend(items.map(|(i, item)| (i, f(item))));
     } else {
         let queue = Mutex::new(items);
-        let shared = Mutex::new(done);
         let work = || {
             let mut mine = Vec::new();
             loop {
                 // (The lock is held to take an item, not to work on it.)
-                let next = queue.lock().expect("a worker panicked").next();
+                let next = queue.lock().next();
                 let Some((i, item)) = next else { break };
                 mine.push((i, f(item)));
             }
-            shared.lock().expect("a worker panicked").extend(mine);
+            mine
         };
-        thread::scope(|scope| {
-            (1..workers).for_each(|_| {
-                scope.spawn(work);
-            });
-            work();
-        });
-        done = shared.into_inner().expect("a worker panicked");
+        let completed = thread::scope(|scope| -> Result<Vec<_>> {
+            let mut handles = Vec::new();
+            let mut spawn_error = None;
+            for _ in 1..worker_count {
+                match thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        spawn_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            let local = work();
+            // Join every worker before returning an error: scope must never
+            // implicitly re-panic for an unjoined, failed worker.
+            let joined: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().map_err(|_| Error::WorkerPanic("parallel")))
+                .collect();
+            let mut results = joined.into_iter().collect::<Result<Vec<_>>>()?;
+            if let Some(error) = spawn_error {
+                return Err(error.into());
+            }
+            results.push(local);
+            Ok(results)
+        })?;
+        done.extend(completed.into_iter().flatten());
     }
     done.sort_unstable_by_key(|d| d.0);
-    done.into_iter().map(|d| d.1).collect()
+    Ok(done.into_iter().map(|d| d.1).collect())
 }
 
 /// How many threads (this one included) should share `left` items that are
 /// measured to take `per_item` each: one for every WORTH of work, at most
 /// `threads`, and not more than there are items.
 fn workers(per_item: Duration, left: usize, threads: usize) -> usize {
-    let estimate = per_item.saturating_mul(left as u32);
-    let workers = (estimate.as_micros() / WORTH.as_micros()) as usize;
-    workers.min(threads).min(left)
+    let remaining = u32::try_from(left).unwrap_or(u32::MAX);
+    let estimate = per_item.saturating_mul(remaining);
+    let worthwhile = usize::try_from(estimate.as_micros() / WORTH.as_micros()).unwrap_or(usize::MAX);
+    worthwhile.min(threads).min(left)
 }
 
 #[cfg(test)]
@@ -87,10 +117,10 @@ mod tests {
             if !work.is_zero() {
                 thread::sleep(work);
             }
-            seen.lock().unwrap().insert(thread::current().id());
+            seen.lock().insert(thread::current().id());
             i * 2
         });
-        (out, seen.into_inner().unwrap())
+        (out.expect("parallel work succeeds"), seen.into_inner())
     }
 
     #[test]

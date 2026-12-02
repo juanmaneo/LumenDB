@@ -260,15 +260,18 @@ fn decode_copy(copy: &[u8]) -> Option<StateRecord> {
 }
 
 fn decode_state(buf: &[u8]) -> Result<StateRecord> {
-    let corrupt = |why: &str| Err(Error::Storage(format!("corrupt {STATE_FILE}: {why}")));
     if buf.len() != 2 * STATE_COPY {
-        return corrupt("wrong size");
+        return Err(crate::StorageError::StateSize {
+            actual: buf.len(),
+            expected: 2 * STATE_COPY,
+        }
+        .into());
     }
     let (a, b) = buf.split_at(STATE_COPY);
     match (decode_copy(a), decode_copy(b)) {
-        (Some(x), Some(y)) if x != y => corrupt("copies disagree"),
+        (Some(x), Some(y)) if x != y => Err(crate::StorageError::StateCopiesDisagree.into()),
         (Some(x), _) | (None, Some(x)) => Ok(x),
-        (None, None) => corrupt("both copies damaged"),
+        (None, None) => Err(crate::StorageError::StateCopiesDamaged.into()),
     }
 }
 
@@ -296,7 +299,7 @@ fn decode_batch(p: &[u8]) -> Result<Vec<LogEntry>> {
         let kind = match d.u8() {
             0 => EntryKind::Normal,
             1 => EntryKind::Config,
-            _ => return Err(Error::Storage("unknown entry kind".into())),
+            kind => return Err(crate::StorageError::UnknownEntryKind { kind }.into()),
         };
         let data = d.lp().to_vec();
         out.push(LogEntry {
@@ -352,13 +355,13 @@ impl FileStorage {
         let log_buf = match (read_opt(&*env, &dir.join(log_name(gen)))?, gen) {
             (Some(buf), _) => buf,
             (None, 0) => Vec::new(),
-            (None, g) => return Err(Error::Storage(format!("missing {}", log_name(g)))),
+            (None, generation) => return Err(crate::StorageError::MissingLog { generation }.into()),
         };
         let (records, end) = parse(&log_buf);
         let mut damaged = tail(&log_buf, end) == Tail::Corrupt;
         let snapshot = match (rec.snap_index, read_opt(&*env, &dir.join(snap_name(rec.snap_index)))?) {
             (0, _) => None,
-            (i, None) => return Err(Error::Storage(format!("missing {}", snap_name(i)))),
+            (index, None) => return Err(crate::StorageError::MissingSnapshot { index }.into()),
             (i, Some(buf)) => decode_snapshot(&buf, i, rec.snap_term).map(Arc::new),
         };
         // A snapshot that fails its checksum takes the log after it along:
@@ -484,14 +487,18 @@ impl Storage for FileStorage {
             None => Ok(()),
             Some(k) if k > last && !g.dirty => {
                 let skip = (k - entries[0].index) as usize;
-                let r = g.writer.add(&encode_batch(&entries[skip..]), true);
-                g.dirty = r.is_err();
-                r?;
-                g.state.log.append(entries)
+                let Inner {
+                    state, writer, dirty, ..
+                } = &mut *g;
+                state.log.append_with(entries, || {
+                    let r = writer.add(&encode_batch(&entries[skip..]), true);
+                    *dirty = r.is_err();
+                    r.map_err(Error::from)
+                })
             }
             Some(_) => {
                 let mut next = g.state.clone();
-                next.log.append(entries).expect("validated by check_append");
+                next.log.append(entries)?;
                 let gen = g.gen + 1;
                 let writer = write_log(&*self.env, &self.dir, &next, gen)?;
                 let _ = self.env.remove(&self.dir.join(log_name(g.gen)));
@@ -535,6 +542,7 @@ impl Storage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StorageError;
     use flashkv::env::FaultEnv;
     use std::fs;
 
@@ -998,7 +1006,10 @@ mod tests {
         build();
         fs::remove_file(&path).unwrap();
         let err = FileStorage::open(&dir).err().unwrap();
-        assert_eq!(err, Error::Storage(format!("missing {}", snap_name(2))));
+        assert!(matches!(
+            err,
+            Error::Storage(StorageError::MissingSnapshot { index: 2 })
+        ));
         // A snapshot file the state never pointed at (a crash before the
         // switch) is removed, and one it points at is not.
         build();
@@ -1020,7 +1031,10 @@ mod tests {
         p.extend_from_slice(&1u64.to_le_bytes());
         p.push(7);
         put_len_prefixed(&mut p, b"x");
-        assert_eq!(decode_batch(&p), Err(Error::Storage("unknown entry kind".into())));
+        assert!(matches!(
+            decode_batch(&p),
+            Err(Error::Storage(StorageError::UnknownEntryKind { kind: 7 }))
+        ));
         // A snapshot record whose voter list is not one is damaged; an empty
         // list means none was known.
         let record = |voters: &[u8]| {

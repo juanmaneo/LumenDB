@@ -108,6 +108,10 @@ impl SeriesIndex {
         self.series.get(&id)
     }
 
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     /// Id of the series, creating it if needed; `true` when it is new.
     pub fn insert(&mut self, measurement: &str, tags: &BTreeMap<String, String>) -> (u64, bool) {
         match self.get(&series_key(measurement, tags)) {

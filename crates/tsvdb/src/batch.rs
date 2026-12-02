@@ -74,8 +74,12 @@ impl ColumnPoints {
 pub(crate) type Batch = FastMap<u64, ColumnPoints>;
 
 /// The number of points in `batch`.
-pub(crate) fn points_in(batch: &Batch) -> usize {
-    batch.values().map(ColumnPoints::len).sum()
+pub(crate) fn points_in(batch: &Batch) -> Result<usize> {
+    batch.values().try_fold(0usize, |count, points| {
+        count
+            .checked_add(points.len())
+            .ok_or_else(|| Error::Corrupt("batch point count overflow".into()))
+    })
 }
 
 /// The part of a record that is the columns of `batch`.
@@ -225,14 +229,14 @@ mod tests {
     #[test]
     fn a_record_holds_what_the_batch_holds() {
         let batch = sample();
-        assert_eq!(points_in(&batch), 12);
+        assert_eq!(points_in(&batch).unwrap(), 12);
         let record = encode(&batch);
         assert_eq!(decode(&record).unwrap(), batch);
         // The same batch is always the same bytes, whatever the order in the map.
         assert_eq!(encode(&decode(&record).unwrap()), record);
         let empty = encode(&Batch::default());
         assert_eq!(decode(&empty).unwrap(), Batch::default());
-        assert_eq!(points_in(&Batch::default()), 0);
+        assert_eq!(points_in(&Batch::default()).unwrap(), 0);
     }
 
     #[test]

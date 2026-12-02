@@ -57,7 +57,9 @@ use raft::{AuthStream, NodeId, Secret};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{AddrParseError, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::num::{ParseFloatError, ParseIntError};
+use std::string::FromUtf8Error;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -79,13 +81,90 @@ const MAX_REPLY_LINE: u64 = 1024 * 1024;
 /// How long a [`ClusterClient`] waits before it goes through the nodes again.
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
 
-const MALFORMED: &str = "unknown or malformed request";
+/// A malformed client-protocol token, request, or reply.
+///
+/// [`read_request`] and [`read_reply`] retain this error inside an
+/// `io::Error` of kind `InvalidData`. Only a wire reply formats it as text.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ParseError {
+    #[error("unknown or malformed request")]
+    MalformedRequest,
+    #[error("bad %-escape")]
+    PercentEscape,
+    #[error("not UTF-8")]
+    Utf8(#[from] FromUtf8Error),
+    #[error("bad escape in a row")]
+    RowEscape,
+    #[error("not a number: {value:?}")]
+    Integer {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("bad address {value:?}")]
+    Address {
+        value: String,
+        #[source]
+        source: AddrParseError,
+    },
+    #[error("line too long or cut off")]
+    LineTooLongOrCutOff,
+    #[error("write too large")]
+    WriteTooLarge,
+    #[error("write cut short")]
+    WriteCutShort,
+    #[error("the query mode is consistent or local")]
+    QueryMode,
+    #[error("expected key=value")]
+    ExpectedOption,
+    #[error("unknown alignment")]
+    Alignment,
+    #[error("unknown fill")]
+    Fill {
+        value: String,
+        #[source]
+        source: ParseFloatError,
+    },
+    #[error("unknown fill")]
+    NonFiniteFill,
+    #[error("unknown aggregate")]
+    Aggregate,
+    #[error("where= expects tag=value")]
+    ExpectedTagValue,
+    #[error("unknown query option {0:?}")]
+    QueryOption(String),
+    #[error("a row has three fields")]
+    RowFields,
+    #[error("reply without a verb")]
+    MissingReplyVerb,
+    #[error("ERR without a text")]
+    MissingErrorText,
+    #[error("unknown error code")]
+    ErrorCode,
+    #[error("unknown reply")]
+    ReplyVerb,
+}
 
-/// A parse failure; the text goes to the client.
-type Parse<T> = std::result::Result<T, String>;
+/// A client runtime failure retained inside an `io::Error`.
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    /// Cleanup continues after the first error; neither cause is discarded.
+    #[error("{previous}; {next}")]
+    Multiple {
+        #[source]
+        previous: io::Error,
+        next: io::Error,
+    },
+    #[error("client worker panicked: {message}")]
+    WorkerPanic { message: String },
+    #[error("client patience exceeds the clock range")]
+    DeadlineOverflow,
+}
 
-fn invalid(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
+type Parse<T> = std::result::Result<T, ParseError>;
+
+fn invalid(error: ParseError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 /// A membership change.
@@ -119,7 +198,7 @@ impl Change {
         Change::ALL
             .into_iter()
             .find(|c| c.verb() == verb)
-            .ok_or_else(|| MALFORMED.to_string())
+            .ok_or(ParseError::MalformedRequest)
     }
 }
 
@@ -253,13 +332,20 @@ pub fn decode_token(s: &str) -> Parse<String> {
             out.push(b);
             continue;
         }
-        let mut digit = || bytes.next().and_then(|c| char::from(c).to_digit(16));
+        let mut digit = || {
+            bytes.next().and_then(|c| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            })
+        };
         match (digit(), digit()) {
-            (Some(hi), Some(lo)) => out.push(u8::try_from(hi * 16 + lo).expect("two hex digits")),
-            _ => return Err("bad %-escape".to_string()),
+            (Some(hi), Some(lo)) => out.push((hi << 4) | lo),
+            _ => return Err(ParseError::PercentEscape),
         }
     }
-    String::from_utf8(out).map_err(|_| "not UTF-8".to_string())
+    String::from_utf8(out).map_err(ParseError::Utf8)
 }
 
 fn escape(s: &str) -> String {
@@ -289,18 +375,41 @@ fn unescape(s: &str) -> Parse<String> {
             Some('t') => '\t',
             Some('n') => '\n',
             Some('r') => '\r',
-            _ => return Err("bad escape in a row".to_string()),
+            _ => return Err(ParseError::RowEscape),
         });
     }
     Ok(out)
 }
 
 fn uint(s: &str) -> Parse<u64> {
-    s.parse().map_err(|_| format!("not a number: {s:?}"))
+    s.parse().map_err(|source| ParseError::Integer {
+        value: s.to_owned(),
+        source,
+    })
 }
 
 fn int(s: &str) -> Parse<i64> {
-    s.parse().map_err(|_| format!("not a number: {s:?}"))
+    s.parse().map_err(|source| ParseError::Integer {
+        value: s.to_owned(),
+        source,
+    })
+}
+
+fn parse_fill(value: &str) -> Parse<Fill> {
+    match value {
+        "prev" => Ok(Fill::Prev),
+        "linear" => Ok(Fill::Linear),
+        _ => {
+            let number: f64 = value.parse().map_err(|source| ParseError::Fill {
+                value: value.to_owned(),
+                source,
+            })?;
+            if !number.is_finite() {
+                return Err(ParseError::NonFiniteFill);
+            }
+            Ok(Fill::Value(number))
+        }
+    }
 }
 
 /// The next line without its newline; `None` at the end of the input. Fails
@@ -312,9 +421,11 @@ fn read_line(r: &mut dyn BufRead, limit: u64) -> io::Result<Option<String>> {
         return Ok(None);
     }
     if buf.pop() != Some(b'\n') {
-        return Err(invalid("line too long or cut off"));
+        return Err(invalid(ParseError::LineTooLongOrCutOff));
     }
-    String::from_utf8(buf).map(Some).map_err(|_| invalid("not UTF-8"))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|source| invalid(ParseError::Utf8(source)))
 }
 
 impl Request {
@@ -385,14 +496,14 @@ pub fn read_request(r: &mut dyn BufRead) -> io::Result<Option<Request>> {
     if let Some(len) = line.strip_prefix("WRITE ") {
         let len = uint(len).map_err(invalid)?;
         if len > MAX_BODY {
-            return Err(invalid("write too large"));
+            return Err(invalid(ParseError::WriteTooLarge));
         }
         let mut body = Vec::new();
         (&mut *r).take(len).read_to_end(&mut body)?;
         if body.len() as u64 != len {
-            return Err(invalid("write cut short"));
+            return Err(invalid(ParseError::WriteCutShort));
         }
-        let text = String::from_utf8(body).map_err(|_| invalid("not UTF-8"))?;
+        let text = String::from_utf8(body).map_err(|source| invalid(ParseError::Utf8(source)))?;
         return Ok(Some(Request::Write(text)));
     }
     parse_request(&line).map(Some).map_err(invalid)
@@ -404,7 +515,13 @@ fn parse_request(line: &str) -> Parse<Request> {
         ["PING"] => Request::Ping,
         ["STATUS"] => Request::Status,
         ["SHUTDOWN"] => Request::Shutdown,
-        ["PEER", id, addr] => Request::Peer(uint(id)?, addr.parse().map_err(|_| format!("bad address {addr:?}"))?),
+        ["PEER", id, addr] => Request::Peer(
+            uint(id)?,
+            addr.parse().map_err(|source| ParseError::Address {
+                value: addr.to_owned(),
+                source,
+            })?,
+        ),
         ["QUERY", mode, measurement, field, ref options @ ..] => parse_query(mode, measurement, field, options)?,
         ["TRANSFER", id] => Request::Transfer(uint(id)?),
         ["RETAIN", name, keep] => Request::Retain {
@@ -415,7 +532,7 @@ fn parse_request(line: &str) -> Parse<Request> {
             keep: int(keep)?,
         },
         [verb, id] => Request::Member(Change::parse(verb)?, uint(id)?),
-        _ => return Err(MALFORMED.to_string()),
+        _ => return Err(ParseError::MalformedRequest),
     })
 }
 
@@ -423,26 +540,26 @@ fn parse_query(mode: &str, measurement: &str, field: &str, options: &[&str]) -> 
     let consistent = match mode {
         "consistent" => true,
         "local" => false,
-        _ => return Err("the query mode is consistent or local".to_string()),
+        _ => return Err(ParseError::QueryMode),
     };
     let mut query = Query::new(decode_token(measurement)?, decode_token(field)?);
     let mut top = None;
     for option in options {
-        let (key, value) = option.split_once('=').ok_or("expected key=value")?;
+        let (key, value) = option.split_once('=').ok_or(ParseError::ExpectedOption)?;
         match key {
             "start" => query.start = int(value)?,
             "end" => query.end = int(value)?,
             "every" => query.every = Some(int(value)?),
-            "align" => query.align = Align::parse(value).ok_or("unknown alignment")?,
-            "fill" => query.fill = Some(Fill::parse(value).ok_or("unknown fill")?),
+            "align" => query.align = Align::parse(value).ok_or(ParseError::Alignment)?,
+            "fill" => query.fill = Some(parse_fill(value)?),
             "latest" => query.latest = uint(value)? != 0,
             "top" => top = Some(uint(value)?),
-            "agg" => query.agg = Some(Agg::parse(value).ok_or("unknown aggregate")?),
+            "agg" => query.agg = Some(Agg::parse(value).ok_or(ParseError::Aggregate)?),
             "where" => {
-                let (tag, tag_value) = value.split_once('=').ok_or("where= expects tag=value")?;
+                let (tag, tag_value) = value.split_once('=').ok_or(ParseError::ExpectedTagValue)?;
                 query = query.filter(decode_token(tag)?, decode_token(tag_value)?);
             }
-            _ => return Err(format!("unknown query option {key:?}")),
+            _ => return Err(ParseError::QueryOption(key.to_owned())),
         }
     }
     Ok(Request::Query { consistent, query, top })
@@ -470,7 +587,7 @@ impl Reply {
 fn parse_row(line: &str) -> Parse<ResultRow> {
     let f: Vec<&str> = line.split('\t').collect();
     let [series, ts, value] = f[..] else {
-        return Err("a row has three fields".to_string());
+        return Err(ParseError::RowFields);
     };
     Ok(ResultRow {
         series: unescape(series)?,
@@ -482,12 +599,16 @@ fn parse_row(line: &str) -> Parse<ResultRow> {
 /// Reads one reply (`ERR` included: that is an answer, not a failure).
 pub fn read_reply(r: &mut dyn BufRead) -> io::Result<Reply> {
     let line = read_line(r, MAX_REPLY_LINE)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-    let (verb, rest) = line.split_once(' ').ok_or_else(|| invalid("reply without a verb"))?;
+    let (verb, rest) = line
+        .split_once(' ')
+        .ok_or_else(|| invalid(ParseError::MissingReplyVerb))?;
     match verb {
         "OK" => Ok(Reply::Ok(rest.to_string())),
         "ERR" => {
-            let (code, text) = rest.split_once(' ').ok_or_else(|| invalid("ERR without a text"))?;
-            let code = Code::parse(code).ok_or_else(|| invalid("unknown error code"))?;
+            let (code, text) = rest
+                .split_once(' ')
+                .ok_or_else(|| invalid(ParseError::MissingErrorText))?;
+            let code = Code::parse(code).ok_or_else(|| invalid(ParseError::ErrorCode))?;
             Ok(Reply::Err {
                 code,
                 text: text.to_string(),
@@ -502,21 +623,32 @@ pub fn read_reply(r: &mut dyn BufRead) -> io::Result<Reply> {
             }
             Ok(Reply::Rows(rows))
         }
-        _ => Err(invalid("unknown reply")),
+        _ => Err(invalid(ParseError::ReplyVerb)),
     }
 }
 
 /// The reply for a failure.
 fn error_reply(e: &Error) -> Reply {
     let (code, text) = match e {
-        Error::Raft(raft::Error::NotLeader(hint)) => (
+        Error::Raft(raft::Error::NotLeader(hint))
+        | Error::Server(raft::server::Error::Raft(raft::Error::NotLeader(hint))) => (
             Code::NotLeader,
             hint.map_or("unknown".to_string(), |leader| leader.to_string()),
         ),
-        Error::Raft(raft::Error::NotReady) => (Code::NotReady, e.to_string()),
-        Error::Raft(raft::Error::Timeout) => (Code::Timeout, e.to_string()),
-        Error::Raft(raft::Error::Stopped) => (Code::Stopped, e.to_string()),
-        Error::Raft(raft::Error::BadConfig(_) | raft::Error::Transfer(_)) => (Code::Refused, e.to_string()),
+        Error::Raft(raft::Error::NotReady) | Error::Server(raft::server::Error::Raft(raft::Error::NotReady)) => {
+            (Code::NotReady, e.to_string())
+        }
+        Error::Raft(raft::Error::Timeout) | Error::Server(raft::server::Error::Raft(raft::Error::Timeout)) => {
+            (Code::Timeout, e.to_string())
+        }
+        Error::Raft(raft::Error::Stopped)
+        | Error::Server(raft::server::Error::Raft(raft::Error::Stopped) | raft::server::Error::Failed(_)) => {
+            (Code::Stopped, e.to_string())
+        }
+        Error::Raft(raft::Error::BadConfig(_) | raft::Error::Transfer(_))
+        | Error::Server(raft::server::Error::Raft(raft::Error::BadConfig(_) | raft::Error::Transfer(_))) => {
+            (Code::Refused, e.to_string())
+        }
         Error::Rejected(_) => (Code::Rejected, e.to_string()),
         Error::Db(tsvdb::Error::Parse { .. } | tsvdb::Error::Query(_) | tsvdb::Error::Schema(_)) => {
             (Code::Bad, e.to_string())
@@ -610,7 +742,7 @@ struct Shared {
     stop: AtomicBool,
     next_conn: AtomicU64,
     conns: Mutex<BTreeMap<u64, TcpStream>>,
-    /// Set by `SHUTDOWN` and by [`ClientServer::stop`].
+    /// Set by `SHUTDOWN`, [`ClientServer::stop`], or an unexpected worker failure.
     down: Mutex<bool>,
     down_changed: Condvar,
 }
@@ -627,14 +759,15 @@ impl Shared {
 pub struct ClientServer {
     addr: SocketAddr,
     shared: Arc<Shared>,
-    acceptor: Mutex<Option<JoinHandle<()>>>,
-    handlers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    acceptor: Mutex<Option<JoinHandle<io::Result<()>>>>,
+    handlers: Arc<Mutex<Vec<JoinHandle<io::Result<()>>>>>,
 }
 
 impl ClientServer {
     /// Listens on `listen` (port 0 lets the system pick one: see
     /// [`ClientServer::local_addr`]). A write or a consistent read waits up
-    /// to `timeout` for the node.
+    /// to `timeout` for the node. Listener setup and thread creation failures
+    /// are returned to the caller.
     pub fn start(db: Arc<ReplicatedDb>, listen: SocketAddr, timeout: Duration) -> io::Result<ClientServer> {
         ClientServer::start_with(db, listen, timeout, None)
     }
@@ -648,11 +781,8 @@ impl ClientServer {
         secret: Option<Secret>,
     ) -> io::Result<ClientServer> {
         let listener = TcpListener::bind(listen)?;
-        // Neither can fail on a socket that has just been bound.
-        listener
-            .set_nonblocking(true)
-            .expect("a new listener can be made non-blocking");
-        let addr = listener.local_addr().expect("a bound listener has an address");
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             next_conn: AtomicU64::new(0),
@@ -661,10 +791,13 @@ impl ClientServer {
             down_changed: Condvar::new(),
         });
         let handlers = Arc::new(Mutex::new(Vec::new()));
-        let acceptor = {
-            let (shared, handlers) = (shared.clone(), handlers.clone());
-            thread::spawn(move || accept_loop(&listener, &db, &shared, &handlers, timeout, secret))
-        };
+        let accept_shared = shared.clone();
+        let accept_handlers = handlers.clone();
+        let acceptor = thread::Builder::new().spawn(move || {
+            let result = accept_loop(&listener, &db, &accept_shared, &accept_handlers, timeout, secret);
+            accept_shared.signal();
+            result
+        })?;
         Ok(ClientServer {
             addr,
             shared,
@@ -677,35 +810,72 @@ impl ClientServer {
         self.addr
     }
 
-    /// Blocks until a client sent `SHUTDOWN`, or [`ClientServer::stop`] ran.
+    /// Blocks until a client sent `SHUTDOWN`, [`ClientServer::stop`] ran, or
+    /// accepting or serving connections failed unexpectedly. Call `stop` to
+    /// receive any failure.
     pub fn wait_shutdown(&self) {
         let mut down = self.shared.down.lock();
         self.shared.down_changed.wait_while(&mut down, |down| !*down);
     }
 
     /// Stops listening, closes every connection and waits for the threads.
-    /// Idempotent; also done on drop. It does not stop the node.
-    pub fn stop(&self) {
+    /// Returns unexpected background I/O/setup failures and cleanup failures after
+    /// attempting all cleanup. A failure is reported only once.
+    /// Idempotent; also done on drop, which can only log failures. It does not
+    /// stop the node.
+    pub fn stop(&self) -> io::Result<()> {
         self.shared.stop.store(true, Ordering::SeqCst);
+        let mut result = Ok(());
         // The acceptor first: after it, no connection is registered anymore.
         if let Some(acceptor) = self.acceptor.lock().take() {
-            let _ = acceptor.join();
+            record_error(&mut result, join_worker(acceptor).and_then(|accepted| accepted));
         }
-        for conn in self.shared.conns.lock().values() {
-            let _ = conn.shutdown(Shutdown::Both);
+        let connections = std::mem::take(&mut *self.shared.conns.lock());
+        for conn in connections.into_values() {
+            let closed = match conn.shutdown(Shutdown::Both) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                outcome => outcome,
+            };
+            record_error(&mut result, closed);
         }
-        let handlers: Vec<JoinHandle<()>> = self.handlers.lock().drain(..).collect();
+        let handlers: Vec<JoinHandle<io::Result<()>>> = self.handlers.lock().drain(..).collect();
         for handler in handlers {
-            let _ = handler.join();
+            record_error(&mut result, join_worker(handler).and_then(|served| served));
         }
         self.shared.signal();
+        result
     }
 }
 
 impl Drop for ClientServer {
     fn drop(&mut self) {
-        self.stop();
+        if let Err(error) = self.stop() {
+            // Drop cannot return the error; even stderr may be unavailable.
+            let _ = writeln!(io::stderr(), "client server shutdown failed: {error}");
+        }
     }
+}
+
+fn record_error(result: &mut io::Result<()>, next: io::Result<()>) {
+    if let Err(error) = next {
+        *result = Err(match std::mem::replace(result, Ok(())) {
+            Ok(()) => error,
+            Err(previous) => io::Error::new(previous.kind(), RuntimeError::Multiple { previous, next: error }),
+        });
+    }
+}
+
+fn join_worker<T>(worker: JoinHandle<T>) -> io::Result<T> {
+    worker.join().map_err(|payload| {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic payload");
+        io::Error::other(RuntimeError::WorkerPanic {
+            message: message.to_owned(),
+        })
+    })
 }
 
 /// Accepts connections until told to stop, a thread for each.
@@ -713,58 +883,96 @@ fn accept_loop(
     listener: &TcpListener,
     db: &Arc<ReplicatedDb>,
     shared: &Arc<Shared>,
-    handlers: &Mutex<Vec<JoinHandle<()>>>,
+    handlers: &Mutex<Vec<JoinHandle<io::Result<()>>>>,
     timeout: Duration,
     secret: Option<Secret>,
-) {
+) -> io::Result<()> {
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
+                stream.set_nonblocking(false)?;
+                stream.set_nodelay(true)?;
+                let copy = stream.try_clone()?;
+                let mut active_handlers = handlers.lock();
+                let mut index = 0;
+                while index < active_handlers.len() {
+                    if active_handlers[index].is_finished() {
+                        join_worker(active_handlers.swap_remove(index))??;
+                    } else {
+                        index += 1;
+                    }
+                }
                 let id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
-                // A connection that cannot be copied just cannot be closed from here.
-                shared.conns.lock().extend(stream.try_clone().map(|copy| (id, copy)));
-                let (db, shared, secret) = (db.clone(), shared.clone(), secret.clone());
-                let handler = thread::spawn(move || {
-                    serve_connection(stream, &db, &shared, timeout, secret.as_ref());
-                    shared.conns.lock().remove(&id);
-                });
-                let mut handlers = handlers.lock();
-                handlers.retain(|h| !h.is_finished());
-                handlers.push(handler);
+                shared.conns.lock().insert(id, copy);
+                let connection_db = db.clone();
+                let connection_shared = shared.clone();
+                let connection_secret = secret.clone();
+                match thread::Builder::new().spawn(move || {
+                    let result = serve_connection(
+                        stream,
+                        &connection_db,
+                        &connection_shared,
+                        timeout,
+                        connection_secret.as_ref(),
+                    );
+                    connection_shared.conns.lock().remove(&id);
+                    if result.is_err() {
+                        connection_shared.signal();
+                    }
+                    result
+                }) {
+                    Ok(handler) => active_handlers.push(handler),
+                    Err(error) => {
+                        shared.conns.lock().remove(&id);
+                        return Err(error);
+                    }
+                }
             }
-            // Nothing to accept (or the system is out of descriptors): wait.
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
+    Ok(())
 }
 
 /// Answers the requests of one connection until it ends, a request is
 /// malformed, or one asks the node to stop. With a secret, a client that
 /// cannot prove it knows it is dropped without a reply.
-fn serve_connection(stream: TcpStream, db: &ReplicatedDb, shared: &Shared, timeout: Duration, secret: Option<&Secret>) {
-    let stream = match secret {
+fn serve_connection(
+    stream: TcpStream,
+    db: &ReplicatedDb,
+    shared: &Shared,
+    timeout: Duration,
+    secret: Option<&Secret>,
+) -> io::Result<()> {
+    let authenticated = match secret {
         None => AuthStream::plain(stream),
         // (a timeout of zero would mean no timeout at all)
         Some(secret) => match AuthStream::accept(stream, secret, PURPOSE, timeout.max(Duration::from_millis(1))) {
-            Ok(stream) => stream,
-            Err(_) => return,
+            Ok(accepted) => accepted,
+            Err(error) if authentication_rejected(&error) => return Ok(()),
+            Err(error) => return connection_result(Err(error)),
         },
     };
-    let mut conn = BufReader::new(stream);
+    let mut conn = BufReader::new(authenticated);
     loop {
         let req = match read_request(&mut conn) {
             Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(e) => {
-                let bad = Reply::Err {
-                    code: Code::Bad,
-                    text: e.to_string(),
-                };
-                let _ = conn.get_mut().write_all(&bad.encode());
-                return;
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                if error.get_ref().is_some_and(|cause| cause.is::<ParseError>()) {
+                    let bad = Reply::Err {
+                        code: Code::Bad,
+                        text: error.to_string(),
+                    };
+                    return connection_result(conn.get_mut().write_all(&bad.encode()));
+                }
+                if secret.is_some() && authentication_rejected(&error) {
+                    return Ok(());
+                }
+                return connection_result(Err(error));
             }
         };
         let sent = conn.get_mut().write_all(&execute(db, &req, timeout).encode());
@@ -774,8 +982,38 @@ fn serve_connection(stream: TcpStream, db: &ReplicatedDb, shared: &Shared, timeo
             shared.signal();
         }
         if stop || sent.is_err() {
-            return;
+            return connection_result(sent);
         }
+    }
+}
+
+/// The authentication layer uses these kinds for a bad proof or record.
+fn authentication_rejected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
+    )
+}
+
+/// Disconnects and timeouts only end that connection. Local failures (for
+/// example resource exhaustion) must reach the owner.
+fn connection_result(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Ok(())
+        }
+        outcome => outcome,
     }
 }
 
@@ -786,7 +1024,7 @@ pub struct Client {
 
 impl Client {
     /// Connects, waiting up to `timeout`; the same time limits every wait for
-    /// a reply later.
+    /// a reply later. Socket option and timeout setup failures are returned.
     pub fn connect(addr: SocketAddr, timeout: Duration) -> io::Result<Client> {
         Client::connect_with(addr, timeout, None)
     }
@@ -796,17 +1034,15 @@ impl Client {
     /// server must have the same secret.
     pub fn connect_with(addr: SocketAddr, timeout: Duration, secret: Option<&Secret>) -> io::Result<Client> {
         let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        // These fail only on a socket that is already gone, which the first
-        // call finds out about.
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let stream = match secret {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let authenticated = match secret {
             None => AuthStream::plain(stream),
             Some(secret) => AuthStream::connect(stream, secret, PURPOSE)?,
         };
         Ok(Client {
-            stream: BufReader::new(stream),
+            stream: BufReader::new(authenticated),
         })
     }
 
@@ -853,9 +1089,12 @@ impl ClusterClient {
     /// for a request that does not need it, any node) answers. After the
     /// patience is used up, the last answer is returned: `ERR notleader`
     /// if the nodes were up but there was no leader, or the error of the
-    /// last attempt to connect.
+    /// last attempt to connect. Returns `InvalidInput` if `patience` cannot
+    /// be represented as a deadline on this platform.
     pub fn call(&mut self, req: &Request) -> io::Result<Reply> {
-        let deadline = Instant::now() + self.patience;
+        let deadline = Instant::now()
+            .checked_add(self.patience)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, RuntimeError::DeadlineOverflow))?;
         let mut last = Err(io::Error::from(io::ErrorKind::NotConnected));
         loop {
             for k in 0..self.nodes.len() {
@@ -971,7 +1210,7 @@ mod tests {
 
         /// Stops the node, as far as its clients can tell.
         fn kill(&self) {
-            self.gate.stop();
+            self.gate.stop().unwrap();
             self.db.shutdown().unwrap();
         }
     }
@@ -1101,9 +1340,9 @@ mod tests {
         assert_eq!(encode_token("a b=c"), "a%20b%3Dc");
         assert_eq!(decode_token("a%20b%3dc").unwrap(), "a b=c");
         for bad in ["%", "%4", "%zz", "%4z"] {
-            assert_eq!(decode_token(bad).unwrap_err(), "bad %-escape", "{bad}");
+            assert_eq!(decode_token(bad).unwrap_err(), ParseError::PercentEscape, "{bad}");
         }
-        assert_eq!(decode_token("%FF").unwrap_err(), "not UTF-8");
+        assert!(matches!(decode_token("%FF"), Err(ParseError::Utf8(_))));
     }
 
     #[test]
@@ -1125,21 +1364,22 @@ mod tests {
 
     #[test]
     fn malformed_requests_are_refused() {
+        let malformed = "unknown or malformed request";
         let cases = [
-            ("FROB\n", MALFORMED),
-            ("PING x\n", MALFORMED),
-            ("STATUS \n", MALFORMED),
-            ("WRITE\n", MALFORMED),
-            ("QUERY\n", MALFORMED),
-            ("QUERY local m\n", MALFORMED),
+            ("FROB\n", malformed),
+            ("PING x\n", malformed),
+            ("STATUS \n", malformed),
+            ("WRITE\n", malformed),
+            ("QUERY\n", malformed),
+            ("QUERY local m\n", malformed),
             ("WRITE x\n", "not a number"),
             ("WRITE 5\nabc", "write cut short"),
             ("PEER x 127.0.0.1:1\n", "not a number"),
             ("PEER 1 nope\n", "bad address"),
             ("ADD-VOTER x\n", "not a number"),
             ("TRANSFER x\n", "not a number"),
-            ("TRANSFER\n", MALFORMED),
-            ("RETAIN *\n", MALFORMED),
+            ("TRANSFER\n", malformed),
+            ("RETAIN *\n", malformed),
             ("RETAIN * x\n", "not a number"),
             ("RETAIN %zz 5\n", "bad %-escape"),
             ("QUERY now m f\n", "the query mode is consistent or local"),
@@ -1278,11 +1518,15 @@ mod tests {
             (Error::Raft(R::Stopped), Code::Stopped, None),
             (Error::Raft(R::BadConfig("already a voter")), Code::Refused, None),
             (Error::Raft(R::Transfer("not a voter")), Code::Refused, None),
-            (Error::Rejected("nope".to_string()), Code::Rejected, None),
+            (
+                Error::Rejected(tsvdb::Error::Schema("nope".to_string())),
+                Code::Rejected,
+                None,
+            ),
             (
                 db(tsvdb::Error::Parse {
                     line: 1,
-                    msg: "x".to_string(),
+                    source: tsvdb::lineproto::ParseError::MissingFields,
                 }),
                 Code::Bad,
                 None,
@@ -1290,12 +1534,19 @@ mod tests {
             (db(tsvdb::Error::Query("q".to_string())), Code::Bad, None),
             (db(tsvdb::Error::Schema("s".to_string())), Code::Bad, None),
             (db(tsvdb::Error::Corrupt("c".to_string())), Code::Internal, None),
-            (Error::Raft(R::Storage("disk".to_string())), Code::Internal, None),
+            (Error::Raft(R::from(io::Error::other("disk"))), Code::Internal, None),
             (Error::Io(io::Error::other("boom")), Code::Internal, None),
         ];
         for (e, code, text) in cases {
-            let text = text.map_or(e.to_string(), String::from);
-            assert_eq!(error_reply(&e), Reply::Err { code, text }, "{e}");
+            let expected = Reply::Err {
+                code,
+                text: text.map_or(e.to_string(), String::from),
+            };
+            assert_eq!(error_reply(&e), expected, "{e}");
+            if let Error::Raft(cause) = e {
+                let wrapped = Error::Server(raft::server::Error::Raft(cause));
+                assert_eq!(error_reply(&wrapped), expected, "{wrapped}");
+            }
         }
         assert!(error_reply(&Error::Raft(raft::Error::BadConfig("why")))
             .to_string()
@@ -1505,8 +1756,8 @@ mod tests {
         }
 
         let mut idle = TcpStream::connect(n.addr()).unwrap();
-        n.gate.stop();
-        n.gate.stop();
+        n.gate.stop().unwrap();
+        n.gate.stop().unwrap();
         assert_eq!(idle.read(&mut [0u8; 1]).unwrap_or(0), 0);
         assert!(client.call(&Request::Ping).is_err());
         assert!(other.call(&Request::Ping).is_err());

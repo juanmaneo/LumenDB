@@ -12,14 +12,14 @@
 //!
 //! A storage error stops the server (the Raft state on disk can no longer be
 //! trusted to match memory); [`Server::failure`] says why, and every call
-//! then fails with [`Error::Stopped`]. A message that is merely bad, such as
+//! then fails with [`Error::Failed`], retaining the original typed cause. A message that is merely bad, such as
 //! one a peer should not have sent, is dropped.
 //!
 //! Addresses are static: [`Server::set_peer`] says where each node lives,
 //! including nodes not in the cluster yet, which has to be done before the
 //! leader adds one and on the node that is added (it must reach the leader).
 
-use crate::error::{Error, Result};
+use crate::error::{find_io_error, Error as RaftError, WorkerPanic};
 use crate::log::{EntryKind, LogEntry};
 use crate::net::{NetOptions, Transport};
 use crate::node::{Node, NodeState};
@@ -27,11 +27,39 @@ use crate::storage::Snapshot;
 use crate::{Index, NodeId};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Errors at the running-server boundary. Application errors remain concrete.
+#[derive(Debug, thiserror::Error)]
+pub enum Error<E: std::error::Error + Send + Sync + 'static> {
+    #[error("{0}")]
+    Raft(#[from] RaftError),
+    #[error("state machine: {0}")]
+    App(#[source] E),
+    #[error("server I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("transport: {0}")]
+    Transport(#[source] Arc<crate::net::Error>),
+    #[error("{0}")]
+    WorkerPanic(#[source] WorkerPanic),
+    #[error("the server failed: {0}")]
+    Failed(#[source] Arc<Self>),
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> Error<E> {
+    /// The I/O cause, including causes nested inside application errors.
+    pub fn io_error(&self) -> Option<&io::Error> {
+        find_io_error(self)
+    }
+}
+
+pub type Result<T, E> = std::result::Result<T, Error<E>>;
 
 /// The replicated state machine of an application.
 ///
@@ -41,19 +69,20 @@ use std::time::{Duration, Instant};
 /// stops the server (see [`Server::failure`]), as this node's state can no
 /// longer follow the log.
 pub trait StateMachine: Send + 'static {
+    type Error: std::error::Error + Send + Sync + 'static;
     /// Applies a committed entry that carries application data. Entries
     /// arrive in index order, once per run of the process: after a restart
     /// they are replayed from the snapshot, so a state machine that keeps
     /// its state on disk must skip what it has (`entry.index` says).
-    fn apply(&mut self, entry: &LogEntry) -> std::result::Result<(), String>;
+    fn apply(&mut self, entry: &LogEntry) -> std::result::Result<(), Self::Error>;
 
     /// Replaces the state with the one in `snapshot`. Called before the
     /// entries after it, at the start of a run when there is a stored
     /// snapshot, and when the leader sends one.
-    fn restore(&mut self, snapshot: &Snapshot) -> std::result::Result<(), String>;
+    fn restore(&mut self, snapshot: &Snapshot) -> std::result::Result<(), Self::Error>;
 
     /// The state after every entry applied so far, serialized.
-    fn snapshot(&mut self) -> std::result::Result<Vec<u8>, String>;
+    fn snapshot(&mut self) -> std::result::Result<Vec<u8>, Self::Error>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,37 +107,65 @@ impl Default for ServerOptions {
 }
 
 /// What the loop publishes for the callers that wait.
-#[derive(Default)]
-struct State {
+struct State<E: std::error::Error + Send + Sync + 'static> {
     /// The index up to which the state machine has the entries.
     applied: Index,
     /// Ids of the reads somebody waits for, and the outcomes that arrived.
     waiting: BTreeSet<u64>,
     reads: BTreeMap<u64, Option<Index>>,
     /// Why the server stopped, if it stopped by itself.
-    failure: Option<String>,
+    failure: Option<Arc<Error<E>>>,
     stopped: bool,
 }
 
-struct Inner {
+impl<E: std::error::Error + Send + Sync + 'static> Default for State<E> {
+    fn default() -> Self {
+        Self {
+            applied: 0,
+            waiting: BTreeSet::new(),
+            reads: BTreeMap::new(),
+            failure: None,
+            stopped: false,
+        }
+    }
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> State<E> {
+    fn running(&self) -> Result<(), E> {
+        if let Some(error) = &self.failure {
+            Err(Error::Failed(error.clone()))
+        } else if self.stopped {
+            Err(RaftError::Stopped.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Inner<E: std::error::Error + Send + Sync + 'static> {
     node: Node,
     transport: Transport,
-    app: Mutex<Box<dyn StateMachine>>,
-    state: Mutex<State>,
+    app: Mutex<Box<dyn StateMachine<Error = E>>>,
+    state: Mutex<State<E>>,
     changed: Condvar,
     stop: AtomicBool,
     opts: ServerOptions,
 }
 
-pub struct Server {
-    inner: Arc<Inner>,
+pub struct Server<E: std::error::Error + Send + Sync + 'static> {
+    inner: Arc<Inner<E>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl Server {
+impl<E: std::error::Error + Send + Sync + 'static> Server<E> {
     /// Starts the loop. `transport` is shared with nobody else. The
     /// application keeps its own handle on its state, if it reads it.
-    pub fn start(node: Node, transport: Transport, app: impl StateMachine, opts: ServerOptions) -> Self {
+    pub fn start(
+        node: Node,
+        transport: Transport,
+        app: impl StateMachine<Error = E>,
+        opts: ServerOptions,
+    ) -> Result<Self, E> {
         let inner = Arc::new(Inner {
             node,
             transport,
@@ -120,23 +177,32 @@ impl Server {
         });
         let thread = {
             let inner = inner.clone();
-            thread::spawn(move || inner.run())
+            thread::Builder::new().name("raft-server".into()).spawn(move || {
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| inner.run())) {
+                    inner.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+                }
+            })?
         };
-        Server {
+        Ok(Server {
             inner,
             thread: Mutex::new(Some(thread)),
-        }
+        })
     }
 
     /// The Raft node: its role, leader, voters, and the membership calls
     /// (`add_learner`, `add_voter`, ...).
+    ///
+    /// Direct node calls bypass this server's failure recorder. On a storage
+    /// error, the caller must stop the server and retain the returned error.
     pub fn node(&self) -> &Node {
         &self.inner.node
     }
 
     /// Where messages for node `id` go; see the module docs.
-    pub fn set_peer(&self, id: NodeId, addr: SocketAddr) {
-        self.inner.transport.set_peer(id, addr);
+    pub fn set_peer(&self, id: NodeId, addr: SocketAddr) -> Result<(), E> {
+        self.running()?;
+        self.inner.transport.set_peer(id, addr)?;
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -149,24 +215,26 @@ impl Server {
 
     /// Appends `data` to the log (leader only) and returns its index; once
     /// [`Server::wait_applied`] says it is applied, a majority has it.
-    pub fn propose(&self, data: Vec<u8>) -> Result<Index> {
+    pub fn propose(&self, data: Vec<u8>) -> Result<Index, E> {
         self.running()?;
-        self.inner.node.propose(data)
+        match self.inner.node.propose(data) {
+            Err(error @ RaftError::Storage(_)) => Err(Error::Failed(self.inner.fail(error.into()))),
+            result => result.map_err(Error::Raft),
+        }
     }
 
     /// Waits until the state machine has every entry up to `index`.
-    pub fn wait_applied(&self, index: Index, timeout: Duration) -> Result<()> {
+    pub fn wait_applied(&self, index: Index, timeout: Duration) -> Result<(), E> {
         let deadline = Instant::now() + timeout;
         let mut st = self.inner.state.lock();
         loop {
+            st.running()?;
             if st.applied >= index {
                 return Ok(());
             }
-            if st.stopped {
-                return Err(Error::Stopped);
-            }
             if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
-                return Err(Error::Timeout);
+                st.running()?;
+                return Err(RaftError::Timeout.into());
             }
         }
     }
@@ -174,103 +242,112 @@ impl Server {
     /// A linearizable read barrier ([`Node::read_index`]): leader only.
     /// When it returns, the state machine reflects everything committed
     /// before the call, so reading its state then is linearizable.
-    pub fn read_barrier(&self, timeout: Duration) -> Result<()> {
+    pub fn read_barrier(&self, timeout: Duration) -> Result<(), E> {
         let deadline = Instant::now() + timeout;
         let mut st = self.inner.state.lock();
-        if st.stopped {
-            return Err(Error::Stopped);
-        }
+        st.running()?;
         let id = self.inner.node.read_index()?;
         st.waiting.insert(id);
         loop {
+            st.running()?;
             match st.reads.remove(&id) {
                 Some(Some(_)) => return Ok(()),
-                Some(None) => return Err(Error::NotLeader(self.inner.node.leader())),
+                Some(None) => return Err(RaftError::NotLeader(self.inner.node.leader()).into()),
                 None => {}
-            }
-            if st.stopped {
-                return Err(Error::Stopped);
             }
             if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
                 st.waiting.remove(&id);
-                return Err(Error::Timeout);
+                st.running()?;
+                return Err(RaftError::Timeout.into());
             }
         }
     }
 
     /// Hands leadership to the voter `target` ([`Node::transfer_leadership`])
     /// and waits until this node hears from it as the leader. Leader only. It
-    /// fails with [`Error::Transfer`] if the request is refused or the target
+    /// fails with [`RaftError::Transfer`] if the request is refused or the target
     /// did not take over within an election timeout (this node leads again),
-    /// and with [`Error::Timeout`] if `timeout` passes first.
-    pub fn transfer_leadership(&self, target: NodeId, timeout: Duration) -> Result<()> {
+    /// and with [`RaftError::Timeout`] if `timeout` passes first.
+    pub fn transfer_leadership(&self, target: NodeId, timeout: Duration) -> Result<(), E> {
         let deadline = Instant::now() + timeout;
         let node = &self.inner.node;
         let mut st = self.inner.state.lock();
-        if st.stopped {
-            return Err(Error::Stopped);
-        }
+        st.running()?;
         node.transfer_leadership(target)?;
         loop {
+            st.running()?;
             if node.leader() == Some(target) {
                 return Ok(());
             }
             if (node.role() == NodeState::Leader) & node.transferring().is_none() {
-                return Err(Error::Transfer("the target did not take over in time"));
-            }
-            if st.stopped {
-                return Err(Error::Stopped);
+                return Err(RaftError::Transfer("the target did not take over in time").into());
             }
             if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
-                return Err(Error::Timeout);
+                st.running()?;
+                return Err(RaftError::Timeout.into());
             }
         }
     }
 
     /// Why the server stopped by itself, if it did.
-    pub fn failure(&self) -> Option<String> {
+    pub fn failure(&self) -> Option<Arc<Error<E>>> {
         self.inner.state.lock().failure.clone()
     }
 
     /// Stops the loop and the transport. Idempotent; also done on drop.
-    pub fn shutdown(&self) {
+    pub fn shutdown(&self) -> Result<(), E> {
+        // Serialize concurrent shutdowns until all workers have been joined.
+        let mut thread = self.thread.lock();
         self.inner.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.lock().take() {
-            let _ = t.join();
-        }
-        self.inner.transport.shutdown();
         self.inner.state.lock().stopped = true;
         self.inner.changed.notify_all();
-    }
-
-    fn running(&self) -> Result<()> {
-        match self.inner.state.lock().stopped {
-            true => Err(Error::Stopped),
-            false => Ok(()),
+        if let Some(t) = thread.take() {
+            if let Err(payload) = t.join() {
+                self.inner
+                    .fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+            }
+        }
+        if let Err(error) = self.inner.transport.shutdown() {
+            self.inner.fail(Error::Transport(error));
+        }
+        match self.failure() {
+            Some(error) => Err(Error::Failed(error)),
+            None => Ok(()),
         }
     }
-}
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.shutdown();
+    fn running(&self) -> Result<(), E> {
+        self.inner.state.lock().running()
     }
 }
 
-impl Inner {
+impl<E: std::error::Error + Send + Sync + 'static> Drop for Server<E> {
+    fn drop(&mut self) {
+        // Drop cannot report failures; explicit shutdown returns them.
+        let _ = self.shutdown();
+    }
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> Inner<E> {
     fn run(&self) {
         let mut next_tick = Instant::now() + self.opts.tick;
         while !self.stop.load(Ordering::SeqCst) {
+            if let Some(error) = self.transport.failure() {
+                self.fail(Error::Transport(error));
+                return;
+            }
             let wait = next_tick.saturating_duration_since(Instant::now());
             if let Some(msg) = self.transport.recv_timeout(wait) {
                 if let Err(e) = self.step(msg) {
-                    return self.fail(e);
+                    self.fail(e);
+                    return;
                 }
             }
             if Instant::now() >= next_tick {
                 next_tick = Instant::now() + self.opts.tick;
                 if let Err(e) = self.tick() {
-                    return self.fail(e);
+                    self.fail(e);
+                    return;
                 }
             }
         }
@@ -278,18 +355,18 @@ impl Inner {
 
     /// Steps the node with a message from a peer. A storage error is the
     /// server's end; any other error is the message's fault.
-    fn step(&self, msg: crate::Message) -> Result<()> {
+    fn step(&self, msg: crate::Message) -> Result<(), E> {
         match self.node.step(msg) {
             Ok(replies) => replies.iter().for_each(|m| {
                 self.transport.send(m);
             }),
-            Err(e @ Error::Storage(_)) => return Err(e),
+            Err(e @ RaftError::Storage(_)) => return Err(e.into()),
             Err(_) => {}
         }
         Ok(())
     }
 
-    fn tick(&self) -> Result<()> {
+    fn tick(&self) -> Result<(), E> {
         let out = self.node.tick()?;
         for m in &out.messages {
             self.transport.send(m);
@@ -328,11 +405,13 @@ impl Inner {
     }
 
     /// The loop ends with `e`; waiters are told.
-    fn fail(&self, e: Error) {
+    fn fail(&self, e: Error<E>) -> Arc<Error<E>> {
         let mut st = self.state.lock();
-        st.failure = Some(e.to_string());
+        let failure = st.failure.get_or_insert_with(|| Arc::new(e)).clone();
         st.stopped = true;
+        self.stop.store(true, Ordering::SeqCst);
         self.changed.notify_all();
+        failure
     }
 }
 
@@ -360,21 +439,32 @@ mod tests {
     }
 
     impl StateMachine for Counter {
-        fn apply(&mut self, e: &LogEntry) -> std::result::Result<(), String> {
+        type Error = std::convert::Infallible;
+        fn apply(&mut self, e: &LogEntry) -> std::result::Result<(), Self::Error> {
             let mut t = self.totals.lock();
             t.sum += u64::from_le_bytes(e.data[..8].try_into().unwrap());
             t.applied.push(e.index);
             Ok(())
         }
-        fn restore(&mut self, s: &Snapshot) -> std::result::Result<(), String> {
+        fn restore(&mut self, s: &Snapshot) -> std::result::Result<(), Self::Error> {
             let mut t = self.totals.lock();
             t.sum = u64::from_le_bytes(s.data[..8].try_into().unwrap());
             t.restores += 1;
             Ok(())
         }
-        fn snapshot(&mut self) -> std::result::Result<Vec<u8>, String> {
+        fn snapshot(&mut self) -> std::result::Result<Vec<u8>, Self::Error> {
             Ok(self.totals.lock().sum.to_le_bytes().to_vec())
         }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    enum AppFailure {
+        #[error("apply failed")]
+        Apply,
+        #[error("restore failed")]
+        Restore,
+        #[error("snapshot failed")]
+        Snapshot,
     }
 
     /// A state machine that fails where it is told to.
@@ -386,24 +476,23 @@ mod tests {
     }
 
     impl StateMachine for Fails {
-        fn apply(&mut self, _: &LogEntry) -> std::result::Result<(), String> {
-            self.apply.then_some(()).map_or(Ok(()), |()| Err("apply failed".into()))
+        type Error = AppFailure;
+        fn apply(&mut self, _: &LogEntry) -> std::result::Result<(), Self::Error> {
+            self.apply.then_some(()).map_or(Ok(()), |()| Err(AppFailure::Apply))
         }
-        fn restore(&mut self, _: &Snapshot) -> std::result::Result<(), String> {
-            self.restore
-                .then_some(())
-                .map_or(Ok(()), |()| Err("restore failed".into()))
+        fn restore(&mut self, _: &Snapshot) -> std::result::Result<(), Self::Error> {
+            self.restore.then_some(()).map_or(Ok(()), |()| Err(AppFailure::Restore))
         }
-        fn snapshot(&mut self) -> std::result::Result<Vec<u8>, String> {
+        fn snapshot(&mut self) -> std::result::Result<Vec<u8>, Self::Error> {
             self.snapshot
                 .then_some(())
-                .map_or(Ok(Vec::new()), |()| Err("snapshot failed".into()))
+                .map_or(Ok(Vec::new()), |()| Err(AppFailure::Snapshot))
         }
     }
 
     /// A server and the totals its state machine keeps.
     struct Member {
-        server: Server,
+        server: Server<std::convert::Infallible>,
         counter: Counter,
     }
 
@@ -414,8 +503,8 @@ mod tests {
     }
 
     impl std::ops::Deref for Member {
-        type Target = Server;
-        fn deref(&self) -> &Server {
+        type Target = Server<std::convert::Infallible>;
+        fn deref(&self) -> &Self::Target {
             &self.server
         }
     }
@@ -457,13 +546,13 @@ mod tests {
                 };
                 let node = Node::new(cfg, MemoryStorage::new()).unwrap();
                 let counter = Counter::default();
-                let server = Server::start(node, t, counter.clone(), opts(snapshot_every));
+                let server = Server::start(node, t, counter.clone(), opts(snapshot_every)).unwrap();
                 Member { server, counter }
             })
             .collect();
         for s in &servers {
             for (&peer, &addr) in ids.iter().zip(&addrs) {
-                s.set_peer(peer, addr);
+                s.set_peer(peer, addr).unwrap();
             }
         }
         servers
@@ -520,16 +609,15 @@ mod tests {
         }
         // Followers do not take proposals.
         let follower = servers.iter().find(|s| s.node().id() != leader.node().id()).unwrap();
-        assert_eq!(
-            follower.propose(number(1)),
-            Err(Error::NotLeader(Some(leader.node().id())))
+        assert!(
+            matches!(follower.propose(number(1)), Err(Error::Raft(RaftError::NotLeader(Some(hint)))) if hint == leader.node().id())
         );
         assert!(leader.transport().stats().sent > 0);
 
-        assert_eq!(
+        assert!(matches!(
             leader.wait_applied(last + 100, Duration::from_millis(30)),
-            Err(Error::Timeout)
-        );
+            Err(Error::Raft(RaftError::Timeout))
+        ));
     }
 
     #[test]
@@ -544,16 +632,21 @@ mod tests {
         let follower = servers.iter().find(|s| s.node().id() != leader.node().id()).unwrap();
         let leader_id = leader.node().id();
         wait_for_leader_hint(follower, leader_id);
-        assert_eq!(follower.read_barrier(LONG), Err(Error::NotLeader(Some(leader_id))));
+        assert!(
+            matches!(follower.read_barrier(LONG), Err(Error::Raft(RaftError::NotLeader(Some(hint)))) if hint == leader_id)
+        );
         // A barrier nobody can confirm times out, and leaves nothing behind.
         let alone = cluster(3, 0, 0);
         let l = find_leader(&alone, &[]);
         let index = l.propose(number(1)).unwrap();
         l.wait_applied(index, LONG).unwrap();
         for s in alone.iter().filter(|s| s.node().id() != l.node().id()) {
-            s.shutdown();
+            s.shutdown().unwrap();
         }
-        assert_eq!(l.read_barrier(Duration::from_millis(40)), Err(Error::Timeout));
+        assert!(matches!(
+            l.read_barrier(Duration::from_millis(40)),
+            Err(Error::Raft(RaftError::Timeout))
+        ));
         assert!(l.inner.state.lock().waiting.is_empty());
         thread::scope(|scope| {
             // Leadership is lost before the barrier is confirmed: the loop
@@ -566,14 +659,16 @@ mod tests {
                 st.reads.insert(id, None);
             }
             l.inner.changed.notify_all();
-            assert_eq!(waiter.join().unwrap(), Err(Error::NotLeader(Some(l.node().id()))));
+            assert!(
+                matches!(waiter.join().unwrap(), Err(Error::Raft(RaftError::NotLeader(Some(hint)))) if hint == l.node().id())
+            );
 
             let waiter = scope.spawn(|| l.read_barrier(LONG));
             wait_until("the barrier to wait", || {
                 (!l.inner.state.lock().waiting.is_empty()).then_some(())
             });
-            l.shutdown();
-            assert_eq!(waiter.join().unwrap(), Err(Error::Stopped));
+            l.shutdown().unwrap();
+            assert!(matches!(waiter.join().unwrap(), Err(Error::Raft(RaftError::Stopped))));
         });
     }
 
@@ -588,17 +683,16 @@ mod tests {
         let target_id = target.node().id();
         wait_for_leader_hint(target, old_id);
 
-        assert_eq!(
+        assert!(matches!(
             old.transfer_leadership(old_id, LONG),
-            Err(Error::Transfer("the target is this node"))
-        );
-        assert_eq!(
+            Err(Error::Raft(RaftError::Transfer("the target is this node")))
+        ));
+        assert!(matches!(
             old.transfer_leadership(9, LONG),
-            Err(Error::Transfer("the target is not a voter"))
-        );
-        assert_eq!(
-            target.transfer_leadership(old_id, LONG),
-            Err(Error::NotLeader(Some(old_id)))
+            Err(Error::Raft(RaftError::Transfer("the target is not a voter")))
+        ));
+        assert!(
+            matches!(target.transfer_leadership(old_id, LONG), Err(Error::Raft(RaftError::NotLeader(Some(hint)))) if hint == old_id)
         );
         old.transfer_leadership(target_id, LONG).unwrap();
         // Done means the old leader has heard from the new one.
@@ -610,7 +704,9 @@ mod tests {
             s.wait_applied(second, LONG).unwrap();
             assert_eq!(s.with_app(|c| c.sum), 11);
         }
-        assert_eq!(old.propose(number(1)), Err(Error::NotLeader(Some(target_id))));
+        assert!(
+            matches!(old.propose(number(1)), Err(Error::Raft(RaftError::NotLeader(Some(hint)))) if hint == target_id)
+        );
     }
 
     #[test]
@@ -625,26 +721,29 @@ mod tests {
         let target = servers.iter().find(|s| s.node().id() != leader_id).unwrap();
         // The target is gone: it takes over from nobody. Within an election
         // timeout the leader gives up, and says so.
-        target.shutdown();
+        target.shutdown().unwrap();
         let target_id = target.node().id();
-        assert_eq!(
+        assert!(matches!(
             leader.transfer_leadership(target_id, LONG),
-            Err(Error::Transfer("the target did not take over in time"))
-        );
+            Err(Error::Raft(RaftError::Transfer("the target did not take over in time")))
+        ));
         assert_eq!(leader.node().transferring(), None);
 
-        assert_eq!(
+        assert!(matches!(
             leader.transfer_leadership(target_id, Duration::from_millis(20)),
-            Err(Error::Timeout)
-        );
+            Err(Error::Raft(RaftError::Timeout))
+        ));
 
         thread::scope(|scope| {
             let waiter = scope.spawn(|| leader.transfer_leadership(target_id, LONG));
             wait_until("the transfer to start", || leader.node().transferring());
-            leader.shutdown();
-            assert_eq!(waiter.join().unwrap(), Err(Error::Stopped));
+            leader.shutdown().unwrap();
+            assert!(matches!(waiter.join().unwrap(), Err(Error::Raft(RaftError::Stopped))));
         });
-        assert_eq!(leader.transfer_leadership(target_id, LONG), Err(Error::Stopped));
+        assert!(matches!(
+            leader.transfer_leadership(target_id, LONG),
+            Err(Error::Raft(RaftError::Stopped))
+        ));
     }
 
     #[test]
@@ -656,18 +755,24 @@ mod tests {
             s.wait_applied(first, LONG).unwrap();
         }
         let old_id = old.node().id();
-        old.shutdown();
+        old.shutdown().unwrap();
         let new = find_leader(&servers, &[old_id]);
         assert_ne!(new.node().id(), old_id);
         let second = new.propose(number(10)).unwrap();
         new.wait_applied(second, LONG).unwrap();
         assert_eq!(new.with_app(|c| c.sum), 11);
 
-        assert_eq!(old.propose(number(1)), Err(Error::Stopped));
-        assert_eq!(old.wait_applied(99, Duration::from_millis(10)), Err(Error::Stopped));
-        assert_eq!(old.read_barrier(Duration::from_millis(10)), Err(Error::Stopped));
-        assert_eq!(old.failure(), None, "it was stopped, it did not fail");
-        old.shutdown();
+        assert!(matches!(old.propose(number(1)), Err(Error::Raft(RaftError::Stopped))));
+        assert!(matches!(
+            old.wait_applied(99, Duration::from_millis(10)),
+            Err(Error::Raft(RaftError::Stopped))
+        ));
+        assert!(matches!(
+            old.read_barrier(Duration::from_millis(10)),
+            Err(Error::Raft(RaftError::Stopped))
+        ));
+        assert!(old.failure().is_none(), "it was stopped, it did not fail");
+        old.shutdown().unwrap();
     }
 
     #[test]
@@ -723,10 +828,10 @@ mod tests {
             })
         }
         /// Runs `f` on the storage while writes are allowed.
-        fn through<T>(&self, f: impl FnOnce(&MemoryStorage) -> Result<T>) -> Result<T> {
+        fn through<T>(&self, f: impl FnOnce(&MemoryStorage) -> crate::Result<T>) -> crate::Result<T> {
             let left = self.allowed.load(Ordering::SeqCst);
             if left == 0 {
-                return Err(Error::Storage("disk gone".into()));
+                return Err(std::io::Error::other("disk gone").into());
             }
             self.allowed.store(left - 1, Ordering::SeqCst);
             f(&self.inner)
@@ -734,19 +839,19 @@ mod tests {
     }
 
     impl Storage for Breaks {
-        fn load(&self) -> Result<DurableState> {
+        fn load(&self) -> crate::Result<DurableState> {
             self.inner.load()
         }
-        fn save_vote(&self, term: u64, voted_for: Option<NodeId>) -> Result<()> {
+        fn save_vote(&self, term: u64, voted_for: Option<NodeId>) -> crate::Result<()> {
             self.through(|s| s.save_vote(term, voted_for))
         }
-        fn append_entries(&self, entries: &[LogEntry]) -> Result<()> {
+        fn append_entries(&self, entries: &[LogEntry]) -> crate::Result<()> {
             self.through(|s| s.append_entries(entries))
         }
-        fn mark_repaired(&self) -> Result<()> {
+        fn mark_repaired(&self) -> crate::Result<()> {
             self.through(|s| s.mark_repaired())
         }
-        fn install_snapshot(&self, snapshot: Arc<Snapshot>) -> Result<()> {
+        fn install_snapshot(&self, snapshot: Arc<Snapshot>) -> crate::Result<()> {
             self.through(|s| s.install_snapshot(snapshot))
         }
     }
@@ -763,18 +868,21 @@ mod tests {
             data: Vec::new(),
         }))
         .unwrap();
-        assert_eq!(b.save_vote(1, None), Err(Error::Storage("disk gone".into())));
+        assert_eq!(
+            b.save_vote(1, None).unwrap_err().io_error().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
         assert_eq!(b.load().unwrap().term, 0);
     }
 
     fn start(cfg: Config, storage: Arc<Breaks>, snapshot_every: u64) -> Member {
         let node = Node::new(cfg, storage).unwrap();
         let counter = Counter::default();
-        let server = Server::start(node, transport(), counter.clone(), opts(snapshot_every));
+        let server = Server::start(node, transport(), counter.clone(), opts(snapshot_every)).unwrap();
         Member { server, counter }
     }
 
-    fn stopped_by(server: &Server) -> String {
+    fn stopped_by<E: std::error::Error + Send + Sync + 'static>(server: &Server<E>) -> Arc<Error<E>> {
         wait_until("the server to fail", || server.failure())
     }
 
@@ -782,15 +890,18 @@ mod tests {
     fn a_storage_error_stops_the_server_wherever_it_happens() {
         // Starting an election, in a tick.
         let s = start(Config::single(1), Breaks::new(0), 0);
-        assert_eq!(stopped_by(&s), "storage: disk gone");
-        assert_eq!(s.propose(number(1)), Err(Error::Stopped));
-        assert_eq!(s.wait_applied(1, Duration::from_millis(10)), Err(Error::Stopped));
+        assert_eq!(stopped_by(&s).io_error().unwrap().kind(), io::ErrorKind::Other);
+        assert!(matches!(s.propose(number(1)), Err(Error::Failed(_))));
+        assert!(matches!(
+            s.wait_applied(1, Duration::from_millis(10)),
+            Err(Error::Failed(_))
+        ));
         // Taking a snapshot, in a tick: the vote, the leader's empty entry
         // and one proposal are written, the snapshot is the fourth write.
         let s = start(Config::single(1), Breaks::new(3), 2);
         wait_until("leadership", || (s.node().role() == NodeState::Leader).then_some(()));
         s.propose(number(1)).unwrap();
-        assert_eq!(stopped_by(&s), "storage: disk gone");
+        assert_eq!(stopped_by(&s).io_error().unwrap().kind(), io::ErrorKind::Other);
         assert_eq!(s.node().snapshot_index(), 0);
         // Handling a message, as a follower that never campaigns on its own:
         // a peer asks for a vote in a later term and it cannot be saved.
@@ -801,7 +912,7 @@ mod tests {
         };
         let s = start(patient, Breaks::new(0), 0);
         let peer = transport();
-        peer.set_peer(1, s.local_addr());
+        peer.set_peer(1, s.local_addr()).unwrap();
         wait_until("the server to fail", || {
             peer.send(&Message::request_vote(2, 1, 9, 0, 0));
             s.failure()
@@ -814,12 +925,12 @@ mod tests {
         let run = |fails: Fails, snapshot_every: u64, preload: &dyn Fn(&Node)| {
             let node = Node::new(Config::single(1), MemoryStorage::new()).unwrap();
             preload(&node);
-            let s = Server::start(node, transport(), fails, opts(snapshot_every));
+            let s = Server::start(node, transport(), fails, opts(snapshot_every)).unwrap();
             wait_until("leadership", || (s.node().role() == NodeState::Leader).then_some(()));
 
             let _ = s.propose(number(1));
             let why = stopped_by(&s);
-            assert_eq!(s.propose(number(2)), Err(Error::Stopped));
+            assert!(matches!(s.propose(number(2)), Err(Error::Failed(_))));
             why
         };
         let nothing = |_: &Node| {};
@@ -828,12 +939,12 @@ mod tests {
             apply: true,
             ..fails.clone()
         };
-        assert_eq!(run(apply, 0, &nothing), "state machine: apply failed");
+        assert!(matches!(&*run(apply, 0, &nothing), Error::App(AppFailure::Apply)));
         let snapshot = Fails {
             snapshot: true,
             ..fails.clone()
         };
-        assert_eq!(run(snapshot, 2, &nothing), "state machine: snapshot failed");
+        assert!(matches!(&*run(snapshot, 2, &nothing), Error::App(AppFailure::Snapshot)));
         // A stored snapshot is restored by the first tick.
         let restore = Fails { restore: true, ..fails };
         let storage = MemoryStorage::new();
@@ -843,8 +954,8 @@ mod tests {
         node.tick().unwrap();
         node.compact(2, number(1)).unwrap();
         let node = Node::new(Config::single(1), storage).unwrap();
-        let s = Server::start(node, transport(), restore, opts(0));
-        assert_eq!(stopped_by(&s), "state machine: restore failed");
+        let s = Server::start(node, transport(), restore, opts(0)).unwrap();
+        assert!(matches!(&*stopped_by(&s), Error::App(AppFailure::Restore)));
     }
 
     /// Ticks `node` until it leads.
@@ -859,9 +970,9 @@ mod tests {
     fn messages_a_peer_should_not_send_are_dropped() {
         let node = Node::new(Config::cluster(1, vec![1, 2]), MemoryStorage::new()).unwrap();
         let counter = Counter::default();
-        let s = Server::start(node, transport(), counter.clone(), opts(0));
+        let s = Server::start(node, transport(), counter.clone(), opts(0)).unwrap();
         let peer = transport();
-        peer.set_peer(1, s.local_addr());
+        peer.set_peer(1, s.local_addr()).unwrap();
         // An InstallSnapshot without a snapshot is an error of the node.
         let bad = Message {
             msg_type: crate::MsgType::InstallSnapshot,
@@ -877,15 +988,15 @@ mod tests {
             s.wait_applied(1, Duration::from_millis(20)).ok()
         });
         assert_eq!(counter.totals.lock().sum, 7);
-        assert_eq!(s.failure(), None);
+        assert!(s.failure().is_none());
     }
 
     #[test]
     fn shutdown_is_idempotent_and_drop_stops_the_threads() {
         let servers = cluster(1, 0, 0);
         let addr = servers[0].local_addr();
-        servers[0].shutdown();
-        servers[0].shutdown();
+        servers[0].shutdown().unwrap();
+        servers[0].shutdown().unwrap();
         assert_eq!(servers[0].transport().peers().len(), 0);
         drop(servers);
 

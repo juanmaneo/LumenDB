@@ -320,7 +320,11 @@ impl Node {
             snapshot,
         } = storage.load()?;
         if log.base_index() != snapshot.as_ref().map_or(0, |s| s.index) {
-            return Err(Error::Storage("the log does not start after the snapshot".into()));
+            return Err(crate::StorageError::SnapshotBaseMismatch {
+                base: log.base_index(),
+                snapshot: snapshot.as_ref().map_or(0, |s| s.index),
+            }
+            .into());
         }
         let initial: BTreeSet<NodeId> = cfg.voters.iter().copied().collect();
         let mut rng = (cfg.seed ^ cfg.id) | 1;
@@ -483,7 +487,7 @@ impl Node {
         if index <= s.log.base_index() {
             return Err(Error::BadSnapshot("index is not above the snapshot"));
         }
-        let term = s.log.term_at(index).expect("applied entries are in the log");
+        let term = s.log.term(index)?;
         let voters = self.voters_at(&s, index).to_vec();
         let snapshot = Arc::new(Snapshot {
             index,
@@ -491,10 +495,9 @@ impl Node {
             voters,
             data,
         });
-        self.storage.install_snapshot(snapshot.clone())?;
-        s.log
-            .install_snapshot(index, term, snapshot.voters.clone())
-            .expect("checked to be above the base");
+        s.log.install_snapshot_with(index, term, snapshot.voters.clone(), || {
+            self.storage.install_snapshot(snapshot.clone())
+        })?;
         s.snapshot = Some(snapshot);
         s.clock.tick();
         Ok(())
@@ -543,8 +546,7 @@ impl Node {
         }
         let entry = LogEntry::new(s.log.last_index() + 1, s.term, data);
         let batch = std::slice::from_ref(&entry);
-        self.storage.append_entries(batch)?;
-        s.log.append(batch).expect("a leader appends at its own tail");
+        s.log.append_with(batch, || self.storage.append_entries(batch))?;
         s.clock.tick();
         Ok(entry.index)
     }
@@ -645,8 +647,7 @@ impl Node {
     fn append_config(&self, s: &mut Inner, voters: &[NodeId]) -> Result<Index> {
         let entry = LogEntry::config(s.log.last_index() + 1, s.term, voters);
         let batch = std::slice::from_ref(&entry);
-        self.storage.append_entries(batch)?;
-        s.log.append(batch).expect("a leader appends at its own tail");
+        s.log.append_with(batch, || self.storage.append_entries(batch))?;
         s.clock.tick();
         self.sync_targets(s);
         Ok(entry.index)
@@ -801,10 +802,8 @@ impl Node {
                 }
             }
         }
+        let committed = s.log.entries_after(s.last_applied, s.commit_index)?;
         let snapshot = s.install.take();
-        let committed = (s.log)
-            .entries_after(s.last_applied, s.commit_index)
-            .expect("applied entries are in the log");
         s.last_applied = s.commit_index;
         // A confirmed read's index is a commit index from before this tick,
         // and the tick has just handed out everything up to the commit index.
@@ -1010,8 +1009,7 @@ impl Node {
         }
         let noop = LogEntry::new(s.log.last_index() + 1, s.term, Vec::new());
         let batch = std::slice::from_ref(&noop);
-        self.storage.append_entries(batch)?;
-        s.log.append(batch).expect("a leader appends at its own tail");
+        s.log.append_with(batch, || self.storage.append_entries(batch))?;
         s.role = NodeState::Leader;
         s.leader_id = Some(self.cfg.id);
         s.learners.clear();
@@ -1140,8 +1138,8 @@ impl Node {
         if s.log.first_conflict(&msg.entries).unwrap_or(Index::MAX) <= s.commit_index {
             return Err(Error::LogInconsistency(LogError::TruncatesCommitted));
         }
-        self.storage.append_entries(&msg.entries)?;
-        s.log.append(&msg.entries).expect("validated by check_append");
+        s.log
+            .append_with(&msg.entries, || self.storage.append_entries(&msg.entries))?;
         let last_new = msg.entries.last().map_or(msg.last_log_index, |e| e.index);
         s.commit_index = s.commit_index.max(msg.commit_index.min(last_new));
         // Our log now matches the leader's up to `last_new`; entries past it
@@ -1204,10 +1202,10 @@ impl Node {
             voters: chunk.voters.clone(),
             ..**chunk
         });
-        self.storage.install_snapshot(snapshot.clone())?;
         s.log
-            .install_snapshot(index, snapshot.term, snapshot.voters.clone())
-            .expect("above the commit index, so above the base");
+            .install_snapshot_with(index, snapshot.term, snapshot.voters.clone(), || {
+                self.storage.install_snapshot(snapshot.clone())
+            })?;
         s.commit_index = index;
         s.last_applied = index;
         s.snapshot = Some(snapshot.clone());
@@ -1400,9 +1398,12 @@ mod tests {
     fn configuration_errors() {
         let mut cfg = Config::single(1);
         cfg.voters = vec![2];
-        assert_eq!(Node::new(cfg, MemoryStorage::new()).err(), Some(Error::NotConfigured));
+        assert!(matches!(
+            Node::new(cfg, MemoryStorage::new()).err(),
+            Some(Error::NotConfigured)
+        ));
         let node = Node::new(Config::cluster(1, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
-        assert_eq!(node.propose(b"x".to_vec()), Err(Error::NotLeader(None)));
+        assert!(matches!(node.propose(b"x".to_vec()), Err(Error::NotLeader(None))));
         // A message from this node itself is a transport mistake.
         for m in [
             Message::request_vote(1, 1, 1, 0, 0),
@@ -1411,7 +1412,7 @@ mod tests {
             Message::pre_vote_reply(1, 1, 1, true),
             Message::append_entries(1, 1, 1, 0, 0, vec![], 0),
         ] {
-            assert_eq!(node.step(m), Ok(vec![]));
+            assert!(node.step(m).unwrap().is_empty());
         }
         assert_eq!((node.term(), node.logical_time()), (0, 0));
         // While a leader is heard from, vote traffic from outside the voter
@@ -1423,7 +1424,7 @@ mod tests {
             Message::request_vote_reply(9, 1, 5, true),
             Message::pre_vote_reply(9, 1, 5, true),
         ] {
-            assert_eq!(node.step(m), Ok(vec![]));
+            assert!(node.step(m).unwrap().is_empty());
         }
         assert_eq!((node.term(), node.leader()), (1, Some(2)));
         assert!(!node.step(Message::pre_vote(3, 1, 5, 0, 0)).unwrap().is_empty());
@@ -1678,7 +1679,9 @@ mod tests {
         fn spend(&self) -> Result<()> {
             let left = self.budget.load(Ordering::SeqCst);
             self.budget.store(left.saturating_sub(1), Ordering::SeqCst);
-            (left > 0).then_some(()).ok_or(Error::Storage("disk gone".into()))
+            (left > 0)
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other("disk gone").into())
         }
     }
 
@@ -1783,14 +1786,14 @@ mod tests {
     #[test]
     fn read_index_waits_for_a_commit_in_the_term_and_a_majority() {
         let node = Node::new(classic(1, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
-        assert_eq!(node.read_index(), Err(Error::NotLeader(None)));
+        assert!(matches!(node.read_index(), Err(Error::NotLeader(None))));
         campaign(&node);
         let t = node.term();
         node.step(Message::request_vote_reply(2, 1, t, true)).unwrap();
         // Nothing of this term is committed yet, not even the leader's own
         // empty entry.
-        assert_eq!(node.read_index(), Err(Error::NotReady));
-        assert_eq!(node.read_index(), Err(Error::NotReady));
+        assert!(matches!(node.read_index(), Err(Error::NotReady)));
+        assert!(matches!(node.read_index(), Err(Error::NotReady)));
         let log = node.log_snapshot().1;
         assert_eq!((log.len(), log[0].term, log[0].data.len()), (1, t, 0));
         node.step(Message::append_entries_reply(2, 1, t, true, 1)).unwrap();
@@ -1844,7 +1847,7 @@ mod tests {
         node.step(Message::request_vote(3, 1, t + 1, 9, 9)).unwrap();
         assert_eq!(node.role(), NodeState::Follower);
         assert_eq!(node.tick().unwrap().reads, vec![ReadState { id, index: None }]);
-        assert_eq!(node.read_index(), Err(Error::NotLeader(None)));
+        assert!(matches!(node.read_index(), Err(Error::NotLeader(None))));
         // A confirmed read survives losing leadership: it was confirmed
         // while this node led.
         let (node, t) = committed_leader();
@@ -1929,7 +1932,9 @@ mod tests {
         }
         let t = node.term();
         assert_eq!(node.tick().unwrap().committed.len(), 3);
-        let cannot = |index, why| assert_eq!(node.compact(index, vec![]), Err(Error::BadSnapshot(why)));
+        let cannot = |index, why| {
+            assert!(matches!(node.compact(index, vec![]), Err(Error::BadSnapshot(actual)) if actual == why))
+        };
         cannot(9, "index is not applied yet");
         cannot(0, "index is not above the snapshot");
         node.compact(2, b"state at 2".to_vec()).unwrap();
@@ -1965,7 +1970,10 @@ mod tests {
             ..DurableState::default()
         });
         let err = Node::new(Config::single(1), bad).err().unwrap();
-        assert_eq!(err, Error::Storage("the log does not start after the snapshot".into()));
+        assert!(matches!(
+            err,
+            Error::Storage(crate::StorageError::SnapshotBaseMismatch { base: 0, snapshot: 5 })
+        ));
     }
 
     #[test]
@@ -2124,8 +2132,57 @@ mod tests {
         n.propose(b"a".to_vec()).unwrap();
         n.propose(b"b".to_vec()).unwrap();
         n.tick().unwrap();
-        assert_eq!(n.compact(1, vec![]), Err(Error::Storage("disk gone".into())));
+        assert_eq!(
+            n.compact(1, vec![]).unwrap_err().io_error().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
         assert_eq!(n.snapshot_index(), 0);
+    }
+
+    #[test]
+    fn invalid_committed_range_preserves_pending_delivery() {
+        let node = Node::new(classic(2, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
+        let snapshot = Arc::new(snapshot_of(5, 3, &[1, 2, 3], b"state"));
+        node.step(Message::install_snapshot(1, 2, 3, snapshot.clone(), 5))
+            .unwrap();
+        let next = entry(6, 3, b"next");
+        node.step(Message::append_entries(1, 2, 3, 5, 3, vec![next.clone()], 6))
+            .unwrap();
+        // Public operations cannot produce an applied index below the base.
+        // Keep delivery pending while exercising the new validation error.
+        {
+            let mut s = node.state.lock();
+            s.last_applied = 4;
+            s.reads_ready.push((7, 5));
+            s.reads_failed.push(8);
+        }
+        assert!(matches!(
+            node.tick(),
+            Err(Error::LogInconsistency(LogError::InvalidRange {
+                from: 4,
+                to: 6,
+                last: 6
+            }))
+        ));
+        {
+            let mut s = node.state.lock();
+            assert_eq!(s.last_applied, 4);
+            assert_eq!(s.install, Some(snapshot.clone()));
+            assert_eq!(s.reads_ready, vec![(7, 5)]);
+            assert_eq!(s.reads_failed, vec![8]);
+            s.last_applied = 5;
+        }
+        let ready = node.tick().unwrap();
+        assert_eq!(ready.snapshot, Some(snapshot));
+        assert_eq!(ready.committed, vec![next]);
+        assert_eq!(
+            ready.reads,
+            vec![ReadState { id: 7, index: Some(5) }, ReadState { id: 8, index: None }]
+        );
+        let drained = node.tick().unwrap();
+        assert!(drained.snapshot.is_none());
+        assert!(drained.committed.is_empty());
+        assert!(drained.reads.is_empty());
     }
 
     #[test]
@@ -2281,28 +2338,19 @@ mod tests {
     #[test]
     fn chunks_must_lie_within_the_snapshot_and_an_empty_snapshot_is_whole() {
         let node = Node::new(classic(2, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
-        let beyond = Err(Error::BadSnapshot("a chunk reaches beyond the end of the snapshot"));
-        assert_eq!(
-            node.step(Message {
+        let beyond = "a chunk reaches beyond the end of the snapshot";
+        assert!(matches!(node.step(Message {
                 snap_offset: 8,
                 ..chunk_of(5, (0, 4))
-            }),
-            beyond
-        );
-        assert_eq!(
-            node.step(Message {
+            }), Err(Error::BadSnapshot(why)) if why == beyond));
+        assert!(matches!(node.step(Message {
                 snap_offset: u64::MAX,
                 ..chunk_of(5, (0, 4))
-            }),
-            beyond
-        );
-        assert_eq!(
-            node.step(Message {
+            }), Err(Error::BadSnapshot(why)) if why == beyond));
+        assert!(matches!(node.step(Message {
                 snap_total: 3,
                 ..chunk_of(5, (0, 4))
-            }),
-            beyond
-        );
+            }), Err(Error::BadSnapshot(why)) if why == beyond));
         assert_eq!(node.snapshot_index(), 0);
         // Only data counts: a chunk of nothing at the end is in range.
         assert_eq!(answer(&node, chunk_of(5, (0, 4))), (true, 0, 5, 4, 10));
@@ -2524,9 +2572,9 @@ mod tests {
         net.node(old).transfer_leadership(target).unwrap();
         assert_eq!(net.node(old).transferring(), Some(target));
         // The leader takes no writes and no membership changes while it does.
-        assert_eq!(net.node(old).propose(b"x".to_vec()), Err(Error::NotReady));
-        assert_eq!(net.node(old).remove_voter(target), Err(Error::NotReady));
-        assert_eq!(net.node(old).add_voter(9), Err(Error::NotReady));
+        assert!(matches!(net.node(old).propose(b"x".to_vec()), Err(Error::NotReady)));
+        assert!(matches!(net.node(old).remove_voter(target), Err(Error::NotReady)));
+        assert!(matches!(net.node(old).add_voter(9), Err(Error::NotReady)));
         net.run(1, &[]);
         assert_eq!(net.leaders(&[]), vec![target]);
         net.run(5, &[]);
@@ -2537,10 +2585,7 @@ mod tests {
         }
         assert_eq!(net.node(old).role(), NodeState::Follower);
         assert_eq!(net.node(old).transferring(), None);
-        assert_eq!(
-            net.node(old).propose(b"x".to_vec()),
-            Err(Error::NotLeader(Some(target)))
-        );
+        assert!(matches!(net.node(old).propose(b"x".to_vec()), Err(Error::NotLeader(Some(hint))) if hint == target));
 
         net.node(target).propose(b"after".to_vec()).unwrap();
         net.run(10, &[]);
@@ -2556,19 +2601,19 @@ mod tests {
     fn a_transfer_waits_for_the_target_to_have_the_log_and_is_abandoned_in_time() {
         let node = Node::new(classic(1, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
 
-        assert_eq!(node.transfer_leadership(2), Err(Error::NotLeader(None)));
+        assert!(matches!(node.transfer_leadership(2), Err(Error::NotLeader(None))));
         campaign(&node);
         let t = node.term();
         node.step(Message::request_vote_reply(2, 1, t, true)).unwrap();
         assert_eq!(node.role(), NodeState::Leader);
-        assert_eq!(
+        assert!(matches!(
             node.transfer_leadership(1),
             Err(Error::Transfer("the target is this node"))
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             node.transfer_leadership(9),
             Err(Error::Transfer("the target is not a voter"))
-        );
+        ));
         assert_eq!(node.transferring(), None);
         let timeouts = |node: &Node| {
             let out = node.tick().unwrap();
@@ -2589,7 +2634,7 @@ mod tests {
         // A target that never has the log: the transfer ends after an election
         // timeout, and the leader takes writes and changes again.
         node.transfer_leadership(2).unwrap();
-        assert_eq!(node.propose(b"x".to_vec()), Err(Error::NotReady));
+        assert!(matches!(node.propose(b"x".to_vec()), Err(Error::NotReady)));
         for _ in 0..9 {
             assert!(timeouts(&node).is_empty());
         }
@@ -2647,8 +2692,12 @@ mod tests {
         let node = Node::new(cfg, Failing::new(2)).unwrap();
         node.step(Message::append_entries(1, 2, 0, 0, 0, vec![], 0)).unwrap();
         assert_eq!(
-            node.step(Message::timeout_now(1, 2, 0)),
-            Err(Error::Storage("disk gone".into()))
+            node.step(Message::timeout_now(1, 2, 0))
+                .unwrap_err()
+                .io_error()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::Other
         );
     }
 
@@ -2866,8 +2915,8 @@ mod tests {
         }
     }
 
-    fn refused<T>(why: &'static str) -> Result<T> {
-        Err(Error::BadConfig(why))
+    fn refused<T>(result: Result<T>, why: &'static str) {
+        assert!(matches!(result, Err(Error::BadConfig(actual)) if actual == why));
     }
 
     #[test]
@@ -2878,21 +2927,18 @@ mod tests {
         let follower = (1..=3).find(|&i| i != leader).unwrap();
         // Only the leader changes the cluster.
         let f = net.node(follower);
-        let not_leader = || Error::NotLeader(Some(leader));
-        assert_eq!(f.add_learner(4), Err(not_leader()));
-        assert_eq!(f.remove_learner(4), Err(not_leader()));
-        assert_eq!(f.add_voter(4), Err(not_leader()));
-        assert_eq!(f.remove_voter(1), Err(not_leader()));
+        let not_leader = |error| matches!(error, Error::NotLeader(Some(hint)) if hint == leader);
+        assert!(not_leader(f.add_learner(4).unwrap_err()));
+        assert!(not_leader(f.remove_learner(4).unwrap_err()));
+        assert!(not_leader(f.add_voter(4).unwrap_err()));
+        assert!(not_leader(f.remove_voter(1).unwrap_err()));
 
-        assert_eq!(net.node(leader).add_learner(leader), refused("this node is the leader"));
-        assert_eq!(net.node(leader).add_learner(follower), refused("already a voter"));
-        assert_eq!(net.node(leader).remove_learner(4), refused("not a learner"));
-        assert_eq!(
-            net.node(leader).add_voter(4),
-            refused("not a learner, add it as one first")
-        );
-        assert_eq!(net.node(leader).add_voter(follower), refused("already a voter"));
-        assert_eq!(net.node(leader).remove_voter(9), refused("not a voter"));
+        refused(net.node(leader).add_learner(leader), "this node is the leader");
+        refused(net.node(leader).add_learner(follower), "already a voter");
+        refused(net.node(leader).remove_learner(4), "not a learner");
+        refused(net.node(leader).add_voter(4), "not a learner, add it as one first");
+        refused(net.node(leader).add_voter(follower), "already a voter");
+        refused(net.node(leader).remove_voter(9), "not a voter");
         // A learner gets the log, and does not vote or campaign.
         net.node(leader).add_learner(4).unwrap();
         assert_eq!(net.node(leader).learners(), vec![4]);
@@ -2915,9 +2961,9 @@ mod tests {
         let index = net.node(leader).add_voter(4).unwrap();
         assert_eq!(net.node(leader).voters(), vec![1, 2, 3, 4]);
         assert!(net.node(leader).learners().is_empty() && net.node(leader).config_pending());
-        assert_eq!(
+        refused(
             net.node(leader).remove_voter(follower),
-            refused("the previous change is not committed yet")
+            "the previous change is not committed yet",
         );
         net.run(40, &[]);
         assert!(!net.node(leader).config_pending());
@@ -2969,7 +3015,7 @@ mod tests {
             .unwrap()
             .is_empty());
         // Its votes and requests count for nothing, as it is no member now.
-        assert_eq!(node.step(Message::request_vote(3, 1, t + 1, 9, 9)), Ok(vec![]));
+        assert!(node.step(Message::request_vote(3, 1, t + 1, 9, 9)).unwrap().is_empty());
         assert_eq!(node.term(), t);
     }
 
@@ -3089,24 +3135,24 @@ mod tests {
     #[test]
     fn membership_changes_wait_for_an_entry_of_the_leaders_term() {
         let node = Node::new(classic(1, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
-        assert_eq!(node.remove_voter(3), Err(Error::NotLeader(None)));
+        assert!(matches!(node.remove_voter(3), Err(Error::NotLeader(None))));
         campaign(&node);
         let t = node.term();
         node.step(Message::request_vote_reply(2, 1, t, true)).unwrap();
         // Its own empty entry is not committed yet.
-        assert_eq!(node.remove_voter(3), Err(Error::NotReady));
+        assert!(matches!(node.remove_voter(3), Err(Error::NotReady)));
         node.add_learner(4).unwrap();
-        assert_eq!(node.add_voter(4), Err(Error::NotReady));
+        assert!(matches!(node.add_voter(4), Err(Error::NotReady)));
         node.step(Message::append_entries_reply(2, 1, t, true, 1)).unwrap();
         // The learner must have everything committed.
-        assert_eq!(
+        assert!(matches!(
             node.add_voter(4),
             Err(Error::BadConfig("the learner has not caught up"))
-        );
+        ));
         node.step(Message::append_entries_reply(4, 1, t, true, 1)).unwrap();
-        assert_eq!(node.add_voter(4), Ok(2));
-        let pending = Err(Error::BadConfig("the previous change is not committed yet"));
-        assert_eq!(node.add_voter(4), pending);
+        assert_eq!(node.add_voter(4).unwrap(), 2);
+        let pending = "the previous change is not committed yet";
+        assert!(matches!(node.add_voter(4), Err(Error::BadConfig(why)) if why == pending));
         assert_eq!(node.voters(), vec![1, 2, 3, 4]);
         assert!(node.learners().is_empty());
         // Four voters: the entry commits with three of them.
@@ -3114,14 +3160,14 @@ mod tests {
         assert!(node.config_pending());
         node.step(Message::append_entries_reply(4, 1, t, true, 2)).unwrap();
         assert!(!node.config_pending());
-        assert_eq!(node.add_voter(4), Err(Error::BadConfig("already a voter")));
+        assert!(matches!(node.add_voter(4), Err(Error::BadConfig("already a voter"))));
         // The last voter is never removed.
         let single = Node::new(Config::single(1), MemoryStorage::new()).unwrap();
         leader_of(&single, 20);
-        assert_eq!(
+        assert!(matches!(
             single.remove_voter(1),
             Err(Error::BadConfig("cannot remove the last voter"))
-        );
+        ));
     }
 
     #[test]
@@ -3132,7 +3178,10 @@ mod tests {
         let t = node.term();
         node.step(Message::request_vote_reply(2, 1, t, true)).unwrap();
         node.step(Message::append_entries_reply(2, 1, t, true, 1)).unwrap();
-        assert_eq!(node.remove_voter(3), Err(Error::Storage("disk gone".into())));
+        assert_eq!(
+            node.remove_voter(3).unwrap_err().io_error().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
         assert_eq!((node.voters(), node.log_snapshot().1.len()), (vec![1, 2, 3], 1));
         // The same promoting a learner: it stays a learner.
         let node = Node::new(classic(1, vec![1, 2, 3]), Failing::new(3)).unwrap();
@@ -3142,7 +3191,10 @@ mod tests {
         node.step(Message::append_entries_reply(2, 1, t, true, 1)).unwrap();
         node.add_learner(4).unwrap();
         node.step(Message::append_entries_reply(4, 1, t, true, 1)).unwrap();
-        assert_eq!(node.add_voter(4), Err(Error::Storage("disk gone".into())));
+        assert_eq!(
+            node.add_voter(4).unwrap_err().io_error().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
         assert_eq!((node.voters(), node.learners()), (vec![1, 2, 3], vec![4]));
     }
 
@@ -3182,15 +3234,18 @@ mod tests {
             msg_type: MsgType::InstallSnapshot,
             ..Message::request_vote(1, 2, 1, 0, 0)
         };
-        assert_eq!(
+        assert!(matches!(
             follower.step(empty),
             Err(Error::BadSnapshot("InstallSnapshot without a snapshot"))
-        );
+        ));
         let bad = LogEntry {
             kind: crate::EntryKind::Config,
             ..entry(6, 1, b"not voters")
         };
         let err = follower.step(Message::append_entries(1, 2, 1, 5, 1, vec![bad], 0));
-        assert_eq!(err, Err(Error::LogInconsistency(LogError::BadConfig { index: 6 })));
+        assert!(matches!(
+            err,
+            Err(Error::LogInconsistency(LogError::BadConfig { index: 6 }))
+        ));
     }
 }

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // Integration tests assert with unwrap/expect.
 
-use lumen_flashkv::error::Error;
+use lumen_flashkv::error::{BackgroundError, Error};
 use std::error::Error as _;
 use std::io;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ fn non_io_errors_display_their_category() {
         (Error::InvalidInput("i".into()), "invalid input: i"),
         (Error::Conflict("k".into()), "transaction conflict: k"),
         (
-            Error::Background(Arc::new(Error::InvalidInput("b".into()))),
+            Error::Background(Arc::new(BackgroundError(Error::InvalidInput("b".into())))),
             "background error: invalid input: b",
         ),
     ];
@@ -49,7 +49,7 @@ fn non_io_errors_display_their_category() {
 
 #[test]
 fn background_error_exposes_the_original_cause() {
-    let error = Error::Background(Arc::new(Error::from(io::Error::from_raw_os_error(28))));
+    let error = Error::Background(Arc::new(BackgroundError(Error::from(io::Error::from_raw_os_error(28)))));
     let source = error
         .source()
         .expect("a background error should expose its stored cause");

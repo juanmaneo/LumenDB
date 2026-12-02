@@ -4,8 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Parse packet captures at "the speed of light" into a crash-safe, columnar
-time-series database. LumenDB is written entirely in Rust and depends only on
-`memmap2` and `parking_lot`.
+time-series database, written entirely in Rust. Libraries use typed errors
+with `thiserror`; command-line entry points use `anyhow` for reporting.
 
 The crates are published as the packages in parentheses; in the code they
 keep the short names (`use flashkv::Db`, through `package = "lumen-flashkv"`).

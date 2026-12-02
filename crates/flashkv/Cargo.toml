@@ -15,6 +15,7 @@ description = "High-performance LSM-tree KV store: LevelDB-style LSM+WAL, crash-
 [dependencies]
 cpu.workspace = true
 parking_lot.workspace = true
+thiserror.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

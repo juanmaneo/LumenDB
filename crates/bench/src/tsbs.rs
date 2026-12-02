@@ -5,13 +5,12 @@
 //! protocol that `tsdb-bench` ingests, and another database can be given the
 //! same data to compare with.
 
-use crate::{db_options, open_db, secs, Args, Res};
+use crate::{combine_results, db_options, open_db, secs, Args, Error, Res};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::Instant;
 use tsvdb::partition::HOUR_NS;
 use tsvdb::{Agg, Db, Query};
@@ -50,7 +49,7 @@ impl Workload {
         let hours = a.num::<u16>("hours", 24)?;
         let interval = a.duration("interval")?.unwrap_or(10_000_000_000);
         if (hosts == 0) | (hours == 0) | (interval <= 0) {
-            return Err("--hosts, --hours and --interval must be more than 0".into());
+            return Err(Error::NonPositiveWorkload { hosts, hours, interval });
         }
         Ok(Workload {
             hosts: u64::from(hosts),
@@ -97,27 +96,27 @@ impl<'a> Gen<'a> {
     }
 
     /// Appends up to `rows` lines to `out`; returns how many.
-    fn batch(&mut self, rows: usize, out: &mut String) -> usize {
+    fn batch(&mut self, rows: usize, out: &mut String) -> Res<usize> {
         let end = self.w.rows().min(self.next + rows as u64);
         let made = (end - self.next) as usize;
         while self.next < end {
             let (host, step) = (self.next % self.w.hosts, self.next / self.w.hosts);
-            let _ = write!(
+            write!(
                 out,
                 "cpu,datacenter=dc_{},hostname=host_{host},region=region_{} ",
                 host % 20,
                 host % 5
-            );
+            )?;
             for (i, name) in FIELDS.iter().enumerate() {
                 let step_by = self.random() * 2.0 - 1.0;
                 let gauge = &mut self.walk[host as usize][i];
                 *gauge = (*gauge + step_by).clamp(0.0, 100.0);
-                let _ = write!(out, "{}{name}={gauge:.4}", if i == 0 { "" } else { "," });
+                write!(out, "{}{name}={gauge:.4}", if i == 0 { "" } else { "," })?;
             }
-            let _ = writeln!(out, " {}", START_NS + step as i64 * self.w.interval);
+            writeln!(out, " {}", START_NS + step as i64 * self.w.interval)?;
             self.next += 1;
         }
-        made
+        Ok(made)
     }
 }
 
@@ -130,7 +129,7 @@ pub(crate) fn gen_cpu(a: &Args) -> Res<String> {
     let (mut gen, mut text, mut bytes) = (Gen::new(&w), String::new(), 0);
     while !gen.done() {
         text.clear();
-        gen.batch(5000, &mut text);
+        gen.batch(5000, &mut text)?;
         out.write_all(text.as_bytes())?;
         bytes += text.len();
     }
@@ -199,14 +198,16 @@ fn cases(w: &Workload) -> Vec<Case> {
 }
 
 /// The best and the median of `times` (seconds).
-fn best_and_median(mut times: Vec<f64>) -> (f64, f64) {
+fn best_and_median(mut times: Vec<f64>) -> Res<(f64, f64)> {
     times.sort_by(f64::total_cmp);
-    (times[0], times[times.len() / 2])
+    let best = times.first().copied().ok_or(Error::NoBenchmarkTimings)?;
+    let median = times.get(times.len() / 2).copied().ok_or(Error::NoBenchmarkMedian)?;
+    Ok((best, median))
 }
 
 /// Runs a case `runs` times: a line with its timings, or the first error.
 fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
-    (0..runs)
+    let measured = (0..runs)
         .map(|_| {
             let t = Instant::now();
             let rows = case
@@ -216,23 +217,21 @@ fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
                 .sum::<tsvdb::Result<usize>>();
             rows.map(|n| (secs(t.elapsed()), n))
         })
-        .collect::<tsvdb::Result<Vec<_>>>()
-        .map(|runs| {
-            let rows = runs[0].1;
-            let (best, median) = best_and_median(runs.into_iter().map(|r| r.0).collect());
-            format!(
-                "  {:<24} best {:>10.3} ms   median {:>10.3} ms   {rows} rows\n",
-                case.name,
-                best * 1e3,
-                median * 1e3
-            )
-        })
-        .map_err(Into::into)
+        .collect::<tsvdb::Result<Vec<_>>>()?;
+    let rows = measured.first().ok_or(Error::NoBenchmarkRuns)?.1;
+    let (best, median) = best_and_median(measured.into_iter().map(|sample| sample.0).collect())?;
+    Ok(format!(
+        "  {:<24} best {:>10.3} ms   median {:>10.3} ms   {rows} rows\n",
+        case.name,
+        best * 1e3,
+        median * 1e3
+    ))
 }
 
-fn disk_bytes(dir: &str) -> u64 {
-    let files = std::fs::read_dir(Path::new(dir)).into_iter().flatten().flatten();
-    files.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+fn disk_bytes(dir: &str) -> std::io::Result<u64> {
+    std::fs::read_dir(Path::new(dir))?
+        .map(|entry| Ok(entry?.metadata()?.len()))
+        .sum()
 }
 
 pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
@@ -262,26 +261,54 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
     let mut batches = Vec::new();
     while !gen.done() {
         let mut text = String::new();
-        gen.batch(batch, &mut text);
+        gen.batch(batch, &mut text)?;
         batches.push(text);
     }
     let t = Instant::now();
     let next = AtomicUsize::new(0);
-    let failed: Mutex<Option<tsvdb::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..writers {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(text) = batches.get(i) else { break };
-                if let Err(e) = db.write_lines(text) {
-                    *failed.lock().unwrap() = Some(e);
+    let write_result = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut result: Res<()> = Ok(());
+        for writer in 0..writers {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, || -> tsvdb::Result<()> {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(text) = batches.get(i) else { break };
+                    db.write_lines(text)?;
+                }
+                Ok(())
+            });
+            match spawned {
+                Ok(handle) => handles.push((writer, handle)),
+                Err(source) => {
+                    result = Err(Error::WriterSpawn { writer, source });
                     break;
                 }
-            });
+            }
         }
+        // Join every worker even after a failure, so scope exit cannot rethrow
+        // a panic from a worker whose handle was skipped.
+        for (writer, handle) in handles {
+            let outcome = match handle.join() {
+                Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic payload");
+                    Err(Error::WriterPanic {
+                        writer,
+                        message: message.to_string(),
+                    })
+                }
+            };
+            result = combine_results(result, outcome);
+        }
+        result
     });
-    if let Some(e) = failed.into_inner().unwrap() {
-        return Err(e.into());
+    if let Err(error) = write_result {
+        return combine_results(Err(error), db.close().map_err(Into::into));
     }
     let write = t.elapsed();
     let t = Instant::now();
@@ -322,8 +349,12 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         .filter(|c| (runs > 0) & c.name.contains(only))
         .map(|c| run_case(&db, c, runs))
         .collect::<Res<String>>();
-    db.close()?;
-    queries.map(|q| format!("{out}{}\ndisk: {} bytes\n", q.trim_end(), disk_bytes(dir)))
+    let query_report = combine_results(queries, db.close().map_err(Into::into))?;
+    Ok(format!(
+        "{out}{}\ndisk: {} bytes\n",
+        query_report.trim_end(),
+        disk_bytes(dir)?
+    ))
 }
 
 #[cfg(test)]

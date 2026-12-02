@@ -13,6 +13,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Flashkv propagates filesystem metadata, directory-entry and crash-simulation
   errors rather than hiding them. Flashkv and tsvdb retain the original typed
   cause of sticky errors.
+- Invalid internal state and unavailable worker resources return errors rather
+  than calling production `unwrap` or `expect`.
+- Retention and snapshot dumps check sticky failures before reading metadata,
+  including when the database is empty.
 
 ### Changed
 
@@ -20,8 +24,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unsafe code and denies Clippy's unwrap, expect and panic lints.
 - Low-level flashkv API changes: `WriteBatch::ops()` returns an iterator;
   `Memtable::apply()` takes a validated `SeqRange` bound to its batch;
-  `Error::Background` contains `Arc<Error>` rather than a string, and
-  `Db::background_error()` returns `Option<Arc<Error>>`.
+  `Error::Background` contains `Arc<BackgroundError>` rather than a string,
+  and `Db::background_error()` returns `Option<Arc<BackgroundError>>`.
+  `BackgroundError` retains the original error and exposes it through `source()`.
+- Libraries use `thiserror`; `anyhow` is confined to binary entry points.
+  Raft storage, transport, server and simulation failures retain typed causes.
+  `StateMachine` has an associated error type and fallible snapshots;
+  `Server<E>` carries state-machine failures without converting them to strings.
+- Line-protocol parsing and point validation return typed errors, including
+  numeric parse causes. `Error::Parse` exposes `source` instead of `msg`.
+- `Compactor::start`, `Compactor::stop` and `ClientServer::stop` return errors
+  for worker startup or shutdown failures.
 
 ## [0.1.0] - 2026-11-10
 

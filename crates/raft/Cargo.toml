@@ -15,3 +15,4 @@ description = "Deterministic Raft consensus core (majority quorum), SWIM gossip 
 [dependencies]
 parking_lot.workspace = true
 flashkv.workspace = true
+thiserror.workspace = true

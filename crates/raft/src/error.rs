@@ -5,7 +5,7 @@ use std::fmt;
 ///
 /// Kept structured (formatted only in `Display`) so that error paths do no
 /// string formatting: this keeps the kani proof of `Log::append` tractable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LogError {
     /// `index` is past the last entry.
     BeyondLast { index: Index, last: Index },
@@ -50,72 +50,127 @@ impl fmt::Display for LogError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Durable storage failed (I/O error, corruption); the node must stop.
-    Storage(String),
+    #[error("storage: {0}")]
+    Storage(#[from] StorageError),
 
     /// Entries that would break the log invariants or a committed prefix.
-    LogInconsistency(LogError),
+    #[error("log inconsistency: {0}")]
+    LogInconsistency(#[source] LogError),
     /// This node is not in its own voter set.
+    #[error("node not in peer set")]
     NotConfigured,
     /// A membership change the leader refuses: the reason.
+    #[error("membership change refused: {0}")]
     BadConfig(&'static str),
     /// Proposal sent to a non-leader; carries the known leader, if any.
+    #[error("not leader (leader hint: {0:?})")]
     NotLeader(Option<NodeId>),
     /// The leader cannot take this now, retry shortly: a linearizable read
     /// or a membership change needs an entry of its own term committed (one
     /// is on its way), and while it hands leadership over it takes no writes.
+    #[error("the leader is not ready (no entry of its term committed yet, or handing over), retry")]
     NotReady,
     /// A leadership transfer that was refused, or that the target did not
     /// complete: the reason.
+    #[error("leadership transfer failed: {0}")]
     Transfer(&'static str),
     /// A snapshot the node cannot take: the reason.
+    #[error("bad snapshot: {0}")]
     BadSnapshot(&'static str),
     /// Bytes that are not a message: the reason (see [`crate::wire`]).
+    #[error("malformed message: {0}")]
     BadMessage(&'static str),
     /// A [`crate::Server`] call that did not finish in time.
+    #[error("timed out")]
     Timeout,
     /// The [`crate::Server`] was shut down, or stopped on a storage error.
+    #[error("the server has stopped")]
     Stopped,
-    /// The application's state machine failed: the server stops.
-    App(String),
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Storage(m) => write!(f, "storage: {m}"),
+/// Durable storage failures, including their original I/O or flashkv cause.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Flashkv(#[from] flashkv::Error),
+    #[error("corrupt raft.state: wrong size {actual}, expected {expected}")]
+    StateSize { actual: usize, expected: usize },
+    #[error("corrupt raft.state: copies disagree")]
+    StateCopiesDisagree,
+    #[error("corrupt raft.state: both copies damaged")]
+    StateCopiesDamaged,
+    #[error("unknown entry kind {kind}")]
+    UnknownEntryKind { kind: u8 },
+    #[error("missing raft-{generation:06}.log")]
+    MissingLog { generation: u64 },
+    #[error("missing snapshot at index {index}")]
+    MissingSnapshot { index: Index },
+    #[error("the log base {base} does not match the snapshot index {snapshot}")]
+    SnapshotBaseMismatch { base: Index, snapshot: Index },
+}
 
-            Error::LogInconsistency(m) => write!(f, "log inconsistency: {m}"),
-            Error::NotConfigured => write!(f, "node not in peer set"),
-            Error::BadConfig(why) => write!(f, "membership change refused: {why}"),
-            Error::NotLeader(hint) => write!(f, "not leader (leader hint: {hint:?})"),
-            Error::NotReady => write!(
-                f,
-                "the leader is not ready (no entry of its term committed yet, or handing over), retry"
-            ),
-            Error::Transfer(why) => write!(f, "leadership transfer failed: {why}"),
-            Error::BadSnapshot(why) => write!(f, "bad snapshot: {why}"),
-            Error::BadMessage(why) => write!(f, "malformed message: {why}"),
-            Error::Timeout => write!(f, "timed out"),
-            Error::Stopped => write!(f, "the server has stopped"),
-            Error::App(m) => write!(f, "state machine: {m}"),
+impl StorageError {
+    /// Finds the original I/O error, including one nested inside flashkv.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        find_io_error(self)
+    }
+}
+
+impl Error {
+    /// Finds the original I/O error without discarding its kind or OS code.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        find_io_error(self)
+    }
+}
+
+pub(crate) fn find_io_error<'a>(mut error: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
+    let mut original = None;
+    loop {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            original = Some(io);
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => return original,
         }
     }
 }
 
-impl std::error::Error for Error {}
+/// A worker unwound. Panic payloads are not error sources; recognizable
+/// string payloads are retained for diagnostics, other payloads are marked.
+#[derive(Debug, thiserror::Error)]
+#[error("worker panicked: {message}")]
+pub struct WorkerPanic {
+    pub message: String,
+}
+
+impl WorkerPanic {
+    pub(crate) fn from_payload(payload: &(dyn std::any::Any + Send)) -> Self {
+        let message = if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else if let Some(message) = payload.downcast_ref::<&'static str>() {
+            (*message).to_owned()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        Self { message }
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::Storage(e.to_string())
+        Error::Storage(StorageError::Io(e))
     }
 }
 
 impl From<flashkv::Error> for Error {
     fn from(e: flashkv::Error) -> Self {
-        Error::Storage(e.to_string())
+        Error::Storage(StorageError::Flashkv(e))
     }
 }
 
@@ -126,7 +181,7 @@ mod tests {
     use super::*;
     #[test]
     fn display() {
-        assert!(format!("{}", Error::Storage("s".into())).contains('s'));
+        assert!(format!("{}", Error::from(std::io::Error::other("s"))).contains('s'));
 
         let e = Error::LogInconsistency(LogError::TruncatesCommitted);
         assert_eq!(
@@ -147,7 +202,7 @@ mod tests {
         );
         assert_eq!(Error::Timeout.to_string(), "timed out");
         assert_eq!(Error::Stopped.to_string(), "the server has stopped");
-        assert_eq!(Error::App("disk".into()).to_string(), "state machine: disk");
+        assert_eq!(Error::from(std::io::Error::other("disk")).to_string(), "storage: disk");
         assert_eq!(
             Error::BadConfig("one at a time").to_string(),
             "membership change refused: one at a time"
@@ -197,8 +252,10 @@ mod tests {
     #[test]
     fn conversions() {
         let e: Error = std::io::Error::other("disk on fire").into();
-        assert_eq!(e, Error::Storage("disk on fire".into()));
+        assert_eq!(e.io_error().unwrap().kind(), std::io::ErrorKind::Other);
         let e: Error = flashkv::Error::Corruption("bad".into()).into();
-        assert_eq!(e, Error::Storage("corruption: bad".into()));
+        assert!(
+            matches!(e, Error::Storage(StorageError::Flashkv(flashkv::Error::Corruption(ref why))) if why == "bad")
+        );
     }
 }

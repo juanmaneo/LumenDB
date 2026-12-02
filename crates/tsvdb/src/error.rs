@@ -1,47 +1,44 @@
 //! Error type shared by every tsvdb module.
 
-use std::fmt;
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Malformed line protocol (1-based line number).
-    Parse { line: usize, msg: String },
+    #[error("line {line}: {source}")]
+    Parse {
+        line: usize,
+        #[source]
+        source: crate::lineproto::ParseError,
+    },
+    /// A programmatically constructed point failed validation.
+    #[error("invalid point: {0}")]
+    Validation(#[from] crate::lineproto::ValidationError),
     /// A field was written with a type different from its first write.
+    #[error("schema conflict: {0}")]
     Schema(String),
     /// Stored data failed validation.
+    #[error("corrupt data: {0}")]
     Corrupt(String),
     /// Invalid query.
+    #[error("invalid query: {0}")]
     Query(String),
     /// Storage engine failure.
-    Kv(flashkv::Error),
+    #[error("storage: {0}")]
+    Kv(#[from] flashkv::Error),
+    /// A worker unwound instead of completing its operation (not recoverable
+    /// with an aborting panic strategy).
+    #[error("{0} worker panicked")]
+    WorkerPanic(&'static str),
+    /// A deferred failure after an acknowledged, durable write.
+    #[error(transparent)]
+    Background(std::sync::Arc<BackgroundError>),
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Parse { line, msg } => write!(f, "line {line}: {msg}"),
-            Error::Schema(m) => write!(f, "schema conflict: {m}"),
-            Error::Corrupt(m) => write!(f, "corrupt data: {m}"),
-            Error::Query(m) => write!(f, "invalid query: {m}"),
-            Error::Kv(e) => write!(f, "storage: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Kv(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<flashkv::Error> for Error {
-    fn from(e: flashkv::Error) -> Self {
-        Error::Kv(e)
-    }
-}
+/// Shared context for a deferred failure. The transparent [`Error::Background`]
+/// delegates through this wrapper so its source is the original [`Error`], not
+/// the `Arc`, preserving downcasts without another allocation.
+#[derive(Debug, thiserror::Error)]
+#[error("background: {0}")]
+pub struct BackgroundError(#[source] pub Error);
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
@@ -59,13 +56,6 @@ mod tests {
     #[test]
     fn display_and_source() {
         let cases = [
-            (
-                Error::Parse {
-                    line: 3,
-                    msg: "x".into(),
-                },
-                "line 3: x",
-            ),
             (Error::Schema("s".into()), "schema conflict: s"),
             (Error::Corrupt("c".into()), "corrupt data: c"),
             (Error::Query("q".into()), "invalid query: q"),
@@ -74,6 +64,15 @@ mod tests {
             assert_eq!(e.to_string(), want);
             assert!(e.source().is_none());
         }
+        let parse = Error::Parse {
+            line: 3,
+            source: crate::lineproto::ParseError::MissingFields,
+        };
+        assert_eq!(parse.to_string(), "line 3: missing fields");
+        assert!(parse.source().is_some());
+        let validation: Error = crate::lineproto::ValidationError::EmptyMeasurement.into();
+        assert_eq!(validation.to_string(), "invalid point: empty measurement");
+        assert!(validation.source().is_some());
         let kv: Error = flashkv::Error::Corruption("bad".into()).into();
         assert_eq!(kv.to_string(), "storage: corruption: bad");
         assert!(kv.source().is_some());

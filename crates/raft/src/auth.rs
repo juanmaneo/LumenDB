@@ -201,6 +201,21 @@ fn same(a: &[u8; TAG], b: &[u8; TAG]) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {source}", path.display())]
+struct SecretFileError {
+    path: std::path::PathBuf,
+    #[source]
+    source: io::Error,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("authentication failed ({source}): do both sides use the same secret?")]
+struct HandshakeError {
+    #[source]
+    source: io::Error,
+}
+
 impl Secret {
     /// `bytes` as a secret; at least [`MIN_SECRET`] of them.
     pub fn new(bytes: &[u8]) -> io::Result<Secret> {
@@ -219,7 +234,15 @@ impl Secret {
     /// The contents of a file, without the newline an editor or `echo` puts
     /// at its end.
     pub fn from_file(path: &Path) -> io::Result<Secret> {
-        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        let named = |source: io::Error| {
+            io::Error::new(
+                source.kind(),
+                SecretFileError {
+                    path: path.to_owned(),
+                    source,
+                },
+            )
+        };
         let mut bytes = std::fs::read(path).map_err(named)?;
         while bytes.ends_with(b"\n") | bytes.ends_with(b"\r") {
             bytes.pop();
@@ -270,11 +293,8 @@ fn denied() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "the other side's proof is wrong")
 }
 
-fn handshake_failed(e: io::Error) -> io::Error {
-    io::Error::new(
-        e.kind(),
-        format!("authentication failed ({e}): do both sides use the same secret?"),
-    )
+fn handshake_failed(source: io::Error) -> io::Error {
+    io::Error::new(source.kind(), HandshakeError { source })
 }
 
 /// The keys and counters of one connection.
@@ -435,12 +455,11 @@ impl AuthStream {
     /// The handshake of the side that accepted, which must finish within
     /// `timeout` (not zero). After it, reads wait as long as it takes.
     pub fn accept(stream: TcpStream, secret: &Secret, purpose: &str, timeout: Duration) -> io::Result<AuthStream> {
-        // Neither fails on a socket that works.
-        let _ = stream.set_read_timeout(Some(timeout));
+        stream.set_read_timeout(Some(timeout))?;
         let (mut r, mut w) = (&stream, &stream);
-        let session = server_handshake(&mut r, &mut w, secret, purpose, nonce()).map_err(handshake_failed);
-        let _ = stream.set_read_timeout(None);
-        Ok(AuthStream::over(Box::new(stream), Some(session?)))
+        let session = server_handshake(&mut r, &mut w, secret, purpose, nonce()).map_err(handshake_failed)?;
+        stream.set_read_timeout(None)?;
+        Ok(AuthStream::over(Box::new(stream), Some(session)))
     }
 
     /// Whether the other side proved it knows the secret.

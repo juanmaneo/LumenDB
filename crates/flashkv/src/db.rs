@@ -148,7 +148,7 @@ struct Inner {
     next_file: AtomicU64,
     last_seq: AtomicU64,
     snapshots: Arc<Mutex<BTreeMap<u64, usize>>>,
-    bg_error: Mutex<Option<Arc<Error>>>,
+    bg_error: Mutex<Option<Arc<crate::error::BackgroundError>>>,
     signal: Mutex<Signal>,
     cv: Condvar,
     flushes: AtomicU64,
@@ -182,7 +182,11 @@ impl Inner {
     /// Record the first failure as sticky and return it as `Error::Background`.
     fn fail(&self, e: Error) -> Error {
         let mut sticky = self.bg_error.lock();
-        Error::Background(sticky.get_or_insert_with(|| Arc::new(e)).clone())
+        Error::Background(
+            sticky
+                .get_or_insert_with(|| Arc::new(crate::error::BackgroundError(e)))
+                .clone(),
+        )
     }
 
     fn check_bg(&self) -> Result<()> {
@@ -689,7 +693,7 @@ impl Db {
     }
 
     /// The sticky background error, if any.
-    pub fn background_error(&self) -> Option<Arc<Error>> {
+    pub fn background_error(&self) -> Option<Arc<crate::error::BackgroundError>> {
         self.inner.bg_error.lock().clone()
     }
 

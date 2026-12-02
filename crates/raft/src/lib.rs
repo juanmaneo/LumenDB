@@ -25,7 +25,7 @@ pub mod wire;
 
 pub use auth::{AuthStream, Secret};
 pub use clock::LamportClock;
-pub use error::{Error, LogError, Result};
+pub use error::{Error, LogError, Result, StorageError};
 pub use log::{EntryKind, Log, LogEntry};
 pub use message::{Message, MsgType};
 pub use net::{NetOptions, NetStats, Transport};

@@ -295,7 +295,9 @@ fn fill_gap(
             (Fill::Prev, Some(b), _) => Some(b.1.clone()),
             (Fill::Linear, Some(b), Some(a)) => Some(line(b, a, at)?),
             (Fill::Value(c), ..) => {
-                let beside = before.or(after).expect("a gap has a window beside it");
+                let beside = before
+                    .or(after)
+                    .ok_or_else(|| Error::Query("a constant fill needs a neighboring window".into()))?;
                 Some(like(&beside.1, c)?)
             }
             _ => None,
@@ -307,8 +309,10 @@ fn fill_gap(
 
 /// Applies `q`'s aggregation to the sorted points of one series. Raw points
 /// are returned as-is; aggregated rows are stamped with their window start.
-/// A fill makes at most [`MAX_FILL_ROWS`] rows.
+/// A fill makes at most [`MAX_FILL_ROWS`] rows. Invalid queries return an
+/// error, including when `points` is empty.
 pub fn evaluate(points: &[(i64, FieldValue)], q: &Query) -> Result<Vec<(i64, FieldValue)>> {
+    q.validate()?;
     evaluate_within(points, q, MAX_FILL_ROWS)
 }
 

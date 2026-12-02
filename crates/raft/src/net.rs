@@ -28,6 +28,7 @@
 //! a secret, any node that holds it can pose as any other.
 
 use crate::auth::{AuthStream, Secret};
+use crate::error::{find_io_error, WorkerPanic};
 use crate::message::Message;
 use crate::wire::{decode, encode, read_frame, MAX_FRAME};
 use crate::NodeId;
@@ -35,6 +36,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -124,12 +126,55 @@ impl Counters {
     }
 }
 
+/// Fatal transport infrastructure failures. Ordinary failed deliveries are
+/// still counted drops; they are not fatal to Raft.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{operation}: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{0}")]
+    WorkerPanic(#[source] WorkerPanic),
+}
+
+impl Error {
+    pub fn io_error(&self) -> Option<&io::Error> {
+        find_io_error(self)
+    }
+}
+
 struct Shared {
     stop: AtomicBool,
     counters: Counters,
     /// Inbound connections by id, so that shutdown can unblock their readers.
     inbound: Mutex<BTreeMap<u64, TcpStream>>,
     next_inbound: AtomicU64,
+    readers: Mutex<Vec<JoinHandle<()>>>,
+    failure: Mutex<Option<Arc<Error>>>,
+}
+
+impl Shared {
+    fn fail(&self, error: Error) {
+        self.failure.lock().get_or_insert_with(|| Arc::new(error));
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn join(&self, thread: JoinHandle<()>) {
+        if let Err(payload) = thread.join() {
+            self.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+        }
+    }
+}
+
+fn spawn_worker(shared: Arc<Shared>, task: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("raft-transport".into()).spawn(move || {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
+            shared.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+        }
+    })
 }
 
 struct Peer {
@@ -151,21 +196,27 @@ impl Transport {
     /// [`Transport::local_addr`]).
     pub fn bind(addr: SocketAddr, opts: NetOptions) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
-        // Neither can fail on a socket that has just been bound.
-        listener
-            .set_nonblocking(true)
-            .expect("a new listener can be made non-blocking");
-        let local = listener.local_addr().expect("a bound listener has an address");
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             counters: Counters::default(),
             inbound: Mutex::new(BTreeMap::new()),
             next_inbound: AtomicU64::new(0),
+            readers: Mutex::new(Vec::new()),
+            failure: Mutex::new(None),
         });
         let (inbox_tx, inbox) = mpsc::channel();
         let acceptor = {
             let (shared, opts) = (shared.clone(), opts.clone());
-            thread::spawn(move || accept_loop(listener, shared, inbox_tx, opts))
+            spawn_worker(shared.clone(), move || {
+                if let Err(source) = accept_loop(listener, &shared, inbox_tx, opts) {
+                    shared.fail(Error::Io {
+                        operation: "accept connection",
+                        source,
+                    });
+                }
+            })?
         };
         Ok(Transport {
             local,
@@ -183,13 +234,18 @@ impl Transport {
 
     /// Where messages for node `id` go. Setting it again moves the peer; the
     /// messages still queued for the old address are lost.
-    pub fn set_peer(&self, id: NodeId, addr: SocketAddr) {
+    pub fn set_peer(&self, id: NodeId, addr: SocketAddr) -> io::Result<()> {
+        let mut threads = self.threads.lock();
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "transport stopped"));
+        }
         let (queue, rx) = mpsc::sync_channel(self.opts.outbox);
         let (shared, opts) = (self.shared.clone(), self.opts.clone());
-        let writer = thread::spawn(move || write_loop(addr, rx, shared, opts));
-        self.threads.lock().push(writer);
-        // The old peer's queue is dropped here, which ends its writer.
+        let writer = spawn_worker(shared.clone(), move || write_loop(addr, rx, shared, opts))?;
+        threads.push(writer);
+        // Publish the replacement only after its worker was successfully started.
         self.peers.lock().insert(id, Peer { addr, queue });
+        Ok(())
     }
 
     /// Forgets node `id`: nothing is sent to it from now on.
@@ -234,49 +290,98 @@ impl Transport {
         }
     }
 
-    /// Stops the threads and closes every connection. Idempotent; also done
-    /// when the transport is dropped.
-    pub fn shutdown(&self) {
+    /// The first fatal infrastructure failure, shared with shutdown callers.
+    pub fn failure(&self) -> Option<Arc<Error>> {
+        self.shared.failure.lock().clone()
+    }
+
+    /// Stops and joins all workers, including inbound readers. Idempotent;
+    /// returns the first failure even on subsequent calls.
+    pub fn shutdown(&self) -> Result<(), Arc<Error>> {
+        let mut threads = self.threads.lock();
         self.shared.stop.store(true, Ordering::SeqCst);
         self.peers.lock().clear();
         // The acceptor first: after it, no connection is registered anymore.
-        let threads: Vec<JoinHandle<()>> = self.threads.lock().drain(..).collect();
-        for t in threads {
-            let _ = t.join();
+        for t in threads.drain(..) {
+            self.shared.join(t);
         }
         for conn in self.shared.inbound.lock().values() {
-            let _ = conn.shutdown(Shutdown::Both);
+            if let Err(source) = conn.shutdown(Shutdown::Both) {
+                // An already disconnected peer needs no further closing.
+                if source.kind() != io::ErrorKind::NotConnected {
+                    self.shared.fail(Error::Io {
+                        operation: "close inbound connection",
+                        source,
+                    });
+                }
+            }
+        }
+        for reader in self.shared.readers.lock().drain(..) {
+            self.shared.join(reader);
+        }
+        self.shared.inbound.lock().clear();
+        match self.failure() {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        self.shutdown();
+        // Drop cannot return an error; callers needing it use shutdown.
+        let _ = self.shutdown();
     }
 }
 
 /// Accepts connections until told to stop, a reader thread for each.
-fn accept_loop(listener: TcpListener, shared: Arc<Shared>, inbox: mpsc::Sender<Message>, opts: NetOptions) {
+fn accept_loop(
+    listener: TcpListener,
+    shared: &Arc<Shared>,
+    inbox: mpsc::Sender<Message>,
+    opts: NetOptions,
+) -> io::Result<()> {
     while !shared.stop.load(Ordering::SeqCst) {
+        // Reap completed readers so reconnects do not accumulate handles.
+        {
+            let mut readers = shared.readers.lock();
+            let mut i = 0;
+            while i < readers.len() {
+                if readers[i].is_finished() {
+                    shared.join(readers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
+                stream.set_nonblocking(false)?;
+                stream.set_nodelay(true)?;
                 let id = shared.next_inbound.fetch_add(1, Ordering::Relaxed);
-                // A connection that cannot be copied just cannot be closed from here.
-                shared.inbound.lock().extend(stream.try_clone().map(|copy| (id, copy)));
-                let (shared, inbox, opts) = (shared.clone(), inbox.clone(), opts.clone());
-                thread::spawn(move || {
-                    serve_inbound(stream, &inbox, &opts, &shared.counters);
-                    shared.inbound.lock().remove(&id);
-                });
+                shared.inbound.lock().insert(id, stream.try_clone()?);
+                let reader = {
+                    let (shared, inbox, opts) = (shared.clone(), inbox.clone(), opts.clone());
+                    spawn_worker(shared.clone(), move || {
+                        serve_inbound(stream, &inbox, &opts, &shared.counters);
+                        shared.inbound.lock().remove(&id);
+                    })
+                };
+                match reader {
+                    Ok(reader) => shared.readers.lock().push(reader),
+                    Err(error) => {
+                        shared.inbound.lock().remove(&id);
+                        return Err(error);
+                    }
+                }
             }
-            // Nothing to accept (or the system is out of descriptors): wait.
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
+    Ok(())
 }
 
 /// Authenticates an inbound connection if there is a secret, then reads it.
@@ -347,16 +452,16 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
 /// handshake.
 fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters) -> Option<AuthStream> {
     let stream = TcpStream::connect_timeout(&addr, opts.connect_timeout).ok()?;
-    // These fail only on a socket that is already gone, which the first
-    // write finds out about.
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(opts.write_timeout));
+    // A connection whose options cannot be set is unusable, just like a
+    // failed connect; the writer counts its messages as unreachable.
+    stream.set_nodelay(true).ok()?;
+    stream.set_write_timeout(Some(opts.write_timeout)).ok()?;
     let Some(secret) = &opts.secret else {
         return Some(AuthStream::plain(stream));
     };
     // Only the handshake reads on this connection: it waits this long for the
     // other side.
-    let _ = stream.set_read_timeout(Some(opts.handshake_timeout));
+    stream.set_read_timeout(Some(opts.handshake_timeout)).ok()?;
     let authenticated = AuthStream::connect(stream, secret, PURPOSE);
     Counters::bump_if(&counters.auth_failed, authenticated.is_err());
     authenticated.ok()
@@ -427,8 +532,8 @@ mod tests {
     #[test]
     fn two_transports_exchange_messages_in_order() {
         let (a, b) = (transport(fast()), transport(fast()));
-        a.set_peer(2, b.local_addr());
-        b.set_peer(1, a.local_addr());
+        a.set_peer(2, b.local_addr()).unwrap();
+        b.set_peer(1, a.local_addr()).unwrap();
         assert_eq!(a.peers(), BTreeMap::from([(2, b.local_addr())]));
         for term in 1..=50 {
             assert!(a.send(&vote(1, 2, term)));
@@ -473,7 +578,7 @@ mod tests {
         let addr = b.local_addr();
         drop(b);
         let a = transport(fast());
-        a.set_peer(2, addr);
+        a.set_peer(2, addr).unwrap();
         assert!(a.send(&vote(1, 2, 1)));
         wait_until("the first drop", || a.stats().dropped_unreachable == 1);
         // Within the retry delay, no new attempt: dropped at once.
@@ -499,7 +604,7 @@ mod tests {
             }
         });
         let a = transport(fast());
-        a.set_peer(2, addr);
+        a.set_peer(2, addr).unwrap();
         let big = Message::append_entries(1, 2, 1, 0, 0, vec![LogEntry::new(1, 1, vec![1; 1 << 20])], 0);
         let start = Instant::now();
         while a.stats().write_errors == 0 {
@@ -560,8 +665,8 @@ mod tests {
     fn authenticated_transports_exchange_messages_both_ways() {
         let s = secret();
         let (a, b) = (transport(secured(&s, LONG)), transport(secured(&s, LONG)));
-        a.set_peer(2, b.local_addr());
-        b.set_peer(1, a.local_addr());
+        a.set_peer(2, b.local_addr()).unwrap();
+        b.set_peer(1, a.local_addr()).unwrap();
         for term in 1..=50 {
             assert!(a.send(&vote(1, 2, term)));
         }
@@ -589,7 +694,7 @@ mod tests {
             transport(secured(&secret(), LONG)),
             transport(secured(&other_secret(), LONG)),
         );
-        a.set_peer(2, b.local_addr());
+        a.set_peer(2, b.local_addr()).unwrap();
         assert!(a.send(&vote(1, 2, 1)));
         wait_until("both sides to refuse", || {
             a.stats().auth_failed == 1 && b.stats().auth_failed == 1 && a.stats().dropped_unreachable == 1
@@ -604,14 +709,14 @@ mod tests {
         // It has a secret, the other end does not speak the handshake: it
         // waits for a challenge that never comes.
         let (a, plain) = (transport(secured(&s, Duration::from_millis(150))), transport(fast()));
-        a.set_peer(2, plain.local_addr());
+        a.set_peer(2, plain.local_addr()).unwrap();
         assert!(a.send(&vote(1, 2, 1)));
         wait_until("the handshake to time out", || a.stats().auth_failed == 1);
         assert_eq!(plain.recv_timeout(Duration::from_millis(30)), None);
         assert_eq!(plain.stats().bad_frames, 0);
         // It has none, and sends a frame where the proof should be.
         let (plain, b) = (transport(fast()), transport(secured(&s, LONG)));
-        plain.set_peer(2, b.local_addr());
+        plain.set_peer(2, b.local_addr()).unwrap();
         let frame = Message::append_entries(1, 2, 1, 0, 0, vec![LogEntry::new(1, 1, vec![7; 1000])], 0);
         assert!(plain.send(&frame));
         wait_until("the proof to fail", || b.stats().auth_failed == 1);
@@ -675,18 +780,18 @@ mod tests {
     #[test]
     fn peers_can_move_and_shutdown_is_final() {
         let (a, b, c) = (transport(fast()), transport(fast()), transport(fast()));
-        a.set_peer(2, b.local_addr());
+        a.set_peer(2, b.local_addr()).unwrap();
         assert!(a.send(&vote(1, 2, 1)));
         assert!(b.recv_timeout(LONG).is_some());
 
-        a.set_peer(2, c.local_addr());
+        a.set_peer(2, c.local_addr()).unwrap();
         assert_eq!(a.peers()[&2], c.local_addr());
         assert!(a.send(&vote(1, 2, 2)));
         assert_eq!(c.recv_timeout(LONG), Some(vote(1, 2, 2)));
         assert_eq!(b.recv_timeout(Duration::from_millis(30)), None);
 
-        a.shutdown();
-        a.shutdown();
+        a.shutdown().unwrap();
+        a.shutdown().unwrap();
         assert!(!a.send(&vote(1, 2, 3)));
 
         let addr = a.local_addr();

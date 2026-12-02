@@ -16,3 +16,4 @@ description = "Columnar time-series database on top of flashkv, inspired by Infl
 flashkv.workspace = true
 pcapfast.workspace = true
 parking_lot.workspace = true
+thiserror.workspace = true

@@ -64,9 +64,15 @@ pub const GOSSIP_FANOUT: usize = 3;
 
 #[derive(Clone, Debug)]
 struct Probe {
-    target: NodeId,
     deadline: u64,
     indirect: bool,
+}
+
+struct Peer {
+    member: Member,
+    // Timers belong to the member they describe, never to an absent map key.
+    probe: Option<Probe>,
+    suspect_since: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,12 +83,10 @@ struct Relay {
 }
 
 pub struct Swim {
-    id: NodeId,
-    members: BTreeMap<NodeId, Member>,
+    me: Member,
+    members: BTreeMap<NodeId, Peer>,
     tick_count: u64,
-    probe: Option<Probe>,
     relays: Vec<Relay>,
-    suspect_since: BTreeMap<NodeId, u64>,
     cursor: usize,
 }
 
@@ -91,31 +95,37 @@ impl Swim {
     pub fn new(id: NodeId, all: &[NodeId]) -> Self {
         let members = all
             .iter()
-            .chain(std::iter::once(&id))
+            .filter(|&&m| m != id)
             .map(|&m| {
                 (
                     m,
-                    Member {
-                        id: m,
-                        incarnation: 0,
-                        status: Status::Alive,
+                    Peer {
+                        member: Member {
+                            id: m,
+                            incarnation: 0,
+                            status: Status::Alive,
+                        },
+                        probe: None,
+                        suspect_since: None,
                     },
                 )
             })
             .collect();
         Swim {
-            id,
+            me: Member {
+                id,
+                incarnation: 0,
+                status: Status::Alive,
+            },
             members,
             tick_count: 0,
-            probe: None,
             relays: Vec::new(),
-            suspect_since: BTreeMap::new(),
             cursor: 0,
         }
     }
 
     pub fn id(&self) -> NodeId {
-        self.id
+        self.me.id
     }
 
     pub fn tick_count(&self) -> u64 {
@@ -124,19 +134,33 @@ impl Swim {
 
     /// This node's own incarnation number.
     pub fn incarnation(&self) -> u64 {
-        self.members[&self.id].incarnation
+        self.me.incarnation
     }
 
     pub fn members(&self) -> Vec<Member> {
-        self.members.values().cloned().collect()
+        self.members
+            .range(..self.me.id)
+            .map(|(_, p)| &p.member)
+            .chain(std::iter::once(&self.me))
+            .chain(self.members.range(self.me.id..).map(|(_, p)| &p.member))
+            .cloned()
+            .collect()
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Member> {
-        self.members.get(&id)
+        if id == self.me.id {
+            Some(&self.me)
+        } else {
+            self.members.get(&id).map(|p| &p.member)
+        }
     }
 
     pub fn alive_count(&self) -> usize {
-        self.members.values().filter(|m| m.status == Status::Alive).count()
+        1 + self
+            .members
+            .values()
+            .filter(|p| p.member.status == Status::Alive)
+            .count()
     }
 
     pub fn alive_quorum(&self) -> usize {
@@ -146,30 +170,29 @@ impl Swim {
     /// Merges gossiped member states (see module docs for precedence).
     pub fn merge(&mut self, incoming: &[Member]) {
         for m in incoming {
-            if m.id == self.id {
+            if m.id == self.me.id {
                 self.refute(m);
                 continue;
             }
-            let newer = self
-                .members
-                .get(&m.id)
-                .is_none_or(|cur| (m.incarnation, m.status) > (cur.incarnation, cur.status));
-            if newer {
-                self.members.insert(m.id, m.clone());
+            let peer = self.members.entry(m.id).or_insert_with(|| Peer {
+                member: m.clone(),
+                probe: None,
+                suspect_since: (m.status == Status::Suspect).then_some(self.tick_count),
+            });
+            if (m.incarnation, m.status) > (peer.member.incarnation, peer.member.status) {
+                peer.member = m.clone();
                 match m.status {
                     Status::Suspect => {
-                        self.suspect_since.entry(m.id).or_insert(self.tick_count);
+                        peer.suspect_since.get_or_insert(self.tick_count);
                     }
-                    Status::Alive | Status::Dead => {
-                        self.suspect_since.remove(&m.id);
-                    }
+                    Status::Alive | Status::Dead => peer.suspect_since = None,
                 }
             }
         }
     }
 
     fn refute(&mut self, claim: &Member) {
-        let me = self.members.get_mut(&self.id).expect("self is a member");
+        let me = &mut self.me;
         if (claim.status != Status::Alive) & (claim.incarnation >= me.incarnation) {
             me.incarnation = claim.incarnation + 1;
         }
@@ -183,8 +206,8 @@ impl Swim {
     fn live_peers(&self) -> Vec<NodeId> {
         self.members
             .values()
-            .filter(|m| (m.id != self.id) & (m.status != Status::Dead))
-            .map(|m| m.id)
+            .filter(|p| p.member.status != Status::Dead)
+            .map(|p| p.member.id)
             .collect()
     }
 
@@ -194,65 +217,76 @@ impl Swim {
         let mut out = Vec::new();
         let peers = self.live_peers();
 
-        match self.probe.take() {
-            Some(p) if now < p.deadline => self.probe = Some(p),
-            Some(p) if !p.indirect => {
-                for ask in peers.iter().filter(|&&a| a != p.target).take(PING_REQ_FANOUT) {
+        let mut indirect = None;
+        for peer in self.members.values_mut() {
+            match peer.probe.take() {
+                Some(p) if now < p.deadline => peer.probe = Some(p),
+                Some(p) if !p.indirect => {
+                    indirect = Some(peer.member.id);
+                    peer.probe = Some(Probe {
+                        deadline: now + SUSPECT_TICKS,
+                        indirect: true,
+                    });
+                }
+                Some(_) => {
+                    peer.member.status = peer.member.status.max(Status::Suspect);
+                    peer.suspect_since.get_or_insert(now);
                     out.push((
-                        *ask,
-                        Gossip::PingReq {
-                            from: self.id,
-                            target: p.target,
-                            members: self.snapshot(),
+                        peer.member.id,
+                        Gossip::Members {
+                            from: self.me.id,
+                            members: vec![peer.member.clone()],
                         },
                     ));
                 }
-                self.probe = Some(Probe {
-                    deadline: now + SUSPECT_TICKS,
-                    indirect: true,
-                    ..p
-                });
+                None => {}
             }
-            Some(p) => {
-                let m = self.members.get_mut(&p.target).expect("probed member exists");
-                m.status = m.status.max(Status::Suspect);
-                let claim = m.clone();
-                self.suspect_since.entry(p.target).or_insert(now);
+        }
+        if let Some(target) = indirect {
+            for ask in peers.iter().filter(|&&a| a != target).take(PING_REQ_FANOUT) {
                 out.push((
-                    p.target,
-                    Gossip::Members {
-                        from: self.id,
-                        members: vec![claim],
+                    *ask,
+                    Gossip::PingReq {
+                        from: self.me.id,
+                        target,
+                        members: self.snapshot(),
                     },
                 ));
             }
-            None => {}
         }
 
-        let expired: Vec<NodeId> = self
-            .suspect_since
-            .iter()
-            .filter(|&(_, &since)| now >= since + DEAD_TICKS)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in expired {
-            self.suspect_since.remove(&id);
-            self.members.get_mut(&id).expect("suspect is a member").status = Status::Dead;
+        // Select from the live peers before expiring suspicions, as for gossip.
+        let mut ping = None;
+        if self.members.values().all(|p| p.probe.is_none()) {
+            let mut candidates: Vec<&mut Peer> = self
+                .members
+                .values_mut()
+                .filter(|p| p.member.status != Status::Dead)
+                .collect();
+            if !candidates.is_empty() {
+                let at = self.cursor % candidates.len();
+                let peer = &mut candidates[at];
+                self.cursor = self.cursor.wrapping_add(1);
+                peer.probe = Some(Probe {
+                    deadline: now + SUSPECT_TICKS,
+                    indirect: false,
+                });
+                ping = Some(peer.member.id);
+            }
+        }
+        for peer in self.members.values_mut() {
+            if peer.suspect_since.is_some_and(|since| now >= since + DEAD_TICKS) {
+                peer.suspect_since = None;
+                peer.member.status = Status::Dead;
+            }
         }
         self.relays.retain(|r| r.deadline > now);
 
-        if self.probe.is_none() && !peers.is_empty() {
-            let target = peers[self.cursor % peers.len()];
-            self.cursor = self.cursor.wrapping_add(1);
-            self.probe = Some(Probe {
-                target,
-                deadline: now + SUSPECT_TICKS,
-                indirect: false,
-            });
+        if let Some(target) = ping {
             out.push((
                 target,
                 Gossip::Ping {
-                    from: self.id,
+                    from: self.me.id,
                     members: self.snapshot(),
                 },
             ));
@@ -261,7 +295,7 @@ impl Swim {
             out.push((
                 peers[(self.cursor + i) % peers.len()],
                 Gossip::Members {
-                    from: self.id,
+                    from: self.me.id,
                     members: self.snapshot(),
                 },
             ));
@@ -276,14 +310,16 @@ impl Swim {
                 vec![(
                     from,
                     Gossip::Ack {
-                        from: self.id,
+                        from: self.me.id,
                         members: self.snapshot(),
                     },
                 )]
             }
             Gossip::Ack { from, members } => {
                 self.merge(&members);
-                let _ = self.probe.take_if(|p| p.target == from);
+                if let Some(peer) = self.members.get_mut(&from) {
+                    peer.probe = None;
+                }
                 let (done, keep): (Vec<Relay>, Vec<Relay>) = self.relays.drain(..).partition(|r| r.target == from);
                 self.relays = keep;
                 done.into_iter()
@@ -291,7 +327,7 @@ impl Swim {
                         (
                             r.requester,
                             Gossip::IndirectAck {
-                                from: self.id,
+                                from: self.me.id,
                                 target: from,
                             },
                         )
@@ -308,13 +344,15 @@ impl Swim {
                 vec![(
                     target,
                     Gossip::Ping {
-                        from: self.id,
+                        from: self.me.id,
                         members: self.snapshot(),
                     },
                 )]
             }
             Gossip::IndirectAck { target, .. } => {
-                let _ = self.probe.take_if(|p| p.target == target);
+                if let Some(peer) = self.members.get_mut(&target) {
+                    peer.probe = None;
+                }
                 Vec::new()
             }
             Gossip::Members { members, .. } => {

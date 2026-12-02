@@ -10,6 +10,7 @@
 //! this has to agree with.
 
 use crate::chunk::{ChunkStats, Column, Num, Numbers};
+use crate::error::{Error, Result};
 use crate::lineproto::FieldValue;
 use crate::query::{Agg, Geometry, Query, Window};
 
@@ -117,26 +118,30 @@ struct Acc {
     error: f64,
     min: f64,
     max: f64,
-    first: Option<FieldValue>,
-    last: Option<FieldValue>,
+    first: FieldValue,
+    last: FieldValue,
 }
 
 impl Acc {
-    fn new() -> Acc {
+    fn new(first: FieldValue, last: FieldValue) -> Acc {
         Acc {
             count: 0,
             total: 0.0,
             error: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
-            first: None,
-            last: None,
+            first,
+            last,
         }
     }
 
     /// Folds in the values of a run of points, in time order.
-    fn add_run(&mut self, agg: Agg, run: Slice) {
-        self.count += run.len() as u64;
+    fn add_run(&mut self, agg: Agg, run: Slice) -> Result<()> {
+        let count = u64::try_from(run.len()).map_err(|_| Error::Corrupt("aggregate count overflow".into()))?;
+        self.count = self
+            .count
+            .checked_add(count)
+            .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
         match agg {
             Agg::Count => {}
             Agg::Sum | Agg::Mean => {
@@ -150,27 +155,28 @@ impl Acc {
             }
             Agg::Min => self.min = run.fold(self.min, f64::min),
             Agg::Max => self.max = run.fold(self.max, f64::max),
-            Agg::First => {
-                self.first.get_or_insert_with(|| run.value(0));
-            }
-            Agg::Last => self.last = Some(run.value(run.len() - 1)),
+            Agg::First => {}
+            Agg::Last => self.last = run.value(run.len() - 1),
         }
+        Ok(())
     }
 
     /// Folds in a chunk of `count` points that `n` describes, which is in
     /// the window and after what is in it.
-    fn add_stats(&mut self, agg: Agg, count: u64, n: &Numbers) {
-        self.count += count;
+    fn add_stats(&mut self, agg: Agg, count: u64, n: &Numbers) -> Result<()> {
+        self.count = self
+            .count
+            .checked_add(count)
+            .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
         match agg {
             Agg::Count => {}
             Agg::Sum | Agg::Mean => add(&mut self.total, &mut self.error, n.sum),
             Agg::Min => self.min = self.min.min(n.min),
             Agg::Max => self.max = self.max.max(n.max),
-            Agg::First => {
-                self.first.get_or_insert_with(|| n.first.value());
-            }
-            Agg::Last => self.last = Some(n.last.value()),
+            Agg::First => {}
+            Agg::Last => self.last = n.last.value(),
         }
+        Ok(())
     }
 
     fn result(self, agg: Agg) -> FieldValue {
@@ -180,8 +186,8 @@ impl Acc {
             Agg::Mean => FieldValue::Float(compensated(self.total, self.error) / self.count as f64),
             Agg::Min => FieldValue::Float(self.min),
             Agg::Max => FieldValue::Float(self.max),
-            Agg::First => self.first.expect("a window has a point"),
-            Agg::Last => self.last.expect("a window has a point"),
+            Agg::First => self.first,
+            Agg::Last => self.last,
         }
     }
 }
@@ -208,17 +214,33 @@ impl Aggregator {
         }
     }
 
-    /// The accumulator of window `w`, which is the last one or a new one.
-    fn window(&mut self, w: i128) -> &mut Acc {
-        if self.windows.last().map(|l| l.0) != Some(w) {
-            self.windows.push((w, Acc::new()));
+    /// A window is published only with its first run or chunk, never empty.
+    fn add_window(
+        &mut self,
+        w: i128,
+        endpoints: impl FnOnce() -> (FieldValue, FieldValue),
+        add_values: impl FnOnce(&mut Acc) -> Result<()>,
+    ) -> Result<()> {
+        if let Some((last, acc)) = self.windows.last_mut() {
+            if *last == w {
+                return add_values(acc);
+            }
         }
-        &mut self.windows.last_mut().expect("a window was just added").1
+        let (first, last) = endpoints();
+        let mut acc = Acc::new(first, last);
+        add_values(&mut acc)?;
+        self.windows.push((w, acc));
+        Ok(())
     }
 
     /// Adds the points `(ts[i], values[i])`. Those outside the range of the
     /// query are skipped; all of them are after the ones added before.
-    pub(crate) fn push(&mut self, ts: &[i64], values: Slice) {
+    pub(crate) fn push(&mut self, ts: &[i64], values: Slice) -> Result<()> {
+        if ts.len() != values.len() {
+            return Err(Error::Corrupt(
+                "aggregate timestamps and values differ in length".into(),
+            ));
+        }
         let lo = ts.partition_point(|&t| t < self.start);
         let hi = ts.partition_point(|&t| t < self.end);
         let mut i = lo;
@@ -227,29 +249,37 @@ impl Aggregator {
             let next = self.geometry.start(w + 1);
             let j = i + ts[i..hi].partition_point(|&t| i128::from(t) < next);
             let agg = self.agg;
-            self.window(w).add_run(agg, values.range(i, j));
+            let run = values.range(i, j);
+            self.add_window(
+                w,
+                || (run.value(0), run.value(run.len() - 1)),
+                |acc| acc.add_run(agg, run),
+            )?;
             i = j;
         }
+        Ok(())
     }
 
-    /// Whether the chunk that these statistics are of can be added as a
-    /// whole: it is a chunk of numbers, in the range, and in one window.
-    pub(crate) fn covers(&self, s: &ChunkStats) -> bool {
-        s.numbers.is_some()
-            & (s.min_ts >= self.start)
-            & (s.max_ts < self.end)
-            & (self.geometry.window(s.min_ts) == self.geometry.window(s.max_ts))
-    }
-
-    /// Adds the chunk that these statistics are of, which [`covers`] says
-    /// they can stand for.
-    ///
-    /// [`covers`]: Aggregator::covers
-    pub(crate) fn push_stats(&mut self, s: &ChunkStats) {
-        let numbers = s.numbers.expect("covers checked that there are numbers");
-        let agg = self.agg;
+    /// Adds a numeric chunk wholly inside the query and one window. `false`
+    /// means its points must be read instead; no accumulator has changed.
+    pub(crate) fn push_stats(&mut self, s: &ChunkStats) -> Result<bool> {
+        let Some(numbers) = s.numbers else {
+            return Ok(false);
+        };
         let w = self.geometry.window(s.min_ts);
-        self.window(w).add_stats(agg, s.count, &numbers);
+        if (s.min_ts < self.start) | (s.max_ts >= self.end) | (w != self.geometry.window(s.max_ts)) {
+            return Ok(false);
+        }
+        if (s.count == 0) | (s.min_ts > s.max_ts) {
+            return Err(Error::Corrupt("empty or reversed aggregate statistics".into()));
+        }
+        let agg = self.agg;
+        self.add_window(
+            w,
+            || (numbers.first.value(), numbers.last.value()),
+            |acc| acc.add_stats(agg, s.count, &numbers),
+        )?;
+        Ok(true)
     }
 
     /// The windows with points, in order, with their values.

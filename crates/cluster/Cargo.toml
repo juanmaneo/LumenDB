@@ -17,3 +17,4 @@ raft.workspace = true
 tsvdb.workspace = true
 flashkv.workspace = true
 parking_lot.workspace = true
+thiserror.workspace = true

@@ -1,48 +1,25 @@
 //! Error type for capture parsing.
 
-use std::fmt;
 use std::io;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Underlying I/O failure (open, mmap, read).
-    Io(io::Error),
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
     /// The first bytes are neither a pcap nor a pcapng magic.
+    #[error("unrecognized capture magic 0x{0:08x} (not pcap/pcapng)")]
     BadMagic(u32),
     /// Structurally invalid data at `offset` (torn tails are *not* errors).
+    #[error("malformed capture at byte {offset}: {what}")]
     Malformed { offset: u64, what: &'static str },
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "io error: {e}"),
-            Error::BadMagic(m) => write!(f, "unrecognized capture magic 0x{m:08x} (not pcap/pcapng)"),
-            Error::Malformed { offset, what } => write!(f, "malformed capture at byte {offset}: {what}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Error::Io(e)
-    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Test helper: Debug rendering of the error in `r` (panics on `Ok`).
 #[cfg(test)]
-pub(crate) fn err_kind<T: fmt::Debug>(r: Result<T>) -> String {
+pub(crate) fn err_kind<T: std::fmt::Debug>(r: Result<T>) -> String {
     format!("{:?}", r.unwrap_err())
 }
 

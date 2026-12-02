@@ -18,9 +18,11 @@ name = "bench"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 cluster.workspace = true
 cpu.workspace = true
 flashkv.workspace = true
 pcapfast.workspace = true
 raft.workspace = true
+thiserror.workspace = true
 tsvdb.workspace = true

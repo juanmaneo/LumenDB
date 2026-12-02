@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tsvdb::{Db, DbOptions, Query};
 
-fn original_wal_error(error: &tsvdb::Error, failed_op: u64) -> &Arc<flashkv::Error> {
+fn original_wal_error(error: &tsvdb::Error, failed_op: u64) -> &Arc<flashkv::error::BackgroundError> {
     let storage_error = error
         .source()
         .expect("tsvdb must expose the storage error")
@@ -21,7 +21,7 @@ fn original_wal_error(error: &tsvdb::Error, failed_op: u64) -> &Arc<flashkv::Err
         .expect("the background error must expose its original cause")
         .downcast_ref::<flashkv::Error>()
         .expect("the original cause must retain its flashkv type");
-    assert!(std::ptr::eq(original_error, cause.as_ref()));
+    assert!(std::ptr::eq(original_error, &cause.0));
     assert!(matches!(original_error, flashkv::Error::Io(_)));
     let io_error = original_error
         .source()

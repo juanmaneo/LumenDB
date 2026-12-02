@@ -1,11 +1,23 @@
 //! `cargo xtask <task>`: thin wrapper around [`xtask::run`].
 
+fn execute() -> anyhow::Result<String> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|invalid| anyhow::anyhow!("argument is not valid UTF-8: {invalid:?}"))
+        })
+        .collect::<anyhow::Result<Vec<String>>>()?;
+    let ctx = xtask::Ctx::from_env()?;
+    Ok(xtask::run(&args, &ctx)?)
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match xtask::run(&args, &xtask::Ctx::from_env()) {
+    match execute() {
         Ok(out) => print!("{out}"),
-        Err(e) => {
-            eprintln!("xtask: {e}");
+        Err(error) => {
+            eprintln!("xtask: {error}");
             std::process::exit(1);
         }
     }

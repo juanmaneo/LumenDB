@@ -19,4 +19,14 @@ ingestion, line protocol writes, queries, retention, KV / CRC / parser
 benchmarks, a deterministic Raft simulator (`vopr`) and a replicated
 cluster (`serve`, `client`).
 
+Library callers can use `lumen_bench::run(&args) -> lumen_bench::Res<String>`.
+Failures are a public typed `lumen_bench::Error`: argument parsing, I/O,
+storage, capture, Raft, and cluster wrappers retain their original causes
+through `std::error::Error::source`. `Error::Combined` exposes both `primary`
+and `secondary` failures; its source chain follows the primary. Strict
+multi-node commands retain each node's failure under `Error::NodesFailed`,
+while `client status` intentionally reports unreachable nodes as output.
+`Error::SimulationFailures` retains the first typed simulator error in
+`primary` and all other failed seeds in `additional`.
+
 License: MIT.

@@ -24,6 +24,8 @@ tsvdb = { path = "crates/tsvdb", version = "0.1.0" }
 cluster = { package = "lumen-cluster", path = "crates/cluster", version = "0.1.0" }
 memmap2 = "0.9"
 parking_lot = "0.12"
+thiserror = "2"
+anyhow = "1"
 
 [profile.release]
 opt-level = 3

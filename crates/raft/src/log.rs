@@ -8,7 +8,7 @@
 //! Invariants, preserved by every mutating method (`append` is atomic: on
 //! `Err` the log is unchanged):
 //! - indices are contiguous starting at `base_index + 1`:
-//!   `get(i).unwrap().index == i` for every `base_index < i <= last_index()`,
+//!   `get(i).map(|e| e.index) == Some(i)` for every `base_index < i <= last_index()`,
 //!   and `last_index() == base_index + len()`;
 //! - terms are non-decreasing: `term_at(i) <= term_at(i + 1)`, from the base on;
 //! - `term_at(base_index) == Some(base_term)` (sentinel), `term_at(i) == None`
@@ -242,7 +242,14 @@ impl Log {
     /// whose term differs, the log is truncated and the rest of the batch is
     /// pushed. Fails (leaving the log untouched) if [`Log::check_append`] does.
     pub fn append(&mut self, entries: &[LogEntry]) -> Result<()> {
+        self.append_with(entries, || Ok(()))
+    }
+
+    /// Validate before persistence, then apply without another fallible step.
+    /// The exclusive borrow keeps the validated log unchanged during `persist`.
+    pub(crate) fn append_with(&mut self, entries: &[LogEntry], persist: impl FnOnce() -> Result<()>) -> Result<()> {
         self.check_append(entries)?;
+        persist()?;
         if let Some(k) = self.first_conflict(entries) {
             self.truncate_after(k - 1);
             let skip = (k - entries[0].index) as usize;
@@ -277,6 +284,17 @@ impl Log {
     /// after it are kept; otherwise the snapshot replaces the whole log,
     /// which is left empty. Atomic.
     pub fn install_snapshot(&mut self, index: Index, term: Term, voters: Vec<NodeId>) -> Result<()> {
+        self.install_snapshot_with(index, term, voters, || Ok(()))
+    }
+
+    /// Like `append_with`: no validation can fail after persistence succeeds.
+    pub(crate) fn install_snapshot_with(
+        &mut self,
+        index: Index,
+        term: Term,
+        voters: Vec<NodeId>,
+        persist: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if index <= self.base_index {
             return Err(Error::LogInconsistency(LogError::NotAboveBase {
                 index,
@@ -284,6 +302,7 @@ impl Log {
             }));
         }
         let agrees = self.term_at(index) == Some(term);
+        persist()?;
         self.entries = match agrees {
             true => self.entries.split_off((index - self.base_index) as usize),
             false => Vec::new(),
@@ -457,7 +476,9 @@ mod tests {
         let before = a.clone();
         for index in [0, 1, 2] {
             let err = a.install_snapshot(index, 1, vec![]).unwrap_err();
-            assert_eq!(err, Error::LogInconsistency(LogError::NotAboveBase { index, base: 2 }));
+            assert!(
+                matches!(err, Error::LogInconsistency(LogError::NotAboveBase { index: actual, base: 2 }) if actual == index)
+            );
             assert_eq!(a, before);
         }
 
@@ -496,7 +517,7 @@ mod tests {
         assert_eq!(bad.voters(), None);
         let mut l = Log::new();
         let err = l.append(&[e(1, 1), bad]).unwrap_err();
-        assert_eq!(err, Error::LogInconsistency(LogError::BadConfig { index: 2 }));
+        assert!(matches!(err, Error::LogInconsistency(LogError::BadConfig { index: 2 })));
         assert!(l.is_empty(), "atomic");
         assert_eq!(EntryKind::default(), EntryKind::Normal);
     }

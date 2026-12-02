@@ -37,8 +37,11 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod error;
+pub use error::{Error, ProcessFailure};
 
 pub const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -104,6 +107,7 @@ cargo install cargo-llvm-cov`, or pass --no-coverage to skip the coverage gate";
 pub const NO_KANI: &str = "cargo-kani is not installed: run `cargo install --locked kani-verifier && cargo kani setup`";
 
 /// Where and with which cargo tasks run.
+#[derive(Debug)]
 pub struct Ctx {
     pub cargo: String,
     pub git: String,
@@ -121,23 +125,35 @@ impl Ctx {
     /// time; the compile-time value is only a fallback, because cargo does not
     /// rebuild when the checkout is moved or renamed, which would leave a
     /// stale, nonexistent path baked into the binary.
-    pub fn from_env() -> Ctx {
-        let var = |k: &str| std::env::var(k);
+    /// Only missing executable variables use a fallback; invalid UTF-8 is an error.
+    /// `CARGO_MANIFEST_DIR` is a native path and need not be UTF-8.
+    pub fn from_env() -> Result<Ctx, Error> {
         let manifest_dir =
             PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR").into()));
-        Ctx {
-            cargo: var("XTASK_CARGO")
-                .or_else(|_| var("CARGO"))
-                .unwrap_or(String::from("cargo")),
-            git: var("XTASK_GIT").unwrap_or(String::from("git")),
+        let cargo = match env_var("XTASK_CARGO")? {
+            Some(configured) => configured,
+            None => env_var("CARGO")?.unwrap_or_else(|| String::from("cargo")),
+        };
+        Ok(Ctx {
+            cargo,
+            git: env_var("XTASK_GIT")?.unwrap_or_else(|| String::from("git")),
             root: manifest_dir.parent().unwrap_or(Path::new(".")).to_path_buf(),
             pause: PUBLISH_PAUSE,
             sleep: std::thread::sleep,
+        })
+    }
+
+    fn command_io(&self, program: &str, args: &[&str], source: std::io::Error) -> Error {
+        Error::CommandIo {
+            program: program.to_owned(),
+            args: args.iter().map(|argument| (*argument).to_owned()).collect(),
+            root: self.root.clone(),
+            source,
         }
     }
 
     /// Runs cargo with `args`, under `ulimit -v memory_kib` if given.
-    fn cargo(&self, args: &[&str], memory_kib: Option<u64>) -> Result<bool, String> {
+    fn cargo(&self, args: &[&str], memory_kib: Option<u64>) -> Result<ExitStatus, Error> {
         let mut cmd = match memory_kib {
             None => Command::new(&self.cargo),
             Some(kib) => {
@@ -149,70 +165,115 @@ impl Ctx {
         cmd.args(args)
             .current_dir(&self.root)
             .status()
-            .map(|s| s.success())
-            .map_err(|e| format!("cannot run {} in {}: {e}", self.cargo, self.root.display()))
+            .map_err(|source| self.command_io(&self.cargo, args, source))
     }
 
     /// Runs one step, failing with the command line.
-    fn step(&self, args: &[&str]) -> Result<(), String> {
+    fn step(&self, args: &[&str]) -> Result<(), Error> {
         self.step_limited(args, None)
     }
 
     /// Like [`Ctx::step`], with virtual memory capped at `memory_kib`.
-    fn step_limited(&self, args: &[&str], memory_kib: Option<u64>) -> Result<(), String> {
-        let limit = memory_kib.map_or(String::new(), |kib| format!(" (memory limit {kib} KiB)"));
+    fn step_limited(&self, args: &[&str], memory_kib: Option<u64>) -> Result<(), Error> {
+        let limit = error::memory_limit_suffix(memory_kib);
         println!("xtask: cargo {}{limit}", args.join(" "));
-        match self.cargo(args, memory_kib)? {
-            true => Ok(()),
-            false => Err(format!("`cargo {}` failed{limit}", args.join(" "))),
+        let status = self.cargo(args, memory_kib)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::CargoFailed {
+                source: Box::new(ProcessFailure::new(&self.cargo, &self.root, args, status, Vec::new())),
+                memory_kib,
+            })
         }
     }
 
-    /// Whether the cargo subcommand `sub` is installed.
-    fn has(&self, sub: &str) -> Result<bool, String> {
-        self.cargo(&[sub, "--version"], None)
+    /// Checks that a cargo subcommand is installed, retaining its failed probe.
+    fn require_tool(&self, sub: &'static str, instructions: &'static str) -> Result<(), Error> {
+        let args = [sub, "--version"];
+        let status = self.cargo(&args, None)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::MissingCargoTool {
+                tool: sub,
+                instructions,
+                source: Box::new(ProcessFailure::new(&self.cargo, &self.root, &args, status, Vec::new())),
+            })
+        }
     }
 
     /// Runs cargo with `args`, showing its standard error as it comes:
-    /// whether it succeeded, and that text.
-    fn cargo_stderr(&self, args: &[&str]) -> Result<(bool, String), String> {
+    /// its exit status, and that text. Always waits after reading, even on error.
+    fn cargo_stderr(&self, args: &[&str]) -> Result<(ExitStatus, String), Error> {
+        let (reader, writer) = std::io::pipe().map_err(|source| Error::StderrPipe { source })?;
         let mut child = Command::new(&self.cargo)
             .args(args)
             .current_dir(&self.root)
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(writer))
             .spawn()
-            .map_err(|e| format!("cannot run {} in {}: {e}", self.cargo, self.root.display()))?;
+            .map_err(|source| self.command_io(&self.cargo, args, source))?;
         let mut text = String::new();
-        let stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
-        for line in stderr.lines().map_while(Result::ok) {
+        let read_result = BufReader::new(reader).lines().try_for_each(|line_result| {
+            let line = line_result?;
             eprintln!("{line}");
             text.push_str(&line);
             text.push('\n');
+            Ok::<(), std::io::Error>(())
+        });
+        let wait_result = child.wait();
+        match (read_result, wait_result) {
+            (Ok(()), Ok(status)) => Ok((status, text)),
+            (Err(read_error), Err(wait_error)) => Err(Error::CargoStderrReadAndWait {
+                read_error,
+                wait_error,
+                stderr: text,
+            }),
+            (Err(source), Ok(status)) => Err(Error::CargoStderrRead {
+                source,
+                status,
+                stderr: text,
+            }),
+            (Ok(()), Err(source)) => Err(Error::CargoWait { source, stderr: text }),
         }
-        Ok((child.wait().is_ok_and(|s| s.success()), text))
     }
 
     /// Runs git with `args` in the root: its standard output.
-    fn git(&self, args: &[&str]) -> Result<String, String> {
+    fn git(&self, args: &[&str]) -> Result<String, Error> {
         let out = Command::new(&self.git)
             .args(args)
             .current_dir(&self.root)
             .output()
-            .map_err(|e| format!("cannot run {}: {e}", self.git))?;
-        match out.status.success() {
-            true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-            false => Err(format!(
-                "`git {}` failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
+            .map_err(|source| Error::GitCommandIo {
+                program: self.git.clone(),
+                args: args.iter().map(|argument| (*argument).to_owned()).collect(),
+                root: self.root.clone(),
+                source,
+            })?;
+        if out.status.success() {
+            String::from_utf8(out.stdout).map_err(|source| Error::GitOutputUtf8 {
+                args: args.iter().map(|argument| (*argument).to_owned()).collect(),
+                source,
+            })
+        } else {
+            Err(Error::GitFailed {
+                source: Box::new(ProcessFailure::new(&self.git, &self.root, args, out.status, out.stderr)),
+            })
         }
     }
 }
 
-pub fn dev_check(ctx: &Ctx, no_coverage: bool) -> Result<String, String> {
-    if !no_coverage && !ctx.has("llvm-cov")? {
-        return Err(NO_LLVM_COV.into());
+fn env_var(name: &'static str) -> Result<Option<String>, Error> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(source) => Err(Error::Environment { name, source }),
+    }
+}
+
+pub fn dev_check(ctx: &Ctx, no_coverage: bool) -> Result<String, Error> {
+    if !no_coverage {
+        ctx.require_tool("llvm-cov", NO_LLVM_COV)?;
     }
     ctx.step(&["fmt", "--all", "--", "--check"])?;
     ctx.step(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
@@ -235,29 +296,47 @@ pub fn dev_check(ctx: &Ctx, no_coverage: bool) -> Result<String, String> {
     Ok("dev-check passed: fmt, clippy, tests, 100% line and region coverage\n".into())
 }
 
-pub fn kani(ctx: &Ctx) -> Result<String, String> {
-    if !ctx.has("kani")? {
-        return Err(NO_KANI.into());
-    }
+pub fn kani(ctx: &Ctx) -> Result<String, Error> {
+    ctx.require_tool("kani", NO_KANI)?;
     ctx.step_limited(&["kani", "-p", "proofs"], Some(KANI_MEMORY_KIB))?;
     Ok("kani: all proof harnesses verified\n".into())
 }
 
-pub fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+pub fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
     let mut packets = BENCH_PACKETS.to_string();
     let mut min_mpps = None;
     let mut it = args.iter();
     while let Some(&flag) = it.next() {
-        let value = it.next().ok_or(format!("{flag} needs a value"))?;
+        let value = it
+            .next()
+            .ok_or_else(|| Error::MissingFlagValue { flag: flag.to_owned() })?;
         match flag {
-            "--packets" if value.parse::<u64>().is_ok() => packets = value.to_string(),
-            "--min-mpps" if value.parse::<f64>().is_ok() => min_mpps = Some(*value),
-            "--packets" | "--min-mpps" => return Err(format!("{flag}: invalid number {value:?}")),
-            _ => return Err(format!("unknown bench flag {flag}\n\n{USAGE}")),
+            "--packets" => {
+                value.parse::<u64>().map_err(|source| Error::InvalidInteger {
+                    flag: flag.to_owned(),
+                    value: value.to_string(),
+                    source,
+                })?;
+                packets = value.to_string();
+            }
+            "--min-mpps" => {
+                value.parse::<f64>().map_err(|source| Error::InvalidFloat {
+                    flag: flag.to_owned(),
+                    value: value.to_string(),
+                    source,
+                })?;
+                min_mpps = Some(*value);
+            }
+            _ => {
+                return Err(Error::UnknownFlag {
+                    task: "bench",
+                    flag: flag.to_owned(),
+                })
+            }
         }
     }
     let dir = ctx.root.join(BENCH_DIR);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|source| Error::CreateDirectory { path: dir, source })?;
     let run = ["run", "--release", "-q", "-p", "lumen-bench", "--"];
     let gen = ["gen-pcap", BENCH_CAPTURE, "--packets", &packets, "--flows", "5000"];
     ctx.step(&[&run[..], &gen].concat())?;
@@ -267,19 +346,28 @@ pub fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
     Ok("bench: done\n".into())
 }
 
-pub fn vopr(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+pub fn vopr(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
     let seeds = VOPR_SEEDS.to_string();
     let mut flags = vec![("--seeds", seeds.as_str()), ("--start", "0")];
     let mut it = args.iter();
     while let Some(&flag) = it.next() {
-        let value = it.next().ok_or(format!("{flag} needs a value"))?;
-        if value.parse::<u64>().is_err() {
-            return Err(format!("{flag}: invalid number {value:?}"));
-        }
+        let value = it
+            .next()
+            .ok_or_else(|| Error::MissingFlagValue { flag: flag.to_owned() })?;
+        value.parse::<u64>().map_err(|source| Error::InvalidInteger {
+            flag: flag.to_owned(),
+            value: value.to_string(),
+            source,
+        })?;
         match flags.iter_mut().find(|(f, _)| *f == flag) {
             Some(slot) => slot.1 = value,
             None if flag == "--replicas" => flags.push((flag, value)),
-            None => return Err(format!("unknown vopr flag {flag}\n\n{USAGE}")),
+            None => {
+                return Err(Error::UnknownFlag {
+                    task: "vopr",
+                    flag: flag.to_owned(),
+                })
+            }
         }
     }
     let mut cmd = vec!["run", "--release", "-q", "-p", "lumen-bench", "--", "vopr"];
@@ -289,12 +377,33 @@ pub fn vopr(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
 }
 
 /// `MAJOR.MINOR.PATCH`, if `v` is one.
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = v.split('.').map(|p| p.parse::<u64>().ok());
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) => Some((major, minor, patch)),
-        _ => None,
+fn parse_version(v: &str) -> Result<(u64, u64, u64), Error> {
+    let mut parts = v.split('.');
+    let parse_part = |part: &str| {
+        part.parse::<u64>().map_err(|source| Error::InvalidVersion {
+            version: v.to_owned(),
+            source: Some(source),
+        })
+    };
+    let major = parse_part(parts.next().ok_or_else(|| Error::InvalidVersion {
+        version: v.to_owned(),
+        source: None,
+    })?)?;
+    let minor = parse_part(parts.next().ok_or_else(|| Error::InvalidVersion {
+        version: v.to_owned(),
+        source: None,
+    })?)?;
+    let patch = parse_part(parts.next().ok_or_else(|| Error::InvalidVersion {
+        version: v.to_owned(),
+        source: None,
+    })?)?;
+    if parts.next().is_some() {
+        return Err(Error::InvalidVersion {
+            version: v.to_owned(),
+            source: None,
+        });
     }
+    Ok((major, minor, patch))
 }
 
 /// The version in `[workspace.package]` of the root manifest.
@@ -322,23 +431,16 @@ fn bump_manifest(manifest: &str, old: &str, new: &str) -> String {
 /// The changelog with its `Unreleased` section released as `version` on
 /// `date` (a new, empty `Unreleased` above it), and that section's notes.
 /// An empty section is filled with `generated`.
-fn release_changelog(text: &str, version: &str, date: &str, generated: &str) -> Result<(String, String), String> {
+fn release_changelog(text: &str, version: &str, date: &str, generated: &str) -> Result<(String, String), Error> {
     let head = "## [Unreleased]\n";
-    let start = text
-        .find(head)
-        .ok_or("CHANGELOG.md has no \"## [Unreleased]\" section")?
-        + head.len();
+    let start = text.find(head).ok_or(Error::MissingUnreleasedSection)? + head.len();
     let end = text[start..].find("\n## [").map_or(text.len(), |i| start + i + 1);
     let notes = match text[start..end].trim() {
         "" => generated.trim(),
         written => written,
     };
     if notes.is_empty() {
-        return Err(
-            "nothing to release: the Unreleased section of CHANGELOG.md is empty, and nothing \
-                    was committed since the last release"
-                .into(),
-        );
+        return Err(Error::NothingToRelease);
     }
     let released = format!(
         "{}\n## [{version}] - {date}\n\n{notes}\n\n{}",
@@ -362,48 +464,77 @@ fn date(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+fn read(path: &Path) -> Result<String, Error> {
+    std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Fails unless the working tree has no changes.
-fn clean(ctx: &Ctx) -> Result<(), String> {
+fn clean(ctx: &Ctx) -> Result<(), Error> {
     let changes = ctx.git(&["status", "--porcelain"])?;
-    changes.is_empty().then_some(()).ok_or(format!(
-        "the working tree has changes: commit or stash them first\n{changes}"
-    ))
+    if changes.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::DirtyWorkingTree { changes })
+    }
 }
 
-pub fn release(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+pub fn release(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
     let [version] = args else {
-        return Err(format!("release needs the new version, like 0.2.0\n\n{USAGE}"));
+        return Err(Error::ReleaseArguments);
     };
-    let new = parse_version(version).ok_or(format!("invalid version {version:?}: expected MAJOR.MINOR.PATCH"))?;
+    let new = parse_version(version)?;
     clean(ctx)?;
     let tag = format!("v{version}");
     if !ctx.git(&["tag", "--list", &tag])?.trim().is_empty() {
-        return Err(format!("tag {tag} already exists"));
+        return Err(Error::TagExists { tag });
     }
     let (manifest_path, changelog_path) = (ctx.root.join("Cargo.toml"), ctx.root.join("CHANGELOG.md"));
     let manifest = read(&manifest_path)?;
-    let old = workspace_version(&manifest).ok_or("Cargo.toml has no version in [workspace.package]")?;
-    if parse_version(old).is_none_or(|o| o >= new) {
-        return Err(format!("{version} does not come after the current version {old}"));
+    let old = workspace_version(&manifest).ok_or(Error::MissingWorkspaceVersion)?;
+    let current = match parse_version(old) {
+        Ok(current) => current,
+        Err(Error::InvalidVersion {
+            source: parse_source, ..
+        }) => {
+            return Err(Error::InvalidCurrentVersion {
+                version: (*version).to_owned(),
+                current: old.to_owned(),
+                source: parse_source,
+            });
+        }
+        Err(parse_error) => return Err(parse_error),
+    };
+    if current >= new {
+        return Err(Error::VersionNotIncreasing {
+            version: (*version).to_owned(),
+            current: old.to_owned(),
+        });
     }
     let changelog = read(&changelog_path)?;
     let since = ctx.git(&["log", "--format=- %s", &format!("v{old}..HEAD")])?;
-    let today = date(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-    let (changelog, notes) = release_changelog(&changelog, version, &today, &since)?;
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| Error::Clock { source })?;
+    let today = date(elapsed.as_secs());
+    let (released_changelog, notes) = release_changelog(&changelog, version, &today, &since)?;
     let bumped = bump_manifest(&manifest, old, version);
-    for (path, text) in [(&manifest_path, &bumped), (&changelog_path, &changelog)] {
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    for (path, text) in [(&manifest_path, &bumped), (&changelog_path, &released_changelog)] {
+        std::fs::write(path, text).map_err(|source| Error::WriteFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
     }
     // (Cargo.lock follows the new version, and what is checked is what is
     // tagged.)
     ctx.step(&["update", "--workspace"])
         .and_then(|()| dev_check(ctx, false))
         .and_then(|_| ctx.step(&["publish", "--workspace", "--dry-run", "--allow-dirty"]))
-        .map_err(|e| format!("{e}\n(the new version is left in the working tree: `git checkout -- .` undoes it)"))?;
+        .map_err(|source| Error::ReleaseCheck {
+            source: Box::new(source),
+        })?;
     ctx.git(&["commit", "-q", "-a", "-m", &format!("Release {version}\n\n{notes}\n")])?;
     // (Verbatim: the default cleanup of a tag message drops the lines that
     // start with `#`, which are the headings of the notes.)
@@ -421,14 +552,12 @@ pub fn release(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
     ))
 }
 
-pub fn publish(ctx: &Ctx) -> Result<String, String> {
+pub fn publish(ctx: &Ctx) -> Result<String, Error> {
     let manifest = read(&ctx.root.join("Cargo.toml"))?;
-    let version = workspace_version(&manifest).ok_or("Cargo.toml has no version in [workspace.package]")?;
+    let version = workspace_version(&manifest).ok_or(Error::MissingWorkspaceVersion)?;
     let tag = format!("v{version}");
     if !ctx.git(&["tag", "--points-at", "HEAD"])?.lines().any(|t| t == tag) {
-        return Err(format!(
-            "HEAD is not tagged {tag}: make the release with `cargo xtask release VERSION` first"
-        ));
+        return Err(Error::HeadNotTagged { tag });
     }
     clean(ctx)?;
     let wait = ctx.pause.as_secs();
@@ -437,8 +566,9 @@ pub fn publish(ctx: &Ctx) -> Result<String, String> {
         let mut refused = 0;
         loop {
             println!("xtask: cargo publish -p {name}");
-            let (ok, errors) = ctx.cargo_stderr(&["publish", "-p", name])?;
-            if ok {
+            let publish_args = ["publish", "-p", name];
+            let (status, errors) = ctx.cargo_stderr(&publish_args)?;
+            if status.success() {
                 done.push_str(&format!("{name} {version}: published\n"));
                 if i + 1 < PUBLISH_ORDER.len() {
                     println!("xtask: {wait} s before the next crate");
@@ -453,12 +583,29 @@ pub fn publish(ctx: &Ctx) -> Result<String, String> {
                 println!("xtask: crates.io refused {name} (rate limit): retry {refused}/{PUBLISH_RETRIES} in {wait} s");
                 (ctx.sleep)(ctx.pause);
             } else if errors.contains("status 429") {
-                return Err(format!(
-                    "{done}{name}: crates.io still refuses it (rate limit) after {PUBLISH_RETRIES} retries; \
-                     run `cargo xtask publish` again later (what is published is skipped)"
-                ));
+                return Err(Error::PublishRateLimited {
+                    completed: done,
+                    name: (*name).to_owned(),
+                    retries: refused,
+                    source: Box::new(ProcessFailure::new(
+                        &ctx.cargo,
+                        &ctx.root,
+                        &publish_args,
+                        status,
+                        errors.into_bytes(),
+                    )),
+                });
             } else {
-                return Err(format!("{done}`cargo publish -p {name}` failed"));
+                return Err(Error::PublishFailed {
+                    completed: done,
+                    source: Box::new(ProcessFailure::new(
+                        &ctx.cargo,
+                        &ctx.root,
+                        &publish_args,
+                        status,
+                        errors.into_bytes(),
+                    )),
+                });
             }
         }
     }
@@ -468,9 +615,9 @@ pub fn publish(ctx: &Ctx) -> Result<String, String> {
 }
 
 /// Runs `args` (without the program name); returns the text to print.
-pub fn run(args: &[String], ctx: &Ctx) -> Result<String, String> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
+pub fn run(args: &[String], ctx: &Ctx) -> Result<String, Error> {
+    let borrowed_args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match borrowed_args.as_slice() {
         [] | ["help"] => Ok(USAGE.into()),
         ["dev-check"] => dev_check(ctx, false),
         ["dev-check", "--no-coverage"] => dev_check(ctx, true),
@@ -479,7 +626,7 @@ pub fn run(args: &[String], ctx: &Ctx) -> Result<String, String> {
         ["vopr", rest @ ..] => vopr(ctx, rest),
         ["release", rest @ ..] => release(ctx, rest),
         ["publish"] => publish(ctx),
-        _ => Err(format!("unknown task {args:?}\n\n{USAGE}")),
+        _ => Err(Error::UnknownTask { args: args.to_vec() }),
     }
 }
 
@@ -586,7 +733,7 @@ pub(crate) mod tests {
             ("llvm-cov\\ --version", NO_LLVM_COV),
         ] {
             let d = tmp("fail");
-            assert_eq!(run(&args("dev-check"), &ctx(&d, fail)).unwrap_err(), want);
+            assert_eq!(run(&args("dev-check"), &ctx(&d, fail)).unwrap_err().to_string(), want);
             fs::remove_dir_all(&d).unwrap();
         }
     }
@@ -601,7 +748,9 @@ pub(crate) mod tests {
         assert!(log(&d).ends_with("clippy --workspace --all-targets -- -D warnings\ntest --workspace\n"));
         fs::remove_dir_all(&d).unwrap();
         let d = tmp("nocov-fail");
-        let e = run(&args("dev-check --no-coverage"), &ctx(&d, "test*")).unwrap_err();
+        let e = run(&args("dev-check --no-coverage"), &ctx(&d, "test*"))
+            .unwrap_err()
+            .to_string();
         assert_eq!(e, "`cargo test --workspace` failed");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -615,9 +764,14 @@ pub(crate) mod tests {
             "kani: all proof harnesses verified\n"
         );
         assert_eq!(log(&d), "kani --version\nkani -p proofs\n");
-        assert_eq!(run(&args("kani"), &ctx(&d, "kani\\ --version")).unwrap_err(), NO_KANI);
         assert_eq!(
-            run(&args("kani"), &ctx(&d, "kani\\ -p*")).unwrap_err(),
+            run(&args("kani"), &ctx(&d, "kani\\ --version"))
+                .unwrap_err()
+                .to_string(),
+            NO_KANI
+        );
+        assert_eq!(
+            run(&args("kani"), &ctx(&d, "kani\\ -p*")).unwrap_err().to_string(),
             "`cargo kani -p proofs` failed (memory limit 8388608 KiB)"
         );
         fs::remove_dir_all(&d).unwrap();
@@ -674,7 +828,7 @@ pub(crate) mod tests {
             )
         );
         for (fail, want) in [("*gen-pcap*", "gen-pcap"), ("*parse-bench*", "parse-bench")] {
-            let e = run(&args("bench"), &ctx(&d, fail)).unwrap_err();
+            let e = run(&args("bench"), &ctx(&d, fail)).unwrap_err().to_string();
             assert!(e.starts_with("`cargo run") && e.contains(want), "{e}");
         }
         fs::remove_dir_all(&d).unwrap();
@@ -690,17 +844,21 @@ pub(crate) mod tests {
             ("bench --packets x", "--packets: invalid number \"x\""),
             ("bench --min-mpps x", "--min-mpps: invalid number \"x\""),
         ] {
-            assert_eq!(run(&args(a), &c).unwrap_err(), want);
+            assert_eq!(run(&args(a), &c).unwrap_err().to_string(), want);
         }
         assert!(run(&args("bench --runs 3"), &c)
             .unwrap_err()
+            .to_string()
             .starts_with("unknown bench flag --runs"));
         assert_eq!(log(&d), "");
         // The root is a file: the capture directory cannot be created.
         let file = d.join("file");
         fs::write(&file, "").unwrap();
         let c = Ctx { root: file, ..c };
-        assert!(run(&args("bench"), &c).unwrap_err().starts_with("cannot create"));
+        assert!(run(&args("bench"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with("cannot create"));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -719,7 +877,7 @@ pub(crate) mod tests {
         run(&args("vopr --replicas 3 --start 40 --seeds 7"), &ctx(&d, "never")).unwrap();
         assert_eq!(log(&d), format!("{r} --seeds 7 --start 40 --replicas 3\n"));
         assert_eq!(
-            run(&args("vopr"), &ctx(&d, "*vopr*")).unwrap_err(),
+            run(&args("vopr"), &ctx(&d, "*vopr*")).unwrap_err().to_string(),
             format!("`cargo {r} --seeds {VOPR_SEEDS} --start 0` failed")
         );
         for (a, want) in [
@@ -727,10 +885,11 @@ pub(crate) mod tests {
             ("vopr --seeds x", "--seeds: invalid number \"x\""),
             ("vopr --replicas -1", "--replicas: invalid number \"-1\""),
         ] {
-            assert_eq!(run(&args(a), &ctx(&d, "never")).unwrap_err(), want);
+            assert_eq!(run(&args(a), &ctx(&d, "never")).unwrap_err().to_string(), want);
         }
         assert!(run(&args("vopr --ticks 3"), &ctx(&d, "never"))
             .unwrap_err()
+            .to_string()
             .starts_with("unknown vopr flag --ticks"));
         fs::remove_dir_all(&d).unwrap();
     }
@@ -743,10 +902,17 @@ pub(crate) mod tests {
             cargo: "/nonexistent/cargo".into(),
             ..ctx(&d, "never")
         };
-        assert!(run(&args("kani"), &c).unwrap_err().starts_with("cannot run"));
-        assert!(run(&args("dev-check"), &c).unwrap_err().starts_with("cannot run"));
+        assert!(run(&args("kani"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with("cannot run"));
+        assert!(run(&args("dev-check"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with("cannot run"));
         assert!(run(&args("dev-check --no-coverage"), &c)
             .unwrap_err()
+            .to_string()
             .starts_with("cannot run"));
         fs::remove_dir_all(&d).unwrap();
     }
@@ -844,12 +1010,15 @@ memmap2 = "0.9"
 
     #[test]
     fn versions() {
-        assert_eq!(parse_version("0.1.10"), Some((0, 1, 10)));
+        assert_eq!(parse_version("0.1.10").unwrap(), (0, 1, 10));
         for bad in ["", "1", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.-3", "1..3"] {
-            assert_eq!(parse_version(bad), None, "{bad:?}");
+            assert!(
+                matches!(parse_version(bad), Err(Error::InvalidVersion { .. })),
+                "{bad:?}"
+            );
         }
         // Versions compare by number, not by text.
-        assert!(parse_version("0.1.10") > parse_version("0.1.9"));
+        assert!(parse_version("0.1.10").unwrap() > parse_version("0.1.9").unwrap());
 
         assert_eq!(workspace_version(MANIFEST), Some("0.1.0"));
         assert_eq!(
@@ -901,9 +1070,11 @@ memmap2 = "0.9"
         assert_eq!(out, "# C\n\n## [Unreleased]\n\n## [1.0.0] - 2027-01-02\n\n- new\n");
         assert!(release_changelog(EMPTY, "0.2.0", "2027-01-02", " \n")
             .unwrap_err()
+            .to_string()
             .starts_with("nothing to release"));
         assert!(release_changelog("# Changelog\n", "0.2.0", "2027-01-02", "- x")
             .unwrap_err()
+            .to_string()
             .contains("no \"## [Unreleased]\" section"));
     }
 
@@ -988,32 +1159,35 @@ memmap2 = "0.9"
         let _serial = serial();
         let (d, c) = repo("rel-refuse", WRITTEN, "never");
         let usage = "release needs the new version";
-        assert!(run(&args("release"), &c).unwrap_err().starts_with(usage));
-        assert!(run(&args("release 0.1.1 0.1.2"), &c).unwrap_err().starts_with(usage));
+        assert!(run(&args("release"), &c).unwrap_err().to_string().starts_with(usage));
+        assert!(run(&args("release 0.1.1 0.1.2"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with(usage));
         for bad in ["1.2", "x", "1.2.3.4", "v1.2.3"] {
-            let e = run(&args(&format!("release {bad}")), &c).unwrap_err();
+            let e = run(&args(&format!("release {bad}")), &c).unwrap_err().to_string();
             assert_eq!(e, format!("invalid version {bad:?}: expected MAJOR.MINOR.PATCH"));
         }
         assert_eq!(
-            run(&args("release 0.1.0"), &c).unwrap_err(),
+            run(&args("release 0.1.0"), &c).unwrap_err().to_string(),
             "tag v0.1.0 already exists"
         );
         git(&c.root, &["tag", "v0.3.0"]);
         assert_eq!(
-            run(&args("release 0.3.0"), &c).unwrap_err(),
+            run(&args("release 0.3.0"), &c).unwrap_err().to_string(),
             "tag v0.3.0 already exists"
         );
         assert_eq!(
-            run(&args("release 0.0.9"), &c).unwrap_err(),
+            run(&args("release 0.0.9"), &c).unwrap_err().to_string(),
             "0.0.9 does not come after the current version 0.1.0"
         );
         git(&c.root, &["tag", "-d", "v0.1.0"]);
         assert_eq!(
-            run(&args("release 0.1.0"), &c).unwrap_err(),
+            run(&args("release 0.1.0"), &c).unwrap_err().to_string(),
             "0.1.0 does not come after the current version 0.1.0"
         );
         fs::write(c.root.join("junk"), "").unwrap();
-        let e = run(&args("release 0.1.1"), &c).unwrap_err();
+        let e = run(&args("release 0.1.1"), &c).unwrap_err().to_string();
         assert!(
             e.starts_with("the working tree has changes") && e.contains("junk"),
             "{e}"
@@ -1055,7 +1229,7 @@ memmap2 = "0.9"
             match want {
                 "" => assert!(run(&args("release 0.2.0"), &c).is_ok()),
                 _ => {
-                    let e = run(&args("release 0.2.0"), &c).unwrap_err();
+                    let e = run(&args("release 0.2.0"), &c).unwrap_err().to_string();
                     assert!(e.starts_with(want), "{file}: {e}");
                     // The edits are made only once everything is known to be in order.
                     assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
@@ -1065,7 +1239,7 @@ memmap2 = "0.9"
         }
         // No notes written, and nothing committed since the last release.
         let (d, c) = repo("rel-nothing", EMPTY, "never");
-        let e = run(&args("release 0.2.0"), &c).unwrap_err();
+        let e = run(&args("release 0.2.0"), &c).unwrap_err().to_string();
         assert!(e.starts_with("nothing to release"), "{e}");
         assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
         assert_eq!(log(&d), "");
@@ -1084,7 +1258,7 @@ memmap2 = "0.9"
             "publish*",
         ] {
             let (d, c) = repo("rel-fail", WRITTEN, fail);
-            let e = run(&args("release 0.1.1"), &c).unwrap_err();
+            let e = run(&args("release 0.1.1"), &c).unwrap_err().to_string();
             assert!(
                 e.ends_with("(the new version is left in the working tree: `git checkout -- .` undoes it)"),
                 "{e}"
@@ -1113,14 +1287,16 @@ memmap2 = "0.9"
             ("tag\\ -a*", "`git tag -a --cleanup=verbatim v0.1.1 -m LumenDB 0.1.1"),
         ] {
             let (d, c) = repo("rel-git", WRITTEN, "never");
-            let e = run(&args("release 0.1.1"), &failing_git(c, fail)).unwrap_err();
+            let e = run(&args("release 0.1.1"), &failing_git(c, fail))
+                .unwrap_err()
+                .to_string();
             assert!(e.starts_with(want) && e.ends_with("failed: boom"), "{e}");
             fs::remove_dir_all(&d).unwrap();
         }
         // The tag failed after the commit: the commit stays, and the tag can be made by hand.
         let (d, c) = repo("rel-git-tag", WRITTEN, "never");
         let c = failing_git(c, "tag\\ -a*");
-        run(&args("release 0.1.1"), &c).unwrap_err();
+        run(&args("release 0.1.1"), &c).unwrap_err().to_string();
         assert_eq!(git(&c.root, &["rev-list", "--count", "HEAD"]), "2\n");
         fs::remove_dir_all(&d).unwrap();
 
@@ -1129,7 +1305,7 @@ memmap2 = "0.9"
             git: "/nonexistent/git".into(),
             ..c
         };
-        let e = run(&args("release 0.1.1"), &c).unwrap_err();
+        let e = run(&args("release 0.1.1"), &c).unwrap_err().to_string();
         assert!(e.starts_with("cannot run /nonexistent/git"), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1140,7 +1316,7 @@ memmap2 = "0.9"
         let (d, c) = repo("rel-write", WRITTEN, "never");
         // After the changelog was read, a directory takes its place.
         let c = git_with(c, "case \"$1\" in log) rm CHANGELOG.md; mkdir CHANGELOG.md;; esac");
-        let e = run(&args("release 0.1.1"), &c).unwrap_err();
+        let e = run(&args("release 0.1.1"), &c).unwrap_err().to_string();
         assert!(e.starts_with("cannot write") && e.contains("CHANGELOG.md"), "{e}");
         assert_eq!(log(&d), "");
         fs::remove_dir_all(&d).unwrap();
@@ -1218,7 +1394,7 @@ Requests): too many new crates' >&2; exit 101;;"
         let rules = [exists("lumen-cpu"), exists("lumen-flashkv"), limited("lumen-raft")].join("\n");
         let c = rules_cargo(c, &rules);
         pauses();
-        let e = run(&args("publish"), &c).unwrap_err();
+        let e = run(&args("publish"), &c).unwrap_err().to_string();
         // One pause after pcapfast, and one before each retry of lumen-raft.
         assert_eq!(pauses(), vec![PUBLISH_PAUSE; 1 + PUBLISH_RETRIES as usize]);
         assert_eq!(
@@ -1254,7 +1430,7 @@ Requests): too many new crates' >&2; exit 101;;"
         let (d, c) = repo("pub-fail", WRITTEN, "never");
         let rules = "publish\\ -p\\ tsvdb) echo 'error: no good' >&2; exit 101;;";
         pauses();
-        let e = run(&args("publish"), &rules_cargo(c, rules)).unwrap_err();
+        let e = run(&args("publish"), &rules_cargo(c, rules)).unwrap_err().to_string();
         assert_eq!(
             e,
             "lumen-cpu 0.1.0: published\nlumen-flashkv 0.1.0: published\npcapfast 0.1.0: published\n\
@@ -1271,15 +1447,16 @@ Requests): too many new crates' >&2; exit 101;;"
         let _serial = serial();
         let (d, c) = repo("pub-refuse", WRITTEN, "never");
         commit(&c.root, "a.txt", Some(""), "later");
-        let e = run(&args("publish"), &c).unwrap_err();
+        let e = run(&args("publish"), &c).unwrap_err().to_string();
         assert!(e.starts_with("HEAD is not tagged v0.1.0: make the release with"), "{e}");
         git(&c.root, &["tag", "v0.1.0-rc1"]);
         assert!(run(&args("publish"), &c)
             .unwrap_err()
+            .to_string()
             .starts_with("HEAD is not tagged v0.1.0"));
         git(&c.root, &["tag", "-f", "v0.1.0"]);
         fs::write(c.root.join("junk"), "").unwrap();
-        let e = run(&args("publish"), &c).unwrap_err();
+        let e = run(&args("publish"), &c).unwrap_err().to_string();
         assert!(
             e.starts_with("the working tree has changes") && e.contains("junk"),
             "{e}"
@@ -1298,7 +1475,7 @@ Requests): too many new crates' >&2; exit 101;;"
         ] {
             let (d, c) = repo("pub-manifest", WRITTEN, "never");
             commit(&c.root, "Cargo.toml", content, "change");
-            let e = run(&args("publish"), &c).unwrap_err();
+            let e = run(&args("publish"), &c).unwrap_err().to_string();
             assert!(e.starts_with(want), "{e}");
             fs::remove_dir_all(&d).unwrap();
         }
@@ -1312,7 +1489,10 @@ Requests): too many new crates' >&2; exit 101;;"
             ("status*", "`git status --porcelain` failed: boom"),
         ] {
             let (d, c) = repo("pub-git", WRITTEN, "never");
-            assert_eq!(run(&args("publish"), &failing_git(c, fail)).unwrap_err(), want);
+            assert_eq!(
+                run(&args("publish"), &failing_git(c, fail)).unwrap_err().to_string(),
+                want
+            );
             fs::remove_dir_all(&d).unwrap();
         }
         let (d, c) = repo("pub-missing", WRITTEN, "never");
@@ -1329,12 +1509,13 @@ Requests): too many new crates' >&2; exit 101;;"
         };
         assert!(run(&args("publish"), &nogit)
             .unwrap_err()
+            .to_string()
             .starts_with("cannot run /nonexistent/git"));
         let nocargo = Ctx {
             cargo: "/nonexistent/cargo".into(),
             ..c
         };
-        let e = run(&args("publish"), &nocargo).unwrap_err();
+        let e = run(&args("publish"), &nocargo).unwrap_err().to_string();
         assert!(e.starts_with("cannot run /nonexistent/cargo"), "{e}");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -1346,9 +1527,15 @@ Requests): too many new crates' >&2; exit 101;;"
         let c = ctx(&d, "never");
         assert_eq!(run(&[], &c).unwrap(), USAGE);
         assert_eq!(run(&args("help"), &c).unwrap(), USAGE);
-        assert!(run(&args("deploy"), &c).unwrap_err().starts_with("unknown task"));
-        assert!(run(&args("install-hook"), &c).unwrap_err().starts_with("unknown task"));
-        let real = Ctx::from_env();
+        assert!(run(&args("deploy"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with("unknown task"));
+        assert!(run(&args("install-hook"), &c)
+            .unwrap_err()
+            .to_string()
+            .starts_with("unknown task"));
+        let real = Ctx::from_env().unwrap();
         assert!(real.root.join("Cargo.toml").exists());
         fs::remove_dir_all(&d).unwrap();
     }

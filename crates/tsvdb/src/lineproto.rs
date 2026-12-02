@@ -14,7 +14,71 @@
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
+use std::num::{ParseFloatError, ParseIntError};
+
+/// A malformed line, before payload-level line-number context is attached.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseError {
+    #[error("missing fields")]
+    MissingFields,
+    #[error("expected `measurement[,tags] fields [timestamp]`: {line:?}")]
+    InvalidSyntax { line: String },
+    #[error("empty measurement")]
+    EmptyMeasurement,
+    #[error("expected key=value, got {input:?}")]
+    ExpectedPair { input: String },
+    #[error("empty or duplicate tag {key:?}")]
+    EmptyTag { key: String },
+    #[error("empty or duplicate tag {key:?}")]
+    DuplicateTag { key: String },
+    #[error("duplicate field {key:?}")]
+    DuplicateField { key: String },
+    #[error("invalid field value {value:?}")]
+    InvalidString { value: String },
+    #[error("invalid field value {value:?}")]
+    InvalidInt {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("invalid field value {value:?}")]
+    InvalidUInt {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("invalid field value {value:?}")]
+    InvalidFloat {
+        value: String,
+        #[source]
+        source: ParseFloatError,
+    },
+    #[error("invalid field value {value:?}")]
+    NonFiniteFloat { value: String },
+    #[error("invalid timestamp {value:?}")]
+    InvalidTimestamp {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+}
+
+/// A programmatically constructed point violates line-protocol constraints.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    #[error("empty measurement")]
+    EmptyMeasurement,
+    #[error("missing fields")]
+    MissingFields,
+    #[error("empty tag key")]
+    EmptyTagKey,
+    #[error("empty value for tag {key:?}")]
+    EmptyTagValue { key: String },
+    #[error("empty field key")]
+    EmptyFieldKey,
+    #[error("non-finite float for field {key:?}")]
+    NonFiniteFloat { key: String },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FieldType {
@@ -125,11 +189,28 @@ impl Point {
 
     /// Checks what the parser would enforce: non-empty measurement, at least
     /// one field, non-empty tag keys/values and field keys, finite floats.
-    pub fn validate(&self) -> std::result::Result<(), String> {
-        let bad_tag = self.tags.iter().any(|(k, v)| k.is_empty() | v.is_empty());
-        let bad_field = self.fields.iter().any(|(k, v)| k.is_empty() | !v.is_valid());
-        if self.measurement.is_empty() | self.fields.is_empty() | bad_tag | bad_field {
-            return Err(format!("invalid point {self:?}"));
+    pub fn validate(&self) -> std::result::Result<(), ValidationError> {
+        if self.measurement.is_empty() {
+            return Err(ValidationError::EmptyMeasurement);
+        }
+        if self.fields.is_empty() {
+            return Err(ValidationError::MissingFields);
+        }
+        for (key, value) in &self.tags {
+            if key.is_empty() {
+                return Err(ValidationError::EmptyTagKey);
+            }
+            if value.is_empty() {
+                return Err(ValidationError::EmptyTagValue { key: key.clone() });
+            }
+        }
+        for (key, value) in &self.fields {
+            if key.is_empty() {
+                return Err(ValidationError::EmptyFieldKey);
+            }
+            if !value.is_valid() {
+                return Err(ValidationError::NonFiniteFloat { key: key.clone() });
+            }
         }
         Ok(())
     }
@@ -191,61 +272,80 @@ fn split(s: &str, delim: char, quotes: bool) -> (Vec<&str>, bool) {
 }
 
 /// `key=value` split at the first unescaped `=`: unescaped key, raw value.
-fn split_pair(s: &str) -> std::result::Result<(String, &str), String> {
+fn split_pair(s: &str) -> std::result::Result<(String, &str), ParseError> {
     let (pieces, _) = split(s, '=', false);
     let key = unescape(pieces[0]);
     let value = s.get(pieces[0].len() + 1..).unwrap_or("");
     if key.is_empty() | (pieces.len() < 2) {
-        return Err(format!("expected key=value, got {s:?}"));
+        return Err(ParseError::ExpectedPair { input: s.into() });
     }
     Ok((key, value))
 }
 
-fn parse_value(raw: &str) -> std::result::Result<FieldValue, String> {
-    let bad = || format!("invalid field value {raw:?}");
+fn parse_value(raw: &str) -> std::result::Result<FieldValue, ParseError> {
     if let Some(body) = raw.strip_prefix('"') {
         return body
             .strip_suffix('"')
             .map(|s| FieldValue::Str(unescape(s)))
-            .ok_or_else(bad);
+            .ok_or_else(|| ParseError::InvalidString { value: raw.into() });
     }
     Ok(match raw {
         "t" | "T" | "true" | "True" | "TRUE" => FieldValue::Bool(true),
         "f" | "F" | "false" | "False" | "FALSE" => FieldValue::Bool(false),
-        _ if raw.ends_with('i') => FieldValue::Int(raw[..raw.len() - 1].parse().map_err(|_| bad())?),
-        _ if raw.ends_with('u') => FieldValue::UInt(raw[..raw.len() - 1].parse().map_err(|_| bad())?),
+        _ if raw.ends_with('i') => {
+            let integer = raw[..raw.len() - 1].parse().map_err(|source| ParseError::InvalidInt {
+                value: raw.into(),
+                source,
+            })?;
+            FieldValue::Int(integer)
+        }
+        _ if raw.ends_with('u') => {
+            let unsigned = raw[..raw.len() - 1].parse().map_err(|source| ParseError::InvalidUInt {
+                value: raw.into(),
+                source,
+            })?;
+            FieldValue::UInt(unsigned)
+        }
         _ => {
-            let v: f64 = raw.parse().map_err(|_| bad())?;
-            if !v.is_finite() {
-                return Err(bad());
+            let float: f64 = raw.parse().map_err(|source| ParseError::InvalidFloat {
+                value: raw.into(),
+                source,
+            })?;
+            if !float.is_finite() {
+                return Err(ParseError::NonFiniteFloat { value: raw.into() });
             }
-            FieldValue::Float(v)
+            FieldValue::Float(float)
         }
     })
 }
 
 /// Parses one line (no newline).
-pub fn parse_line(line: &str) -> std::result::Result<Point, String> {
-    let line = line.trim_start();
-    let (head, _) = split(line, ' ', false);
+pub fn parse_line(line: &str) -> std::result::Result<Point, ParseError> {
+    let trimmed = line.trim_start();
+    let (head, _) = split(trimmed, ' ', false);
     let key = head[0];
-    let rest = line[key.len()..].strip_prefix(' ').ok_or("missing fields")?;
+    let rest = trimmed[key.len()..]
+        .strip_prefix(' ')
+        .ok_or(ParseError::MissingFields)?;
     let (sections, closed) = split(rest, ' ', true);
     let (fields, ts) = match (sections.as_slice(), closed) {
         ([f], true) => (*f, None),
         ([f, t], true) => (*f, Some(*t)),
-        _ => return Err(format!("expected `measurement[,tags] fields [timestamp]`: {line:?}")),
+        _ => return Err(ParseError::InvalidSyntax { line: trimmed.into() }),
     };
     let (key_parts, _) = split(key, ',', false);
     let mut point = Point::new(unescape(key_parts[0]));
     if point.measurement.is_empty() {
-        return Err("empty measurement".into());
+        return Err(ParseError::EmptyMeasurement);
     }
     for t in &key_parts[1..] {
-        let (k, v) = split_pair(t)?;
-        let v = unescape(v);
-        if v.is_empty() | point.tags.insert(k.clone(), v).is_some() {
-            return Err(format!("empty or duplicate tag {k:?}"));
+        let (tag_key, raw_tag) = split_pair(t)?;
+        let tag_value = unescape(raw_tag);
+        if tag_value.is_empty() {
+            return Err(ParseError::EmptyTag { key: tag_key });
+        }
+        if point.tags.insert(tag_key.clone(), tag_value).is_some() {
+            return Err(ParseError::DuplicateTag { key: tag_key });
         }
     }
     let (field_parts, _) = split(fields, ',', true);
@@ -253,11 +353,16 @@ pub fn parse_line(line: &str) -> std::result::Result<Point, String> {
         let (k, raw) = split_pair(f)?;
         let v = parse_value(raw)?;
         if point.fields.insert(k.clone(), v).is_some() {
-            return Err(format!("duplicate field {k:?}"));
+            return Err(ParseError::DuplicateField { key: k });
         }
     }
     point.timestamp = ts
-        .map(|t| t.parse::<i64>().map_err(|_| format!("invalid timestamp {t:?}")))
+        .map(|t| {
+            t.parse::<i64>().map_err(|source| ParseError::InvalidTimestamp {
+                value: t.into(),
+                source,
+            })
+        })
         .transpose()?;
     Ok(point)
 }
@@ -268,10 +373,10 @@ pub fn parse(input: &str) -> Result<Vec<Point>> {
         .lines()
         .enumerate()
         .filter(|(_, l)| {
-            let l = l.trim_start();
-            !l.is_empty() & !l.starts_with('#')
+            let trimmed = l.trim_start();
+            !trimmed.is_empty() & !trimmed.starts_with('#')
         })
-        .map(|(i, l)| parse_line(l).map_err(|msg| Error::Parse { line: i + 1, msg }))
+        .map(|(i, l)| parse_line(l).map_err(|source| Error::Parse { line: i + 1, source }))
         .collect()
 }
 
@@ -286,14 +391,21 @@ pub fn to_line(p: &Point) -> String {
 pub fn write_line(out: &mut String, p: &Point, ts: Option<i64>) {
     out.push_str(&escape(&p.measurement, MEASUREMENT_SPECIALS));
     for (k, v) in &p.tags {
-        let _ = write!(out, ",{}={}", escape(k, KEY_SPECIALS), escape(v, KEY_SPECIALS));
+        out.push(',');
+        out.push_str(&escape(k, KEY_SPECIALS));
+        out.push('=');
+        out.push_str(&escape(v, KEY_SPECIALS));
     }
     for (i, (k, v)) in p.fields.iter().enumerate() {
         let sep = if i == 0 { ' ' } else { ',' };
-        let _ = write!(out, "{sep}{}={v}", escape(k, KEY_SPECIALS));
+        out.push(sep);
+        out.push_str(&escape(k, KEY_SPECIALS));
+        out.push('=');
+        out.push_str(&v.to_string());
     }
-    if let Some(ts) = ts {
-        let _ = write!(out, " {ts}");
+    if let Some(timestamp) = ts {
+        out.push(' ');
+        out.push_str(&timestamp.to_string());
     }
 }
 
@@ -397,6 +509,52 @@ mod tests {
         assert_eq!(parse_line(&line).unwrap(), p);
         let no_ts = Point::new("m").field("x", FieldValue::Float(1e300));
         assert_eq!(parse_line(&to_line(&no_ts)).unwrap(), no_ts);
+    }
+
+    #[test]
+    fn structural_errors_are_typed() {
+        assert!(matches!(parse_line("m"), Err(ParseError::MissingFields)));
+        assert!(matches!(
+            parse_line("m f=\"open"),
+            Err(ParseError::InvalidSyntax { .. })
+        ));
+        assert!(matches!(parse_line(",t=v f=1"), Err(ParseError::EmptyMeasurement)));
+        assert!(matches!(parse_line("m oops"), Err(ParseError::ExpectedPair { input }) if input == "oops"));
+        assert!(matches!(parse_line("m,t= f=1"), Err(ParseError::EmptyTag { key }) if key == "t"));
+        assert!(matches!(parse_line("m,t=a,t=b f=1"), Err(ParseError::DuplicateTag { key }) if key == "t"));
+        assert!(matches!(parse_line("m f=1,f=2"), Err(ParseError::DuplicateField { key }) if key == "f"));
+        assert!(matches!(parse_value("\"open"), Err(ParseError::InvalidString { .. })));
+        for value in ["NaN", "inf", "-inf", "1e999"] {
+            assert!(matches!(parse_value(value), Err(ParseError::NonFiniteFloat { .. })));
+        }
+    }
+
+    #[test]
+    fn validation_errors_are_typed() {
+        let valid = Point::new("m").field("f", FieldValue::Int(1));
+        let cases = [
+            (
+                Point::new("").field("f", FieldValue::Int(1)),
+                ValidationError::EmptyMeasurement,
+            ),
+            (Point::new("m"), ValidationError::MissingFields),
+            (valid.clone().tag("", "v"), ValidationError::EmptyTagKey),
+            (
+                valid.clone().tag("t", ""),
+                ValidationError::EmptyTagValue { key: "t".into() },
+            ),
+            (
+                valid.clone().field("", FieldValue::Int(1)),
+                ValidationError::EmptyFieldKey,
+            ),
+            (
+                valid.field("n", FieldValue::Float(f64::NAN)),
+                ValidationError::NonFiniteFloat { key: "n".into() },
+            ),
+        ];
+        for (point, expected) in cases {
+            assert_eq!(point.validate(), Err(expected));
+        }
     }
 
     #[test]

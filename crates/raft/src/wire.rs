@@ -305,7 +305,10 @@ mod tests {
             }
             let mut long = p.clone();
             long.push(0);
-            assert_eq!(decode(&long), Err(Error::BadMessage("truncated or trailing bytes")));
+            assert!(matches!(
+                decode(&long),
+                Err(Error::BadMessage("truncated or trailing bytes"))
+            ));
         }
     }
 
@@ -317,25 +320,31 @@ mod tests {
             p[at] = v;
             decode(&p)
         };
-        assert_eq!(with(0, VERSION + 1), Err(Error::BadMessage("unknown version")));
-        assert_eq!(with(0, 1), Err(Error::BadMessage("unknown version")), "the old format");
-        assert_eq!(with(1, 9), Err(Error::BadMessage("unknown message type")));
-        assert_eq!(with(2, 4), Err(Error::BadMessage("unknown flags")));
+        assert!(matches!(
+            with(0, VERSION + 1),
+            Err(Error::BadMessage("unknown version"))
+        ));
+        assert!(
+            matches!(with(0, 1), Err(Error::BadMessage("unknown version"))),
+            "the old format"
+        );
+        assert!(matches!(with(1, 9), Err(Error::BadMessage("unknown message type"))));
+        assert!(matches!(with(2, 4), Err(Error::BadMessage("unknown flags"))));
         // The first entry's kind byte follows the header, the entry count
         // (1 byte) and the entry's index and term.
         let kind = 3 + 12 * 8 + 1 + 16;
         assert_eq!(good[kind], 0);
-        assert_eq!(with(kind, 2), Err(Error::BadMessage("unknown entry kind")));
+        assert!(matches!(with(kind, 2), Err(Error::BadMessage("unknown entry kind"))));
         // The snapshot flag is the last byte of a message without one.
         let last = good.len() - 1;
-        assert_eq!(with(last, 2), Err(Error::BadMessage("unknown snapshot flag")));
+        assert!(matches!(with(last, 2), Err(Error::BadMessage("unknown snapshot flag"))));
         // A snapshot with a voter list that is not one.
         let snap = payload(&samples()[8]);
         let voters_at = snap.len() - b"state".len() - 1 - 3 * 8 - 1;
         assert_eq!(snap[voters_at], 24, "length of the voter list");
         let mut p = snap.clone();
         p[voters_at + 1..voters_at + 9].copy_from_slice(&9u64.to_le_bytes());
-        assert_eq!(decode(&p), Err(Error::BadMessage("snapshot voters")));
+        assert!(matches!(decode(&p), Err(Error::BadMessage("snapshot voters"))));
         // A count that promises more entries than there are bytes.
         let mut p = payload(&Message::request_vote(1, 2, 3, 4, 5));
         p[3 + 12 * 8] = 0x7f;
