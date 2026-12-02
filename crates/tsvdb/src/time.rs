@@ -121,9 +121,9 @@ fn parse_zone(z: &str) -> Option<i64> {
         b'-' => -1,
         _ => return None,
     };
-    let (hour, t) = digits(&z[1..], 2)?;
-    let (minute, t) = digits(t.strip_prefix(':')?, 2)?;
-    if (hour > 23) | (minute > 59) | !t.is_empty() {
+    let (hour, tail) = digits(&z[1..], 2)?;
+    let (minute, remainder) = digits(tail.strip_prefix(':')?, 2)?;
+    if (hour > 23) | (minute > 59) | !remainder.is_empty() {
         return None;
     }
     Some(sign * (hour * 3_600 + minute * 60))

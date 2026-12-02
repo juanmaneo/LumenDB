@@ -371,9 +371,9 @@ impl State {
         let col = dv.u64();
         let ty = FieldType::from_u8(dv.u8());
         match (d.finish("column key").and(dv.finish("column")), ty) {
-            (Ok(()), Some(ty)) => {
+            (Ok(()), Some(field_type)) => {
                 self.cols.entry(sid).or_default().insert(field, col);
-                self.col_types.insert(col, ty);
+                self.col_types.insert(col, field_type);
                 self.next_col = self
                     .next_col
                     .max(col.checked_add(1).ok_or_else(|| corrupt("exhausted column ids"))?);
@@ -761,7 +761,7 @@ impl Db {
     /// large text is parsed in pieces, on several threads.
     pub fn write_lines(&self, text: &str) -> Result<usize> {
         let now = now_ns();
-        let parsed = {
+        let parse_results = {
             let cache = self.fast.read();
             let pieces = fast::segments(text, SEGMENT_BYTES);
             let parse = |piece: &str| {
@@ -773,9 +773,10 @@ impl Db {
                 .into_iter()
                 .collect::<Option<Vec<_>>>()
         };
-        let lines = parsed.iter().flatten().map(|p| p.2).sum::<usize>();
-        if let Some(parsed) = parsed.filter(|_| lines > 0) {
-            let (bodies, staged): (Vec<_>, Vec<_>) = parsed.into_iter().map(|(body, staged, _)| (body, staged)).unzip();
+        let lines = parse_results.iter().flatten().map(|p| p.2).sum::<usize>();
+        if let Some(results) = parse_results.filter(|_| lines > 0) {
+            let (bodies, staged): (Vec<_>, Vec<_>) =
+                results.into_iter().map(|(body, staged, _)| (body, staged)).unzip();
             let record = batch::record(&bodies);
             let mut guard = self.state.lock();
             guard.healthy()?;
@@ -813,9 +814,9 @@ impl Db {
             };
             let slots: Vec<(Box<str>, u64, FieldType)> = names
                 .iter()
-                .filter_map(|name| {
-                    let name: Box<str> = (*name).into();
-                    cols.get(&*name).map(|&col| (name, col, st.col_types[&col]))
+                .filter_map(|field_name| {
+                    let owned_name: Box<str> = (*field_name).into();
+                    cols.get(&*owned_name).map(|&col| (owned_name, col, st.col_types[&col]))
                 })
                 .collect();
             // Strings are not for the fast way; nor is a name that is twice.
@@ -982,12 +983,12 @@ impl Db {
             })
             .collect();
         let in_range = |stats: &ChunkStats| (stats.max_ts >= q.start) & (stats.min_ts < q.end);
-        if let Some(buffered) = target.buffered {
-            let buffered = Chunk::from_columns(buffered.ts, buffered.values);
-            if let Some(stats) = buffered.stats().filter(in_range) {
+        if let Some(buffered_data) = target.buffered {
+            let buffered_chunk = Chunk::from_columns(buffered_data.ts, buffered_data.values);
+            if let Some(stats) = buffered_chunk.stats().filter(in_range) {
                 pieces.push(Piece {
                     stats,
-                    source: Source::Buffered(buffered),
+                    source: Source::Buffered(buffered_chunk),
                 });
             }
         }

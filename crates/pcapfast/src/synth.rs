@@ -39,10 +39,10 @@ pub fn write_pcap_record(
     orig_len: u32,
     data: &[u8],
 ) -> io::Result<()> {
-    let frac = ts_ns % 1_000_000_000;
-    let frac = if nanos { frac } else { frac / 1_000 };
+    let frac_ns = ts_ns % 1_000_000_000;
+    let fraction = if nanos { frac_ns } else { frac_ns / 1_000 };
     w.write_all(&u32b(be, (ts_ns / 1_000_000_000) as u32))?;
-    w.write_all(&u32b(be, frac as u32))?;
+    w.write_all(&u32b(be, fraction as u32))?;
     w.write_all(&u32b(be, data.len() as u32))?;
     w.write_all(&u32b(be, orig_len))?;
     w.write_all(data)
@@ -207,13 +207,13 @@ impl Write for Counting<'_> {
 
 /// Write a deterministic synthetic capture; returns the bytes written.
 pub fn generate(opts: &SynthOptions, w: &mut dyn Write) -> io::Result<u64> {
-    let mut w = Counting { inner: w, n: 0 };
+    let mut counting_writer = Counting { inner: w, n: 0 };
     let be = opts.big_endian;
     match opts.format {
-        Format::Pcap => write_pcap_header(&mut w, be, opts.nanos, 65535, 1)?,
+        Format::Pcap => write_pcap_header(&mut counting_writer, be, opts.nanos, 65535, 1)?,
         Format::PcapNg => {
-            write_ng_shb(&mut w, be)?;
-            write_ng_idb(&mut w, be, 1, 65535, opts.nanos.then_some(9))?;
+            write_ng_shb(&mut counting_writer, be)?;
+            write_ng_idb(&mut counting_writer, be, 1, 65535, opts.nanos.then_some(9))?
         }
     }
     let mut rng = Rng::new(opts.seed);
@@ -227,15 +227,15 @@ pub fn generate(opts: &SynthOptions, w: &mut dyn Write) -> io::Result<u64> {
             (r >> 40).is_multiple_of(50),
         );
         match opts.format {
-            Format::Pcap => write_pcap_record(&mut w, be, opts.nanos, ts, f.len() as u32, &f)?,
+            Format::Pcap => write_pcap_record(&mut counting_writer, be, opts.nanos, ts, f.len() as u32, &f)?,
             Format::PcapNg => {
                 let ticks = if opts.nanos { ts } else { ts / 1_000 };
-                write_ng_epb(&mut w, be, 0, ticks, f.len() as u32, &f)?;
+                write_ng_epb(&mut counting_writer, be, 0, ticks, f.len() as u32, &f)?;
             }
         }
     }
-    w.flush()?;
-    Ok(w.n)
+    counting_writer.flush()?;
+    Ok(counting_writer.n)
 }
 
 #[cfg(test)]

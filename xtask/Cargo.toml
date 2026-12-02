@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "cargo xtask pattern: dev-check (fmt+clippy+test+100% coverage) and kani proofs, used by pre-push and CI"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 thiserror.workspace = true
 anyhow.workspace = true

@@ -290,14 +290,14 @@ fn merge(buf: &[u8], chunks: &[Chunk], threads: usize, bucket_ns: u64) -> Result
         ..ParseStats::default()
     };
     let mut expect = chunks[0].start;
-    for (c, out) in chunks.iter().zip(outs) {
-        if c.start != expect {
+    for (chunk, chunk_out) in chunks.iter().zip(outs) {
+        if chunk.start != expect {
             return Ok(None);
         }
-        let out = out?;
-        expect = out.stop;
-        stats.torn_tail = out.torn;
-        stats.absorb(out.acc);
+        let parsed = chunk_out?;
+        expect = parsed.stop;
+        stats.torn_tail = parsed.torn;
+        stats.absorb(parsed.acc);
     }
     Ok(Some(stats))
 }

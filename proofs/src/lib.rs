@@ -69,35 +69,36 @@ pub fn log_invariants(log: &Log) -> bool {
 /// that is not a valid log), appending `batch` either fails and changes
 /// nothing, or succeeds, keeps the invariants and the entries before the
 /// batch, and contains every batch entry.
-pub fn log_append_is_safe(prefix: &[Term], batch: &[(Index, Term)]) -> bool {
+pub fn log_append_is_safe(prefix: &[Term], batch_pairs: &[(Index, Term)]) -> bool {
     let mut log = Log::new();
     let initial: Vec<LogEntry> = prefix.iter().zip(1..).map(|(&t, i)| entry(i, t)).collect();
     if log.append(&initial).is_err() {
         return true;
     }
     let before = log.clone();
-    let batch: Vec<LogEntry> = batch.iter().map(|&(i, t)| entry(i, t)).collect();
-    match log.append(&batch) {
+    let batch_entries: Vec<LogEntry> = batch_pairs.iter().map(|&(i, t)| entry(i, t)).collect();
+    match log.append(&batch_entries) {
         Err(_) => log == before,
         Ok(()) => {
-            let keep = batch.first().map_or(before.len(), |e| e.index as usize - 1);
+            let keep = batch_entries.first().map_or(before.len(), |e| e.index as usize - 1);
             log_invariants(&log)
                 && log.entries()[..keep] == before.entries()[..keep]
-                && batch.iter().all(|e| log.term_at(e.index) == Some(e.term))
+                && batch_entries.iter().all(|e| log.term_at(e.index) == Some(e.term))
         }
     }
 }
 
 /// Property 4: two vote sets (bitmasks over `n <= 64` voters), each a
 /// majority, share a voter; and `is_majority` agrees with `quorum`.
-pub fn quorums_intersect(n: u32, a: u64, b: u64) -> bool {
-    let n = n.clamp(1, 64);
-    let voters = u64::MAX >> (64 - n);
-    let (a, b) = (a & voters, b & voters);
-    let q = quorum(n as usize);
-    let majority = |s: u64| is_majority(s.count_ones() as usize, n as usize);
-    let consistent = majority(a) == (a.count_ones() as usize >= q);
-    consistent && (!(majority(a) && majority(b)) || a & b != 0)
+pub fn quorums_intersect(voter_count: u32, first_set: u64, second_set: u64) -> bool {
+    let bounded_voter_count = voter_count.clamp(1, 64);
+    let voters = u64::MAX >> (64 - bounded_voter_count);
+    let first_voters = first_set & voters;
+    let second_voters = second_set & voters;
+    let q = quorum(bounded_voter_count as usize);
+    let majority = |set: u64| is_majority(set.count_ones() as usize, bounded_voter_count as usize);
+    let consistent = majority(first_voters) == (first_voters.count_ones() as usize >= q);
+    consistent && (!(majority(first_voters) && majority(second_voters)) || first_voters & second_voters != 0)
 }
 
 /// Property 5: from time `start`, `tick` and `observe(m)` never decrease

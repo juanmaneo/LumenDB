@@ -382,10 +382,10 @@ impl Inner {
             let s = self.state.lock();
             (s.imm.clone(), s.imm_logs.clone(), s.mem_logs.first().copied())
         };
-        let Some(imm) = imm else {
+        let Some(immutable_memtable) = imm else {
             return Ok(());
         };
-        let mut src = imm.entries(&[], None).into_iter().map(Ok);
+        let mut src = immutable_memtable.entries(&[], None).into_iter().map(Ok);
         let mut filter = GcFilter::new(self.smallest_snapshot(), false);
         let files = self.build_tables(&mut src, &mut filter, false)?;
         // `None` keeps the current log number, which only makes recovery replay more WALs; it is never unsafe.
@@ -642,8 +642,8 @@ impl Db {
     fn iter_seq(&self, start: &[u8], end: Option<&[u8]>, seq: u64) -> Visible {
         let (mem, imm, version) = self.inner.parts();
         let mut sources: Vec<Source> = vec![Box::new(mem.entries(start, end).into_iter().map(Ok))];
-        if let Some(imm) = imm {
-            sources.push(Box::new(imm.entries(start, end).into_iter().map(Ok)));
+        if let Some(immutable_memtable) = imm {
+            sources.push(Box::new(immutable_memtable.entries(start, end).into_iter().map(Ok)));
         }
         sources.extend(version.sources(start, end));
         Visible::new(Merge::new(sources), seq)

@@ -70,11 +70,11 @@ impl Column {
             (Column::UInt(c), FieldValue::UInt(x)) => c.push(x),
             (Column::Bool(c), FieldValue::Bool(x)) => c.push(x),
             (Column::Str(c), FieldValue::Str(x)) => c.push(x),
-            (c, v) => {
+            (column, wrong_value) => {
                 return Err(Error::Schema(format!(
                     "{:?} value in a {:?} column",
-                    v.field_type(),
-                    c.field_type()
+                    wrong_value.field_type(),
+                    column.field_type()
                 )))
             }
         }
@@ -264,13 +264,13 @@ impl ChunkStats {
         let numbers = (tag != 0).then(|| {
             let mut next = || d.u64();
             let (sum, min, max) = (next(), next(), next());
-            let (first, last) = (Num::from_parts(tag, next()), Num::from_parts(tag, next()));
-            first.zip(last).map(|(first, last)| Numbers {
+            let (first_num, last_num) = (Num::from_parts(tag, next()), Num::from_parts(tag, next()));
+            first_num.zip(last_num).map(|(first_value, last_value)| Numbers {
                 sum: f64::from_bits(sum),
                 min: f64::from_bits(min),
                 max: f64::from_bits(max),
-                first,
-                last,
+                first: first_value,
+                last: last_value,
             })
         });
         d.finish("chunk statistics")?;
@@ -321,19 +321,19 @@ struct BitWriter {
 impl BitWriter {
     /// Appends the low `n` bits of `v` (`n` is at most 64).
     fn put(&mut self, v: u64, n: u32) {
-        let v = v & u64::MAX.checked_shr(64 - n).unwrap_or(0);
+        let masked_bits = v & u64::MAX.checked_shr(64 - n).unwrap_or(0);
         // The accumulator is never full: `filled` is below 64.
         let room = 64 - self.filled;
         if n < room {
-            self.acc = self.acc.checked_shl(n).unwrap_or(0) | v;
+            self.acc = self.acc.checked_shl(n).unwrap_or(0) | masked_bits;
             self.filled += n;
         } else {
             // `v` fills the accumulator, which goes to the buffer, and what
             // is left of `v` starts the next one.
             let rest = n - room;
-            let word = self.acc.checked_shl(room).unwrap_or(0) | (v >> rest);
+            let word = self.acc.checked_shl(room).unwrap_or(0) | (masked_bits >> rest);
             self.buf.extend_from_slice(&word.to_be_bytes());
-            self.acc = v & (1u64 << rest).wrapping_sub(1);
+            self.acc = masked_bits & (1u64 << rest).wrapping_sub(1);
             self.filled = rest;
         }
     }

@@ -36,17 +36,17 @@ pub(crate) type Cache = HashMap<Box<str>, Fields>;
 /// a plain line (which includes a line that should be left out, and a
 /// payload with one: this is about lines to write).
 fn split(line: &str) -> Option<(&str, &str, Option<&str>)> {
-    let bytes = line.as_bytes();
+    let line_bytes = line.as_bytes();
     let special = |b: &u8| matches!(b, b' ' | b'\\' | b'"' | b'\r');
-    let first = bytes.iter().position(special).filter(|&i| bytes[i] == b' ')?;
-    let rest = &line[first + 1..];
-    let bytes = rest.as_bytes();
-    match bytes.iter().position(special) {
-        None => Some((&line[..first], rest, None)),
-        Some(i) if bytes[i] == b' ' => {
-            let time = &rest[i + 1..];
+    let first = line_bytes.iter().position(special).filter(|&i| line_bytes[i] == b' ')?;
+    let field_text = &line[first + 1..];
+    let field_bytes = field_text.as_bytes();
+    match field_bytes.iter().position(special) {
+        None => Some((&line[..first], field_text, None)),
+        Some(i) if field_bytes[i] == b' ' => {
+            let time = &field_text[i + 1..];
             let plain = time.bytes().all(|b| b.is_ascii_digit() | (b == b'-'));
-            plain.then_some((&line[..first], &rest[..i], Some(time)))
+            plain.then_some((&line[..first], &field_text[..i], Some(time)))
         }
         Some(_) => None,
     }
@@ -226,9 +226,9 @@ pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize
         }
         // The text of a series that is in the cache has no backslash, no
         // quote and no space in it; so there is nothing to look for in it.
-        let (series, rest) = line.split_once(' ')?;
+        let (series, line_tail) = line.split_once(' ')?;
         let Fields(slots) = cache.get(series)?;
-        let (fields, ts) = match rest.split_once(' ') {
+        let (fields, ts) = match line_tail.split_once(' ') {
             Some((fields, time)) if time.bytes().all(|b| b.is_ascii_digit() | (b == b'-')) => {
                 let timestamp = match time.parse::<i64>() {
                     Ok(timestamp) => timestamp,
@@ -237,19 +237,19 @@ pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize
                 (fields, timestamp)
             }
             Some(_) => return None,
-            None => (rest, now),
+            None => (line_tail, now),
         };
-        let mut rest = fields;
+        let mut remaining_fields = fields;
         for (i, (name, col, ty)) in slots.iter().enumerate() {
-            rest = rest.strip_prefix(&**name)?.strip_prefix('=')?;
+            remaining_fields = remaining_fields.strip_prefix(&**name)?.strip_prefix('=')?;
             let column = batch
                 .entry(*col)
                 .or_insert_with(|| ColumnPoints::with_capacity(*ty, per_series + 1));
             // (A value ends at a comma or a space, so the cut is at a character.)
-            rest = &rest[push(column, ts, rest)?..];
-            rest = match (rest.as_bytes().first(), i + 1 == slots.len()) {
-                (Some(b','), false) => &rest[1..],
-                (None, true) => rest,
+            remaining_fields = &remaining_fields[push(column, ts, remaining_fields)?..];
+            remaining_fields = match (remaining_fields.as_bytes().first(), i + 1 == slots.len()) {
+                (Some(b','), false) => &remaining_fields[1..],
+                (None, true) => remaining_fields,
                 _ => return None,
             };
         }

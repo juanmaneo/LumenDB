@@ -70,14 +70,14 @@ pub fn recover(env: &dyn Env, dir: &Path) -> Result<Option<(u64, VersionEdit)>> 
         return Ok(None);
     }
     let current = env.read_all(&dir.join(CURRENT))?;
-    let name = String::from_utf8_lossy(&current);
-    let number = match parse_file_name(name.trim_end()) {
-        Some((FileKind::Manifest, n)) if name.ends_with('\n') => n,
-        _ => return Err(Error::corruption(format!("bad CURRENT contents {name:?}"))),
+    let current_name = String::from_utf8_lossy(&current);
+    let number = match parse_file_name(current_name.trim_end()) {
+        Some((FileKind::Manifest, n)) if current_name.ends_with('\n') => n,
+        _ => return Err(Error::corruption(format!("bad CURRENT contents {current_name:?}"))),
     };
-    let name = file_name(FileKind::Manifest, number);
-    let data = env.read_all(&dir.join(&name))?;
-    let records = log::parse_checked(&data, &name)?;
+    let manifest_name = file_name(FileKind::Manifest, number);
+    let data = env.read_all(&dir.join(&manifest_name))?;
+    let records = log::parse_checked(&data, &manifest_name)?;
     if records.is_empty() {
         return Err(Error::corruption("manifest has no snapshot record"));
     }

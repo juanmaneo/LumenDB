@@ -12,6 +12,9 @@ keywords = ["raft", "consensus", "swim", "gossip", "distributed"]
 categories = ["algorithms", "network-programming", "concurrency"]
 description = "Deterministic Raft consensus core (majority quorum), SWIM gossip membership, Lamport logical clocks"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 parking_lot.workspace = true
 flashkv.workspace = true

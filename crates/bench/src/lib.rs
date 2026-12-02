@@ -226,9 +226,9 @@ impl Args {
         Ok(out)
     }
 
-    fn check(&self, allowed: &[&str]) -> Res<()> {
-        let allowed: Vec<&str> = allowed.iter().chain(&STORAGE_FLAGS).copied().collect();
-        match self.flags.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+    fn check(&self, allowed_flags: &[&str]) -> Res<()> {
+        let accepted_flags: Vec<&str> = allowed_flags.iter().chain(&STORAGE_FLAGS).copied().collect();
+        match self.flags.iter().find(|(k, _)| !accepted_flags.contains(&k.as_str())) {
             Some((k, _)) => Err(Error::UnknownFlag { flag: k.clone() }),
             None => Ok(()),
         }
@@ -466,16 +466,16 @@ fn run_query(a: &Args) -> Res<String> {
     a.check(&QUERY_FLAGS)?;
     let (q, top) = query_args(a)?;
     let db = open_db(db_options(a)?)?;
-    let rows = db.query(&q)?;
-    let rows = match top {
-        Some(n) => query::top_n(rows, n),
-        None => rows,
+    let query_rows = db.query(&q)?;
+    let selected_rows = match top {
+        Some(n) => query::top_n(query_rows, n),
+        None => query_rows,
     };
     let mut out = String::new();
-    for r in &rows {
+    for r in &selected_rows {
         writeln!(out, "{}\t{}\t{}", r.series, r.ts, r.value)?;
     }
-    writeln!(out, "{} rows", rows.len())?;
+    writeln!(out, "{} rows", selected_rows.len())?;
     Ok(out)
 }
 
@@ -510,7 +510,7 @@ fn kv_bench(a: &Args) -> Res<String> {
     let batch = a.num::<u64>("batch", 1_000)?.max(1);
     let kv = flashkv::Db::open(Path::new(a.req("db")?), kv_options(a, Default::default())?)?;
     let key = |i: u64| format!("key{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let t = Instant::now();
+    let write_start = Instant::now();
     let mut i = 0;
     while i < ops {
         let mut b = WriteBatch::new();
@@ -520,17 +520,17 @@ fn kv_bench(a: &Args) -> Res<String> {
         kv.write(&b)?;
         i += batch;
     }
-    let w = secs(t.elapsed());
+    let w = secs(write_start.elapsed());
     kv.flush()?;
-    let t = Instant::now();
+    let read_start = Instant::now();
     let mut found = 0u64;
     for j in 0..ops {
         found += u64::from(kv.get(key(j).as_bytes())?.is_some());
     }
-    let r = secs(t.elapsed());
-    let t = Instant::now();
+    let r = secs(read_start.elapsed());
+    let scan_start = Instant::now();
     let scanned = kv.scan(b"", None)?.len();
-    let s = secs(t.elapsed());
+    let s = secs(scan_start.elapsed());
     let files = kv.num_files();
     kv.close()?;
     Ok(format!(
@@ -961,7 +961,7 @@ fn serve_node(a: &Args, announce: &dyn Fn(String) -> Res<()>) -> Res<String> {
     .map_err(|source| Error::AnnounceNode {
         source: Box::new(source),
     });
-    if announced.is_ok() {
+    if let Ok(()) = &announced {
         server.wait_shutdown();
     }
     // The node first: a request in flight is answered `stopped` at once.
@@ -1074,9 +1074,9 @@ fn client(a: &Args) -> Res<String> {
             (Request::Retain { measurement, keep }, None)
         }
         "query" => {
-            let (query, top) = query_args(a)?;
+            let (query, top_n) = query_args(a)?;
             let consistent = a.num::<u64>("local", 0)? == 0;
-            let top = top.map(|n| n as u64);
+            let top = top_n.map(|n| n as u64);
             (Request::Query { consistent, query, top }, None)
         }
         other => {

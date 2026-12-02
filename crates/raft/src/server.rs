@@ -176,10 +176,10 @@ impl<E: std::error::Error + Send + Sync + 'static> Server<E> {
             opts,
         });
         let thread = {
-            let inner = inner.clone();
+            let worker_inner = inner.clone();
             thread::Builder::new().name("raft-server".into()).spawn(move || {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| inner.run())) {
-                    inner.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| worker_inner.run())) {
+                    worker_inner.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
                 }
             })?
         };

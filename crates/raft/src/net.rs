@@ -204,10 +204,11 @@ impl Transport {
         });
         let (inbox_tx, inbox) = mpsc::channel();
         let acceptor = {
-            let (shared, opts) = (shared.clone(), opts.clone());
-            spawn_worker(shared.clone(), move || {
-                if let Err(source) = accept_loop(listener, &shared, inbox_tx, opts) {
-                    shared.fail(Error::Io {
+            let worker_shared = shared.clone();
+            let worker_opts = opts.clone();
+            spawn_worker(worker_shared.clone(), move || {
+                if let Err(source) = accept_loop(listener, &worker_shared, inbox_tx, worker_opts) {
+                    worker_shared.fail(Error::Io {
                         operation: "accept connection",
                         source,
                     });
@@ -365,15 +366,17 @@ fn accept_loop(
                 stream.set_nodelay(true)?;
                 let id = shared.next_inbound.fetch_add(1, Ordering::Relaxed);
                 shared.inbound.lock().insert(id, stream.try_clone()?);
-                let reader = {
-                    let (shared, inbox, opts) = (shared.clone(), inbox.clone(), opts.clone());
-                    spawn_worker(shared.clone(), move || {
-                        serve_inbound(stream, &inbox, &opts, &shared.counters);
-                        shared.inbound.lock().remove(&id);
+                let reader_result = {
+                    let worker_shared = shared.clone();
+                    let worker_inbox = inbox.clone();
+                    let worker_opts = opts.clone();
+                    spawn_worker(worker_shared.clone(), move || {
+                        serve_inbound(stream, &worker_inbox, &worker_opts, &worker_shared.counters);
+                        worker_shared.inbound.lock().remove(&id);
                     })
                 };
-                match reader {
-                    Ok(reader) => shared.readers.lock().push(reader),
+                match reader_result {
+                    Ok(reader_thread) => shared.readers.lock().push(reader_thread),
                     Err(error) => {
                         shared.inbound.lock().remove(&id);
                         return Err(error);

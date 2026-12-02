@@ -266,14 +266,14 @@ pub struct Scan {
 
 /// Walk block headers, emitting a cut roughly every `chunk` bytes.
 pub fn scan(buf: &[u8], chunk: usize) -> Result<Scan> {
-    let chunk = chunk.max(1);
+    let chunk_size = chunk.max(1);
     let mut st = NgState::default();
     let mut out = Scan {
         cuts: vec![(0, st.clone())],
         ..Scan::default()
     };
     let mut off = 0;
-    let mut next_cut = chunk;
+    let mut next_cut = chunk_size;
     loop {
         match block_at(buf, off, &mut st)? {
             Block::Full { ty, body, next } => {
@@ -284,7 +284,7 @@ pub fn scan(buf: &[u8], chunk: usize) -> Result<Scan> {
                 off = next;
                 if off >= next_cut && off < buf.len() {
                     out.cuts.push((off, st.clone()));
-                    next_cut = off.saturating_add(chunk);
+                    next_cut = off.saturating_add(chunk_size);
                 }
             }
             Block::End => break,

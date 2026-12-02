@@ -12,6 +12,9 @@ keywords = ["raft", "replication", "tsdb", "time-series", "distributed"]
 categories = ["database-implementations", "network-programming"]
 description = "A tsvdb replicated by Raft: writes go through the leader's log, every node applies them to its own database"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 raft.workspace = true
 tsvdb.workspace = true

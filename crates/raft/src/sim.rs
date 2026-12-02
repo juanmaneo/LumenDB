@@ -798,7 +798,7 @@ impl Sim {
             let up = self.replicas[i].node.is_some();
             if up & self.rng.chance(f.crash) {
                 let damaged = (self.replicas.iter().enumerate())
-                    .filter(|(i, r)| r.damaged & voting.contains(&(*i as NodeId + 1)))
+                    .filter(|(replica_index, r)| r.damaged & voting.contains(&(*replica_index as NodeId + 1)))
                     .count();
                 let corrupt = self.rng.chance(f.corrupt) & (damaged < bound);
                 self.crash(i, corrupt)?;

@@ -139,33 +139,37 @@ pub(crate) fn decode(record: &[u8]) -> Result<Batch> {
         let mut body = Batch::default();
         // Every column takes at least 3 bytes, and every point 2: a count that
         // is more than that is not one.
-        let declared = d.varint();
-        let columns = declared.min(d.remaining() as u64 / 3);
-        if columns != declared {
+        let declared_columns = d.varint();
+        let columns = declared_columns.min(d.remaining() as u64 / 3);
+        if columns != declared_columns {
             return Err(bad());
         }
         for _ in 0..columns {
             let id = d.varint();
             let ty = FieldType::from_u8(d.u8()).ok_or_else(bad)?;
-            let declared = d.varint();
-            let n = declared.min(d.remaining() as u64 / 2);
-            if n != declared {
+            let declared_points = d.varint();
+            let point_count_u64 = declared_points.min(d.remaining() as u64 / 2);
+            if point_count_u64 != declared_points {
                 return Err(bad());
             }
-            let n = n as usize;
-            let mut ts = Vec::with_capacity(n);
+            let point_count = point_count_u64 as usize;
+            let mut ts = Vec::with_capacity(point_count);
             let (mut previous, mut step) = (0i64, 0i64);
-            for _ in 0..n {
+            for _ in 0..point_count {
                 step = step.wrapping_add(unzigzag(d.varint()));
                 previous = previous.wrapping_add(step);
                 ts.push(previous);
             }
             let values = match ty {
-                FieldType::Float => Column::Float((0..n).map(|_| f64::from_bits(d.u64())).collect()),
-                FieldType::Int => Column::Int((0..n).map(|_| unzigzag(d.varint())).collect()),
-                FieldType::UInt => Column::UInt((0..n).map(|_| d.varint()).collect()),
-                FieldType::Bool => Column::Bool((0..n).map(|_| d.u8() == 1).collect()),
-                FieldType::Str => Column::Str((0..n).map(|_| String::from_utf8_lossy(d.lp()).into_owned()).collect()),
+                FieldType::Float => Column::Float((0..point_count).map(|_| f64::from_bits(d.u64())).collect()),
+                FieldType::Int => Column::Int((0..point_count).map(|_| unzigzag(d.varint())).collect()),
+                FieldType::UInt => Column::UInt((0..point_count).map(|_| d.varint()).collect()),
+                FieldType::Bool => Column::Bool((0..point_count).map(|_| d.u8() == 1).collect()),
+                FieldType::Str => Column::Str(
+                    (0..point_count)
+                        .map(|_| String::from_utf8_lossy(d.lp()).into_owned())
+                        .collect(),
+                ),
             };
             if body.insert(id, ColumnPoints { ts, values }).is_some() {
                 return Err(bad());

@@ -316,7 +316,10 @@ pub fn encode_token(s: &str) -> String {
         match b.is_ascii_alphanumeric() || b"._-:/,".contains(&b) {
             true => out.push(char::from(b)),
             false => {
-                let _ = write!(out, "%{b:02X}");
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
             }
         }
     }
@@ -356,7 +359,7 @@ fn escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            c => out.push(c),
+            other_char => out.push(other_char),
         }
     }
     out
@@ -463,25 +466,25 @@ fn query_line(consistent: bool, q: &Query, top: Option<u64>) -> String {
         q.end
     );
     if let Some(agg) = q.agg {
-        let _ = write!(s, " agg={}", agg.name());
+        s.push_str(&format!(" agg={}", agg.name()));
     }
     if let Some(every) = q.every {
-        let _ = write!(s, " every={every}");
+        s.push_str(&format!(" every={every}"));
     }
     if q.align != Align::Calendar {
-        let _ = write!(s, " align={}", q.align.name());
+        s.push_str(&format!(" align={}", q.align.name()));
     }
     if let Some(fill) = q.fill {
-        let _ = write!(s, " fill={}", fill.name());
+        s.push_str(&format!(" fill={}", fill.name()));
     }
     if q.latest {
         s.push_str(" latest=1");
     }
     if let Some(n) = top {
-        let _ = write!(s, " top={n}");
+        s.push_str(&format!(" top={n}"));
     }
     for (k, v) in &q.filters {
-        let _ = write!(s, " where={}={}", encode_token(k), encode_token(v));
+        s.push_str(&format!(" where={}={}", encode_token(k), encode_token(v)));
     }
     s
 }
@@ -493,8 +496,8 @@ pub fn read_request(r: &mut dyn BufRead) -> io::Result<Option<Request>> {
     let Some(line) = read_line(r, MAX_HEADER)? else {
         return Ok(None);
     };
-    if let Some(len) = line.strip_prefix("WRITE ") {
-        let len = uint(len).map_err(invalid)?;
+    if let Some(length_text) = line.strip_prefix("WRITE ") {
+        let len = uint(length_text).map_err(invalid)?;
         if len > MAX_BODY {
             return Err(invalid(ParseError::WriteTooLarge));
         }
@@ -605,10 +608,10 @@ pub fn read_reply(r: &mut dyn BufRead) -> io::Result<Reply> {
     match verb {
         "OK" => Ok(Reply::Ok(rest.to_string())),
         "ERR" => {
-            let (code, text) = rest
+            let (code_text, text) = rest
                 .split_once(' ')
                 .ok_or_else(|| invalid(ParseError::MissingErrorText))?;
-            let code = Code::parse(code).ok_or_else(|| invalid(ParseError::ErrorCode))?;
+            let code = Code::parse(code_text).ok_or_else(|| invalid(ParseError::ErrorCode))?;
             Ok(Reply::Err {
                 code,
                 text: text.to_string(),
@@ -683,21 +686,21 @@ fn run_query(
     top: Option<u64>,
     timeout: Duration,
 ) -> crate::Result<Reply> {
-    let rows = if consistent {
+    let query_rows = if consistent {
         db.query_consistent(query, timeout)
     } else {
         db.query(query)
     }?;
-    let rows = match top {
-        Some(n) => tsvdb::query::top_n(rows, usize::try_from(n).unwrap_or(usize::MAX)),
-        None => rows,
+    let selected_rows = match top {
+        Some(n) => tsvdb::query::top_n(query_rows, usize::try_from(n).unwrap_or(usize::MAX)),
+        None => query_rows,
     };
-    let rows = rows.iter().map(|r| ResultRow {
+    let result_rows = selected_rows.iter().map(|r| ResultRow {
         series: r.series.to_string(),
         ts: r.ts,
         value: r.value.to_string(),
     });
-    Ok(Reply::Rows(rows.collect()))
+    Ok(Reply::Rows(result_rows.collect()))
 }
 
 fn change_membership(db: &ReplicatedDb, change: Change, id: NodeId) -> crate::Result<String> {
@@ -814,8 +817,10 @@ impl ClientServer {
     /// accepting or serving connections failed unexpectedly. Call `stop` to
     /// receive any failure.
     pub fn wait_shutdown(&self) {
-        let mut down = self.shared.down.lock();
-        self.shared.down_changed.wait_while(&mut down, |down| !*down);
+        let mut down_guard = self.shared.down.lock();
+        self.shared
+            .down_changed
+            .wait_while(&mut down_guard, |is_down| !*is_down);
     }
 
     /// Stops listening, closes every connection and waits for the threads.
@@ -950,11 +955,13 @@ fn serve_connection(
     let authenticated = match secret {
         None => AuthStream::plain(stream),
         // (a timeout of zero would mean no timeout at all)
-        Some(secret) => match AuthStream::accept(stream, secret, PURPOSE, timeout.max(Duration::from_millis(1))) {
-            Ok(accepted) => accepted,
-            Err(error) if authentication_rejected(&error) => return Ok(()),
-            Err(error) => return connection_result(Err(error)),
-        },
+        Some(auth_secret) => {
+            match AuthStream::accept(stream, auth_secret, PURPOSE, timeout.max(Duration::from_millis(1))) {
+                Ok(accepted) => accepted,
+                Err(error) if authentication_rejected(&error) => return Ok(()),
+                Err(error) => return connection_result(Err(error)),
+            }
+        }
     };
     let mut conn = BufReader::new(authenticated);
     loop {
@@ -1039,7 +1046,7 @@ impl Client {
         stream.set_write_timeout(Some(timeout))?;
         let authenticated = match secret {
             None => AuthStream::plain(stream),
-            Some(secret) => AuthStream::connect(stream, secret, PURPOSE)?,
+            Some(auth_secret) => AuthStream::connect(stream, auth_secret, PURPOSE)?,
         };
         Ok(Client {
             stream: BufReader::new(authenticated),

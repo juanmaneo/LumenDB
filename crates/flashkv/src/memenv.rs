@@ -284,10 +284,10 @@ impl Env for MemEnv {
         let mut fs = self.0.lock();
         fs.tick()?;
         fs.dir(dir)?;
-        let fs = &mut *fs;
-        fs.durable.retain(|p, _| parent(p) != dir);
-        for (p, inode) in fs.live.iter().filter(|(p, _)| parent(p) == dir) {
-            fs.durable.insert(p.clone(), inode.clone());
+        let filesystem = &mut *fs;
+        filesystem.durable.retain(|p, _| parent(p) != dir);
+        for (p, inode) in filesystem.live.iter().filter(|(p, _)| parent(p) == dir) {
+            filesystem.durable.insert(p.clone(), inode.clone());
         }
         Ok(())
     }

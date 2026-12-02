@@ -83,8 +83,8 @@ impl Clmul for Pclmulqdq {
     fn mul32(self, a: u32, b: u32) -> u64 {
         // SAFETY: as in `fold`.
         unsafe {
-            let (a, b) = (_mm_cvtsi32_si128(a as i32), _mm_cvtsi32_si128(b as i32));
-            _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0x00>(a, b)) as u64
+            let (a_vector, b_vector) = (_mm_cvtsi32_si128(a as i32), _mm_cvtsi32_si128(b as i32));
+            _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0x00>(a_vector, b_vector)) as u64
         }
     }
 }

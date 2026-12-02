@@ -177,12 +177,12 @@ fn decode_snapshot(buf: &[u8], index: Index, term: Term) -> Option<Snapshot> {
     }
     let mut d = Decoder::new(p);
     let (i, t) = (d.u64(), d.u64());
-    let voters = d.lp();
+    let voter_bytes = d.lp();
     let rest = d.remaining();
     let data = d.bytes(rest);
-    let voters = match voters.is_empty() {
+    let voters = match voter_bytes.is_empty() {
         true => Some(Vec::new()),
-        false => decode_voters(voters),
+        false => decode_voters(voter_bytes),
     };
     if ((i, t) != (index, term)) | d.finish("snapshot").is_err() {
         return None;
@@ -289,11 +289,11 @@ fn encode_batch(entries: &[LogEntry]) -> Vec<u8> {
 
 fn decode_batch(p: &[u8]) -> Result<Vec<LogEntry>> {
     let mut d = Decoder::new(p);
-    let n = d.varint();
+    let declared_count = d.varint();
     // Every entry takes at least 18 bytes: a corrupt count cannot spin.
-    let n = n.min(d.remaining() as u64);
+    let count = declared_count.min(d.remaining() as u64);
     let mut out = Vec::new();
-    for _ in 0..n {
+    for _ in 0..count {
         let index = d.u64();
         let term = d.u64();
         let kind = match d.u8() {

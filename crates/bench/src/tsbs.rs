@@ -311,9 +311,9 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         return combine_results(Err(error), db.close().map_err(Into::into));
     }
     let write = t.elapsed();
-    let t = Instant::now();
+    let flush_start = Instant::now();
     db.flush()?;
-    let flush = t.elapsed();
+    let flush = flush_start.elapsed();
     let (rows, values) = (w.rows(), w.rows() * FIELDS.len() as u64);
     let total = secs(write + flush);
     let stats = db.stats();

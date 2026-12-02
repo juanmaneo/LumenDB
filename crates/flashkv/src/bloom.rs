@@ -21,13 +21,13 @@ pub fn build(hashes: &[u64], bits_per_key: usize) -> Vec<u8> {
     let k = ((bits_per_key as f64 * 0.69) as u8).clamp(1, 30);
     let bits = (hashes.len() * bits_per_key).max(64);
     let bytes = bits.div_ceil(8);
-    let bits = (bytes * 8) as u64;
+    let bit_count = (bytes * 8) as u64;
     let mut out = vec![0u8; bytes + 1];
     for &h in hashes {
         let delta = h.rotate_right(17) | 1;
         let mut x = h;
         for _ in 0..k {
-            let bit = x % bits;
+            let bit = x % bit_count;
             out[(bit / 8) as usize] |= 1 << (bit % 8);
             x = x.wrapping_add(delta);
         }

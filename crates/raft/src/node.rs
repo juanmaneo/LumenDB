@@ -623,8 +623,8 @@ impl Node {
         if voters.len() == 1 {
             return Err(Error::BadConfig("cannot remove the last voter"));
         }
-        let voters: Vec<NodeId> = voters.iter().copied().filter(|&v| v != id).collect();
-        self.append_config(&mut s, &voters)
+        let remaining_voters: Vec<NodeId> = voters.iter().copied().filter(|&v| v != id).collect();
+        self.append_config(&mut s, &remaining_voters)
     }
 
     /// The leader may start a membership change: it has committed an entry of

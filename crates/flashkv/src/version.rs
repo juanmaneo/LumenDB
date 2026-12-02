@@ -65,9 +65,9 @@ impl VersionEdit {
             (TAG_NEXT_FILE, self.next_file),
             (TAG_LAST_SEQ, self.last_seq),
         ] {
-            if let Some(v) = v {
+            if let Some(value) = v {
                 put_uvarint64(&mut out, tag);
-                put_uvarint64(&mut out, v);
+                put_uvarint64(&mut out, value);
             }
         }
         for &(level, number) in &self.deleted {
@@ -115,7 +115,11 @@ impl VersionEdit {
             }
         }
         d.finish("version edit")?;
-        let bad_level = e.deleted.iter().map(|d| d.0).chain(e.added.iter().map(|a| a.0));
+        let bad_level = e
+            .deleted
+            .iter()
+            .map(|deleted| deleted.0)
+            .chain(e.added.iter().map(|added| added.0));
         if bad_level.max().is_some_and(|l| l >= NUM_LEVELS) {
             return Err(Error::corruption("version edit level out of range"));
         }

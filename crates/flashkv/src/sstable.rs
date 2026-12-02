@@ -138,11 +138,11 @@ impl TableBuilder {
     }
 
     fn write_raw(&mut self, payload: Vec<u8>, compress: bool) -> Result<(u64, u64)> {
-        let (payload, ty) = match compress.then(|| lz::compress(&payload)) {
+        let (encoded_payload, ty) = match compress.then(|| lz::compress(&payload)) {
             Some(c) if c.len() < payload.len() - payload.len() / 8 => (c, LZ),
             _ => (payload, RAW),
         };
-        let data = seal(payload, ty);
+        let data = seal(encoded_payload, ty);
         self.file.append(&data)?;
         let at = self.offset;
         self.offset += data.len() as u64;
@@ -261,24 +261,24 @@ impl Table {
         }
         let raw_index = read_block(file.as_ref(), index_off, index_len)?;
         let filter = read_block(file.as_ref(), filter_off, filter_len)?;
-        let mut d = Decoder::new(&raw_index);
-        let count = d.varint();
+        let mut index_decoder = Decoder::new(&raw_index);
+        let count = index_decoder.varint();
         let mut index = Vec::with_capacity(count.min(1 << 20) as usize);
         for _ in 0..count {
-            let last_key = d.lp().to_vec();
-            let (last_seq, offset, size) = (d.varint(), d.varint(), d.varint());
+            let last_key = index_decoder.lp().to_vec();
+            let (last_seq, offset, size) = (index_decoder.varint(), index_decoder.varint(), index_decoder.varint());
             index.push(IndexEntry {
                 last_key,
                 last_seq,
                 offset,
                 size,
             });
-            if d.is_done() {
+            if index_decoder.is_done() {
                 break;
             }
         }
-        d.finish("table index")?;
-        if index.len() as u64 != count || !d.is_done() {
+        index_decoder.finish("table index")?;
+        if index.len() as u64 != count || !index_decoder.is_done() {
             return Err(Error::corruption("table index count mismatch"));
         }
         Ok(Table {

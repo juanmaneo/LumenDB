@@ -127,7 +127,7 @@ pub fn decode(payload: &[u8]) -> Result<Message> {
     let count = d.varint().min(d.remaining() as u64);
     let mut entries = Vec::new();
     for _ in 0..count {
-        let (index, term) = (d.u64(), d.u64());
+        let (index, entry_term) = (d.u64(), d.u64());
         let kind = match d.u8() {
             0 => EntryKind::Normal,
             1 => EntryKind::Config,
@@ -135,7 +135,7 @@ pub fn decode(payload: &[u8]) -> Result<Message> {
         };
         entries.push(LogEntry {
             index,
-            term,
+            term: entry_term,
             kind,
             data: d.lp().to_vec(),
         });
@@ -143,17 +143,17 @@ pub fn decode(payload: &[u8]) -> Result<Message> {
     let snapshot = match d.u8() {
         0 => None,
         1 => {
-            let (index, term) = (d.u64(), d.u64());
-            let voters = d.lp();
-            let voters = match voters.is_empty() {
+            let (index, snapshot_term) = (d.u64(), d.u64());
+            let voter_bytes = d.lp();
+            let snapshot_voters = match voter_bytes.is_empty() {
                 true => Vec::new(),
-                false => decode_voters(voters).ok_or(bad("snapshot voters"))?,
+                false => decode_voters(voter_bytes).ok_or(bad("snapshot voters"))?,
             };
             let data = d.lp().to_vec();
             Some(Arc::new(Snapshot {
                 index,
-                term,
-                voters,
+                term: snapshot_term,
+                voters: snapshot_voters,
                 data,
             }))
         }

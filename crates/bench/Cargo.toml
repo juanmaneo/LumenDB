@@ -12,6 +12,9 @@ keywords = ["pcap", "tsdb", "benchmark", "raft", "database"]
 categories = ["command-line-utilities", "database-implementations"]
 description = "CLI: generate pcaps, ingest pcap into tsvdb, run queries and KV benchmarks"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 # (the command keeps its short name)
 [[bin]]
 name = "bench"

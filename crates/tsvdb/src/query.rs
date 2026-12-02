@@ -339,14 +339,14 @@ impl Geometry {
 
     /// The number of the window that `ts` is in.
     pub(crate) fn window(&self, ts: i64) -> i128 {
-        let since = i128::from(ts) - self.origin;
+        let offset = i128::from(ts) - self.origin;
         // A division of 128 bits is slow, and this is done once per chunk.
-        match (u64::try_from(self.width), u64::try_from(since)) {
-            (Ok(width), Ok(since)) => i128::from(since / width),
-            (Ok(width), Err(_)) => since.div_euclid(i128::from(width)),
+        match (u64::try_from(self.width), u64::try_from(offset)) {
+            (Ok(width), Ok(offset_u64)) => i128::from(offset_u64 / width),
+            (Ok(width), Err(_)) => offset.div_euclid(i128::from(width)),
             // A window of 2^64 or more holds all the timestamps that are
             // not before the origin, and those before it are in the one before.
-            (Err(_), _) => since >> 127,
+            (Err(_), _) => offset >> 127,
         }
     }
 
