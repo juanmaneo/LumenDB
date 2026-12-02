@@ -274,7 +274,7 @@ impl ChunkStats {
             })
         });
         d.finish("chunk statistics")?;
-        if !d.is_done() | (count == 0) {
+        if !d.is_done() | (count == 0) | (min_ts > max_ts) {
             return Err(Error::Corrupt("chunk statistics".into()));
         }
         match numbers {

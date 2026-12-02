@@ -135,12 +135,13 @@ impl Acc {
         }
     }
 
-    /// Folds in the values of a run of points, in time order.
+    /// Folds in the values of a run of points, in time order. The count may
+    /// already hold a count read from the statistics of a chunk, so it is
+    /// checked too.
     fn add_run(&mut self, agg: Agg, run: Slice) -> Result<()> {
-        let count = u64::try_from(run.len()).map_err(|_| Error::Corrupt("aggregate count overflow".into()))?;
         self.count = self
             .count
-            .checked_add(count)
+            .checked_add(run.len() as u64)
             .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
         match agg {
             Agg::Count => {}
@@ -260,22 +261,16 @@ impl Aggregator {
 
     /// Adds a numeric chunk wholly inside the query and one window. `false`
     /// means its points must be read instead; no accumulator has changed.
-    pub(crate) fn push_stats(&mut self, s: &ChunkStats) -> Result<bool> {
-        let Some(numbers) = s.numbers else {
-            return Ok(false);
-        };
+    pub(crate) fn push_stats(&mut self, s: &ChunkStats, numbers: &Numbers) -> Result<bool> {
         let w = self.geometry.window(s.min_ts);
         if (s.min_ts < self.start) | (s.max_ts >= self.end) | (w != self.geometry.window(s.max_ts)) {
             return Ok(false);
-        }
-        if (s.count == 0) | (s.min_ts > s.max_ts) {
-            return Err(Error::Corrupt("empty or reversed aggregate statistics".into()));
         }
         let agg = self.agg;
         self.add_window(
             w,
             || (numbers.first.value(), numbers.last.value()),
-            |acc| acc.add_stats(agg, s.count, &numbers),
+            |acc| acc.add_stats(agg, s.count, numbers),
         )?;
         Ok(true)
     }

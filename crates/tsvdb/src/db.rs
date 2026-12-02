@@ -32,7 +32,7 @@
 
 use crate::agg::{self, Aggregator};
 use crate::batch::{self, Batch, ColumnPoints};
-use crate::chunk::{normalize, Chunk, ChunkStats};
+use crate::chunk::{normalize, Chunk, ChunkStats, Numbers};
 use crate::error::{BackgroundError, Error, Result};
 use crate::fast;
 use crate::lineproto::{self, FieldType, FieldValue, Point};
@@ -1045,22 +1045,25 @@ impl Db {
             return self.newest(snapshot, target, q);
         }
         let col = target.col;
-        let mut pieces = self.pieces(target, q);
+        let pieces = self.pieces(target, q);
         // Chunks come in the order they were written, which is time order
         // when the points were written in time order.
         let in_order = pieces.windows(2).all(|w| w[0].stats.max_ts < w[1].stats.min_ts);
         let disjoint = in_order || agg::disjoint(pieces.iter().map(|p| (p.stats.min_ts, p.stats.max_ts)));
-        let numeric = pieces.iter().all(|p| p.stats.numbers.is_some());
-        if let Some(agg) = q.agg.filter(|_| disjoint & numeric) {
-            pieces.sort_by_key(|p| p.stats.min_ts);
-            let mut aggregator = Aggregator::new(q, agg);
-            for piece in pieces {
-                if aggregator.push_stats(&piece.stats)? {
-                    continue;
+        if let Some(agg) = q.agg.filter(|_| disjoint) {
+            let numbers: Option<Vec<Numbers>> = pieces.iter().map(|p| p.stats.numbers).collect();
+            if let Some(numbers) = numbers {
+                let mut ordered: Vec<(Piece, Numbers)> = pieces.into_iter().zip(numbers).collect();
+                ordered.sort_by_key(|(p, _)| p.stats.min_ts);
+                let mut aggregator = Aggregator::new(q, agg);
+                for (piece, n) in ordered {
+                    if aggregator.push_stats(&piece.stats, &n)? {
+                        continue;
+                    }
+                    aggregator.push(&self.load(snapshot, col, piece)?)?;
                 }
-                aggregator.push(&self.load(snapshot, col, piece)?)?;
+                return query::fill_windows(aggregator.finish(), q, budget);
             }
-            return query::fill_windows(aggregator.finish(), q, budget);
         }
         // The pieces are in the order they were written, which decides who
         // wins a timestamp.
