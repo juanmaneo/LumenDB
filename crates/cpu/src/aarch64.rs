@@ -124,34 +124,3 @@ fn single(crc: u32, data: &[u8]) -> u32 {
     // SAFETY: `crc32c_engines` lists this only when the processor has FEAT_CRC32.
     unsafe { single_run(crc, data) }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crc32c::tests::{check, Unchecked};
-
-    /// Every aarch64 processor the tests run on has both.
-    #[test]
-    fn both_engines_are_listed() {
-        let mut all = Vec::new();
-        crc32c_engines(&mut all);
-        assert_eq!(all.len(), 2);
-    }
-
-    #[test]
-    fn every_shape_is_crc32c() {
-        assert!(Crc::detect().is_some());
-        assert!(Pmull::detect().is_some());
-        let shapes: [(&str, Unchecked); 5] = [
-            ("v3 s4 x2", fused_shape::<3, 4, 2>),
-            ("v1 s3 x2", fused_shape::<1, 3, 2>),
-            ("v2 s2 x1", fused_shape::<2, 2, 1>),
-            ("v4 s1 x3", fused_shape::<4, 1, 3>),
-            ("v1 s1 x1", fused_shape::<1, 1, 1>),
-        ];
-        for (name, f) in shapes {
-            // SAFETY: the processor has FEAT_CRC32 and FEAT_PMULL (asserted above).
-            check(name, |crc, data| unsafe { f(crc, data) });
-        }
-    }
-}

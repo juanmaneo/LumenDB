@@ -27,12 +27,7 @@
 //! of instruction means a trait here, an implementation in each architecture
 //! module that has one, and a portable fallback.
 
-// Without an architecture module (kani, or another processor), the generic
-// algorithms have no caller.
-#![cfg_attr(
-    any(kani, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
-    allow(dead_code)
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod crc32c;
 pub mod portable;

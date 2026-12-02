@@ -3,7 +3,7 @@
 
 use crate::crc32c::POLY;
 
-const fn make_tables() -> [[u32; 256]; 8] {
+static TABLES: [[u32; 256]; 8] = {
     let mut t = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
@@ -18,18 +18,16 @@ const fn make_tables() -> [[u32; 256]; 8] {
     }
     let mut s = 1;
     while s < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[s - 1][i];
-            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
-            i += 1;
+        let mut byte = 0;
+        while byte < 256 {
+            let prev = t[s - 1][byte];
+            t[s][byte] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            byte += 1;
         }
         s += 1;
     }
     t
-}
-
-static TABLES: [[u32; 256]; 8] = make_tables();
+};
 
 /// CRC32C of `data`, continuing the finalized CRC `init`, by slicing-by-8
 /// over tables computed at compile time: 8 bytes a step, several hundred
@@ -53,16 +51,4 @@ pub fn crc32c(init: u32, data: &[u8]) -> u32 {
         crc = (crc >> 8) ^ t[0][((crc ^ b as u32) & 0xff) as usize];
     }
     !crc
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_match_runtime_construction() {
-        // `make_tables` is const-evaluated for TABLES; run it once at runtime
-        // to check the const path and the runtime path agree.
-        assert_eq!(make_tables(), TABLES);
-    }
 }
