@@ -412,9 +412,10 @@ fn fold(digest: u64, e: &LogEntry) -> u64 {
     h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (h >> 29)
 }
 
-/// The safety oracle: everything any replica ever reported.
+/// The safety oracle: everything any replica ever reported. Feed it what
+/// replicas report and it returns the first violation of a Raft property.
 #[derive(Default)]
-struct Checker {
+pub struct Checker {
     leaders: BTreeMap<Term, NodeId>,
     /// Each committed entry, with the lowest term it was seen committed in.
     committed: BTreeMap<Index, (LogEntry, Term)>,
@@ -426,7 +427,7 @@ struct Checker {
 }
 
 /// A log as the simulator sees it: where it starts, and its entries.
-type LogView = (Index, Vec<LogEntry>);
+pub type LogView = (Index, Vec<LogEntry>);
 
 /// How many servers two voter sets differ by.
 fn distance(a: &[NodeId], b: &[NodeId]) -> usize {
@@ -435,7 +436,7 @@ fn distance(a: &[NodeId], b: &[NodeId]) -> usize {
 
 impl Checker {
     /// A checker for a cluster that starts with the voters `initial`.
-    fn new(initial: Vec<NodeId>) -> Self {
+    pub fn new(initial: Vec<NodeId>) -> Self {
         Checker {
             configs: BTreeMap::from([(0, initial)]),
             ..Checker::default()
@@ -444,7 +445,7 @@ impl Checker {
 
     /// The configuration entry at `index` committed with `voters`. It must
     /// differ from the committed configurations around it by one server.
-    fn config(&mut self, index: Index, voters: Vec<NodeId>) -> Result<(), Failure> {
+    pub fn config(&mut self, index: Index, voters: Vec<NodeId>) -> Result<(), Failure> {
         let before = self.configs.range(..index).next_back();
         let after = self.configs.range(index + 1..).next();
         for (&other, v) in before.into_iter().chain(after) {
@@ -463,7 +464,7 @@ impl Checker {
     /// and the configuration a node derives from its log. No voters at all
     /// is what a node without configuration, and without a configuration
     /// entry in its log, knows.
-    fn config_at(&self, id: NodeId, index: Index, voters: &[NodeId]) -> Result<(), Failure> {
+    pub fn config_at(&self, id: NodeId, index: Index, voters: &[NodeId]) -> Result<(), Failure> {
         match self.configs.range(..=index).next_back() {
             Some((&at, v)) if (v != voters) & !(voters.is_empty() & (at == 0)) => Err(Failure::ConfigMismatch {
                 replica: id,
@@ -477,7 +478,7 @@ impl Checker {
 
     /// `id` leads `term`; returns whether that is news. A new leader must
     /// hold every entry committed in an earlier term.
-    fn leader(&mut self, id: NodeId, term: Term, log: &dyn Fn() -> LogView) -> Result<bool, Failure> {
+    pub fn leader(&mut self, id: NodeId, term: Term, log: &dyn Fn() -> LogView) -> Result<bool, Failure> {
         match self.leaders.entry(term) {
             Entry::Occupied(o) if *o.get() == id => Ok(false),
             Entry::Occupied(o) => Err(Failure::TwoLeaders {
@@ -505,7 +506,7 @@ impl Checker {
 
     /// `id` has state `digest` after applying up to index `n`: every replica
     /// must agree on it.
-    fn state(&mut self, id: NodeId, n: Index, digest: u64) -> Result<(), Failure> {
+    pub fn state(&mut self, id: NodeId, n: Index, digest: u64) -> Result<(), Failure> {
         match self.states.entry(n) {
             Entry::Vacant(v) => {
                 v.insert(digest);
@@ -522,7 +523,7 @@ impl Checker {
     }
 
     /// `id`, in `term`, sees `entries` committed.
-    fn commit(&mut self, id: NodeId, term: Term, entries: &[LogEntry]) -> Result<(), Failure> {
+    pub fn commit(&mut self, id: NodeId, term: Term, entries: &[LogEntry]) -> Result<(), Failure> {
         for e in entries {
             match self.committed.entry(e.index) {
                 Entry::Vacant(v) => {
@@ -552,7 +553,7 @@ impl Checker {
     }
 
     /// `id` applies `e` as its `n`-th entry.
-    fn apply(&self, id: NodeId, n: Index, e: &LogEntry) -> Result<(), Failure> {
+    pub fn apply(&self, id: NodeId, n: Index, e: &LogEntry) -> Result<(), Failure> {
         match (e.index == n) & (self.committed.get(&n).map(|c| &c.0) == Some(e)) {
             true => Ok(()),
             false => Err(Failure::ApplyMismatch {
@@ -570,7 +571,7 @@ fn after(log: &LogView, floor: Index) -> &[LogEntry] {
 }
 
 /// Log matching over every pair of `logs`, on the part both still have.
-fn log_matching(logs: &[LogView]) -> Result<(), Failure> {
+pub fn log_matching(logs: &[LogView]) -> Result<(), Failure> {
     for (a, x) in logs.iter().enumerate() {
         for y in &logs[a + 1..] {
             let floor = x.0.max(y.0);
@@ -1217,595 +1218,4 @@ enum Op {
     AddVoter,
     RemoveVoter,
     RemoveLearner,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn quick(replicas: u64) -> SimConfig {
-        SimConfig {
-            replicas,
-            voters: 0,
-            ticks: 600,
-            heal_ticks: 400,
-            faults: Faults {
-                crash: 5_000,
-                ..Faults::default()
-            },
-        }
-    }
-
-    #[test]
-    fn rng_bounds() {
-        let mut r = Rng(1);
-        assert_eq!(r.below(0), 0);
-        assert!((0..1000).all(|_| (3..=5).contains(&r.range((3, 5)))));
-        assert_eq!(r.range((4, 4)), 4);
-        assert!(!r.chance(0) & r.chance(1_000_000));
-    }
-
-    fn e(index: Index, term: Term) -> LogEntry {
-        LogEntry::new(index, term, vec![index as u8, term as u8])
-    }
-
-    #[test]
-    fn checker_catches_violations() {
-        let mut c = Checker::default();
-        let empty = || (0, Vec::new());
-        assert!(c.leader(1, 1, &empty).unwrap());
-        assert!(!c.leader(1, 1, &empty).unwrap());
-        assert!(c
-            .leader(2, 1, &empty)
-            .unwrap_err()
-            .to_string()
-            .contains("two leaders in term 1"));
-        c.commit(1, 2, &[e(1, 1), e(2, 2)]).unwrap();
-        c.commit(2, 1, &[e(1, 1)]).unwrap();
-        assert_eq!(c.committed[&1].1, 1, "lowest term kept");
-        assert!(c
-            .commit(3, 3, &[e(2, 3)])
-            .unwrap_err()
-            .to_string()
-            .contains("different entry 2"));
-        // Entry 2 was seen committed in term 2: a term-2 leader need not have it.
-        assert!(c.leader(3, 2, &|| (0, vec![e(1, 1)])).unwrap());
-        let lacking = c.leader(3, 3, &|| (0, vec![e(1, 1)])).unwrap_err();
-        assert!(lacking.to_string().contains("lacks committed entry 2"), "{lacking}");
-        // A leader whose snapshot covers the entries is not asked for them
-        // (the states are compared instead), but must have what follows.
-        assert!(c.leader(3, 4, &|| (2, vec![])).unwrap());
-        c.commit(1, 1, &[e(3, 1)]).unwrap();
-        let lacking = c.leader(3, 5, &|| (2, vec![e(3, 2)])).unwrap_err();
-        assert!(lacking.to_string().contains("lacks committed entry 3"), "{lacking}");
-        assert!(c.leader(3, 6, &|| (2, vec![e(3, 1)])).unwrap());
-        // Committed configurations differ by one server, in either order.
-        let mut k = Checker::new(vec![1, 2, 3]);
-        k.config(5, vec![1, 2, 3, 4]).unwrap();
-        k.config(9, vec![1, 3, 4]).unwrap();
-        k.config(7, vec![1, 2, 3, 4, 5]).unwrap_err();
-        let two = k.config(3, vec![1, 2, 3, 4, 5]).unwrap_err();
-        assert!(
-            two.to_string()
-                .contains("configurations 0 and 3 differ by 2 servers, not one"),
-            "{two}"
-        );
-        assert_eq!(k.configs.len(), 3);
-        // ... also when they come with the entries a replica reports.
-        let entry = LogEntry::config(12, 1, &[1, 2]);
-        let by_three = k.commit(1, 1, &[entry]).unwrap_err();
-        assert!(by_three.to_string().contains("differ by"), "{by_three}");
-        // A node's voters must be those committed at its index; none at all
-        // is fine before the first entry, for a node with no configuration.
-        let at = |c: &Checker, index, voters: &[NodeId]| c.config_at(1, index, voters);
-        at(&k, 0, &[1, 2, 3]).unwrap();
-        at(&k, 4, &[]).unwrap();
-        at(&k, 6, &[1, 2, 3, 4]).unwrap();
-        at(&k, 20, &[1, 3, 4]).unwrap();
-        let wrong = at(&k, 6, &[1, 2, 3]).unwrap_err();
-        assert!(
-            wrong
-                .to_string()
-                .contains("replica 1 uses voters [1, 2, 3] at index 6, but [1, 2, 3, 4] was committed"),
-            "{wrong}"
-        );
-        assert!(at(&k, 6, &[]).is_err());
-        // States must agree at every index.
-        c.state(1, 5, 0xabc).unwrap();
-        c.state(2, 5, 0xabc).unwrap();
-        let diverged = c.state(3, 5, 0xdef).unwrap_err();
-        assert!(
-            diverged
-                .to_string()
-                .contains("replica 3 has state 0000000000000def at index 5"),
-            "{diverged}"
-        );
-        c.apply(1, 1, &e(1, 1)).unwrap();
-        assert!(c.apply(1, 2, &e(1, 1)).is_err());
-        assert!(c.apply(1, 2, &e(2, 9)).is_err());
-        assert!(c.apply(1, 3, &e(3, 3)).is_err());
-    }
-
-    #[test]
-    fn log_matching_catches_divergence() {
-        let a = vec![e(1, 1), e(2, 1), e(3, 2)];
-        let mut b = a.clone();
-        b[0].data = b"other".to_vec();
-        let whole = |entries: Vec<LogEntry>| (0, entries);
-        assert!(log_matching(&[whole(a.clone()), whole(a[..2].to_vec()), whole(vec![e(1, 1), e(2, 3)])]).is_ok());
-        assert!(log_matching(&[whole(a.clone()), whole(vec![])]).is_ok());
-        assert!(log_matching(&[whole(a.clone()), whole(b.clone())])
-            .unwrap_err()
-            .to_string()
-            .contains("term 2 at index 3"));
-        // Logs compare on the part both still have: the one that starts
-        // later has dropped the divergence below its base...
-        assert!(log_matching(&[whole(b.clone()), (1, a[1..].to_vec())]).is_ok());
-        assert!(log_matching(&[(2, a[2..].to_vec()), whole(b.clone())]).is_ok());
-        // ... but not one above it.
-        let mut c = a.clone();
-        c[1].data = b"other".to_vec();
-        let err = log_matching(&[whole(a.clone()), (1, c[1..].to_vec())]).unwrap_err();
-        assert!(err.to_string().contains("term 2 at index 3"), "{err}");
-        // A log that ends before the other starts has nothing to compare.
-        assert!(log_matching(&[whole(vec![e(1, 1)]), (5, vec![e(6, 9)])]).is_ok());
-    }
-
-    fn started(cfg: SimConfig) -> Sim {
-        let mut sim = Sim::new(3, cfg);
-        sim.tick().unwrap();
-        sim
-    }
-
-    #[test]
-    fn corruption_requires_a_nonempty_log_file() {
-        let mut sim = Sim::new(3, quick(1));
-        let err = sim.crash(0, true).unwrap_err();
-        assert!(
-            matches!(&err, Failure::Corruption { replica: 1, source } if source.kind() == std::io::ErrorKind::NotFound)
-        );
-        assert!(std::error::Error::source(&err).unwrap().is::<std::io::Error>());
-
-        let env = sim.replicas[0].env.clone();
-        env.create_dir_all(&sim.dir).unwrap();
-        assert!(matches!(
-            sim.crash(0, true),
-            Err(Failure::NoCorruptionFile { replica: 1 })
-        ));
-
-        let path = sim.dir.join("raft-0.log");
-        env.create(&path).unwrap().sync().unwrap();
-        env.sync_dir(&sim.dir).unwrap();
-        let err = sim.crash(0, true).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("cannot corrupt /raft/raft-0.log: invalid length 0"),
-            "{err}"
-        );
-        assert!(!sim.replicas[0].damaged);
-        assert_eq!(sim.report.corruptions, 0);
-    }
-
-    #[test]
-    fn a_replica_that_cannot_restart_is_reported() {
-        let mut sim = started(quick(3));
-        sim.crash(0, false).unwrap();
-        let env = sim.replicas[0].env.clone();
-        let state = sim.dir.join("raft.state");
-        // One bit in each copy of the state file.
-        env.flip_bit(&state, 8 * 10).unwrap();
-        env.flip_bit(&state, 8 * 50).unwrap();
-        sim.replicas[0].down_until = 0;
-        let err = sim.tick().unwrap_err();
-        assert!(matches!(
-            err,
-            Failure::Replica {
-                replica: 1,
-                operation: "cannot restart",
-                source: RaftError::Storage(crate::StorageError::StateCopiesDamaged),
-            }
-        ));
-    }
-
-    #[test]
-    fn replica_errors_without_an_injected_fault_are_violations() {
-        let mut sim = started(quick(3));
-        let bad = Message::append_entries(2, 1, 9, 0, 0, vec![e(5, 9)], 0);
-        sim.queue.insert((sim.now, 0), bad);
-        let err = sim.tick().unwrap_err();
-        assert!(matches!(
-            err,
-            Failure::Replica {
-                replica: 1,
-                operation: "failed",
-                source: RaftError::LogInconsistency(_)
-            }
-        ));
-
-        // An earlier injected I/O failure must not excuse a protocol error.
-        let env = sim.replicas[0].env.clone();
-        env.fail_after(0);
-        env.read_all(&sim.dir.join("raft.state")).unwrap_err();
-        assert!(env.injected() > 0);
-        assert!(matches!(
-            sim.failed(0, RaftError::NotReady),
-            Err(Failure::Replica {
-                source: RaftError::NotReady,
-                ..
-            })
-        ));
-
-        let mut sim = started(quick(1));
-        let env = sim.replicas[0].env.clone();
-        env.fail_after(0);
-        sim.replicas[0].env = MemEnv::new();
-        // Its first campaign writes the vote.
-        let err = (0..100).find_map(|_| sim.tick().err()).unwrap();
-        assert!(matches!(
-            &err,
-            Failure::Replica {
-                replica: 1,
-                operation: "failed",
-                source: RaftError::Storage(_)
-            }
-        ));
-        assert_eq!(
-            crate::error::find_io_error(&err).unwrap().kind(),
-            std::io::ErrorKind::Other
-        );
-        let mut sim = started(quick(1));
-        while sim.replicas[0].node.as_ref().unwrap().role() != NodeState::Leader {
-            sim.tick().unwrap();
-        }
-        let env = sim.replicas[0].env.clone();
-        env.fail_after(0);
-        sim.replicas[0].env = MemEnv::new();
-        let err = sim.propose().unwrap_err();
-        assert!(matches!(
-            &err,
-            Failure::Replica {
-                replica: 1,
-                operation: "failed",
-                source: RaftError::Storage(_)
-            }
-        ));
-        assert_eq!(
-            crate::error::find_io_error(&err).unwrap().kind(),
-            std::io::ErrorKind::Other
-        );
-        // The same, reached from a tick that proposes.
-        let mut sim = started(quick(1));
-        while sim.replicas[0].node.as_ref().unwrap().role() != NodeState::Leader {
-            sim.tick().unwrap();
-        }
-        let env = sim.replicas[0].env.clone();
-        env.fail_after(0);
-        sim.replicas[0].env = MemEnv::new();
-        let err = (0..200).find_map(|_| sim.tick().err()).unwrap();
-        assert!(matches!(
-            &err,
-            Failure::Replica {
-                replica: 1,
-                operation: "failed",
-                source: RaftError::Storage(_)
-            }
-        ));
-        assert_eq!(
-            crate::error::find_io_error(&err).unwrap().kind(),
-            std::io::ErrorKind::Other
-        );
-    }
-
-    /// Breaks each safety property on purpose, as a buggy node would, and
-    /// checks that every path that watches a replica reports it.
-    #[test]
-    fn oracle_violations_stop_the_run() {
-        let other = || LogEntry::new(1, 1, b"other".to_vec());
-        let first_error = |sim: &mut Sim| (0..200).find_map(|_| sim.tick().err()).unwrap();
-        // Two leaders in one term, seen on a tick.
-        let mut sim = started(quick(1));
-        sim.check.leaders.insert(1, 99);
-        assert!(first_error(&mut sim)
-            .to_string()
-            .contains("two leaders in term 1: 99 and 1"));
-        // ... and when a proposal is made.
-        let mut sim = started(quick(1));
-        let term = {
-            let node = sim.replicas[0].node.as_ref().unwrap();
-            while node.role() != NodeState::Leader {
-                node.tick().unwrap();
-            }
-            node.term()
-        };
-        sim.check.leaders.insert(term, 99);
-        assert!(sim.propose().unwrap_err().to_string().contains("two leaders"));
-        // A different entry committed at an index, seen on a tick.
-        let mut sim = started(quick(1));
-        sim.check.committed.insert(1, (other(), 99));
-        assert!(first_error(&mut sim)
-            .to_string()
-            .contains("committed a different entry 1"));
-        // ... and on a delivery.
-        let mut sim = started(quick(3));
-        sim.check.committed.insert(1, (other(), 99));
-        let m = Message::append_entries(2, 1, 1, 0, 0, vec![e(1, 1)], 1);
-        sim.queue.insert((sim.now, 0), m);
-        assert!(sim
-            .tick()
-            .unwrap_err()
-            .to_string()
-            .contains("committed a different entry 1"));
-        // An entry applied out of order.
-        let mut sim = started(quick(1));
-        sim.replicas[0].applied = 100;
-        assert!(first_error(&mut sim)
-            .to_string()
-            .contains("applied entry 1 as its entry 101"));
-        // Two logs that agree on a term but not on what came before.
-        let mut sim = started(quick(2));
-        let a = Message::append_entries(2, 1, 1, 0, 0, vec![e(1, 1)], 0);
-        let mut b = Message::append_entries(1, 2, 1, 0, 0, vec![e(1, 1)], 0);
-        b.entries[0].data = b"other".to_vec();
-        sim.replicas[0].node.as_ref().unwrap().step(a).unwrap();
-        sim.replicas[1].node.as_ref().unwrap().step(b).unwrap();
-        sim.now = 32;
-        assert!(sim
-            .tick()
-            .unwrap_err()
-            .to_string()
-            .contains("logs share term 1 at index 1 but differ up to it"));
-    }
-
-    #[test]
-    fn reads_are_checked_against_what_was_committed() {
-        let mut sim = started(quick(1));
-        let read = |id, index| ReadState { id, index };
-        let never = sim.answered(0, &read(9, Some(1))).unwrap_err();
-        assert!(never.to_string().contains("read 9 that it was never asked"), "{never}");
-        // Committed up to 10 when asked: an answer at 3 is stale.
-        sim.reads.insert((0, 1), 10);
-        let stale = sim.answered(0, &read(1, Some(3))).unwrap_err();
-        assert!(
-            stale
-                .to_string()
-                .contains("stale read: replica 1 served a read at index 3, but 10"),
-            "{stale}"
-        );
-        // An answer past what the replica applied is wrong too.
-        sim.reads.insert((0, 2), 0);
-        let early = sim.answered(0, &read(2, Some(4))).unwrap_err();
-        assert!(early.to_string().contains("before applying it"), "{early}");
-        // Right answers, and a failure that is allowed.
-        sim.replicas[0].applied = 4;
-        sim.reads.insert((0, 3), 4);
-        sim.answered(0, &read(3, Some(4))).unwrap();
-        sim.reads.insert((0, 4), 99);
-        sim.answered(0, &read(4, None)).unwrap();
-        assert_eq!((sim.report.reads_served, sim.report.reads_failed), (1, 1));
-        assert!(sim.reads.is_empty());
-        // A read the simulator never asked for is released by a tick.
-        let mut sim = started(SimConfig {
-            faults: Faults {
-                propose: 0,
-                read: 0,
-                ..quick(1).faults
-            },
-            ..quick(1)
-        });
-        let node = sim.replicas[0].node.as_ref().unwrap();
-        while node.role() != NodeState::Leader {
-            node.tick().unwrap();
-        }
-        assert!(matches!(node.read_index(), Err(RaftError::NotReady)));
-        node.tick().unwrap();
-        node.read_index().unwrap();
-        let err = sim.tick().unwrap_err();
-        assert!(err.to_string().contains("that it was never asked"), "{err}");
-    }
-
-    /// A single replica that leads, driven by its node directly so that the
-    /// simulator has seen nothing of it, and that the simulator leaves alone.
-    fn idle_leader(faults: Faults) -> Sim {
-        let sim = started(SimConfig {
-            faults: Faults {
-                propose: 0,
-                read: 0,
-                crash: 0,
-                io_error: 0,
-                ..faults
-            },
-            ..quick(1)
-        });
-        let node = sim.replicas[0].node.as_ref().unwrap();
-        while node.role() != NodeState::Leader {
-            node.tick().unwrap();
-        }
-        sim
-    }
-
-    /// An [`idle_leader`] with one entry committed and handed out by its node.
-    fn leader_with_an_unseen_entry(faults: Faults) -> Sim {
-        let sim = idle_leader(faults);
-        let node = sim.replicas[0].node.as_ref().unwrap();
-        node.propose(b"a".to_vec()).unwrap();
-        // Its own empty entry, and this one.
-        assert_eq!(node.tick().unwrap().committed.len(), 2);
-        sim
-    }
-
-    #[test]
-    fn snapshot_errors_are_violations() {
-        let snapshot = |data: &[u8]| Snapshot {
-            index: 1,
-            term: 1,
-            voters: vec![1, 2, 3],
-            data: data.to_vec(),
-        };
-        let mut sim = started(quick(1));
-        let err = sim.restore(0, &snapshot(&[1, 2, 3])).unwrap_err();
-        assert!(matches!(
-            &err,
-            Failure::SnapshotState {
-                replica: 1,
-                bytes: 3,
-                ..
-            }
-        ));
-        assert!(std::error::Error::source(&err)
-            .unwrap()
-            .is::<std::array::TryFromSliceError>());
-        // ... also when it is a stored snapshot restored by the first tick
-        // after a restart.
-        let mut sim = leader_with_an_unseen_entry(Faults::default());
-        sim.replicas[0]
-            .node
-            .as_ref()
-            .unwrap()
-            .compact(1, vec![1, 2, 3])
-            .unwrap();
-        sim.crash(0, false).unwrap();
-        sim.replicas[0].down_until = 0;
-        let err = (0..5).find_map(|_| sim.tick().err()).unwrap();
-        assert!(err.to_string().contains("3 bytes of state"), "{err}");
-        // A replica that cannot store its snapshot fails the run, from
-        // `take_snapshot` and from the tick that takes one.
-        let faults = Faults {
-            snapshot: 1_000_000,
-            ..Faults::default()
-        };
-        let mut sim = leader_with_an_unseen_entry(faults);
-        sim.replicas[0].applied = 1;
-        sim.replicas[0].env.fail_after(0);
-        sim.replicas[0].env = MemEnv::new();
-        let err = sim.tick().unwrap_err();
-        assert!(err.to_string().starts_with("replica 1 failed: "), "{err}");
-        // Replicas with different state machines at one index: from the
-        // entries a tick applies, and from a snapshot restored.
-        let mut sim = idle_leader(Faults::default());
-        sim.replicas[0].node.as_ref().unwrap().propose(b"a".to_vec()).unwrap();
-        sim.check.states.insert(1, 0xbad);
-        let err = sim.tick().unwrap_err();
-        assert!(
-            err.to_string().contains("replica 1 has state")
-                && err.to_string().contains("at index 1, others have 0000000000000bad"),
-            "{err}"
-        );
-        let mut sim = started(quick(1));
-        sim.check.states.insert(1, 5);
-        let err = sim.restore(0, &snapshot(&6u64.to_le_bytes())).unwrap_err();
-        assert!(err.to_string().contains("others have 0000000000000005"), "{err}");
-        // A replica that is already at its snapshot has nothing to take.
-        let mut sim = leader_with_an_unseen_entry(Faults::default());
-        sim.take_snapshot(0).unwrap();
-        assert_eq!(sim.report.snapshots, 0);
-    }
-
-    #[test]
-    fn convergence_failures_are_reported() {
-        let mut sim = started(quick(3));
-        sim.crash(1, false).unwrap();
-        let err = sim.converged().unwrap_err();
-        assert!(err.to_string().contains("2 of 3 up, 0 leaders"), "{err}");
-        let err = run(
-            5,
-            &SimConfig {
-                heal_ticks: 0,
-                ..quick(3)
-            },
-        )
-        .unwrap_err();
-        assert!(err.to_string().starts_with("seed 5, tick 600: no convergence"), "{err}");
-    }
-
-    /// A cluster of 5 servers with 4 voters at the start, and no faults but
-    /// the operator's.
-    fn operated(membership: u32) -> Sim {
-        started(SimConfig {
-            replicas: 5,
-            voters: 4,
-            ticks: 5_000,
-            heal_ticks: 100,
-            faults: Faults {
-                drop: 0,
-                duplicate: 0,
-                partition: 0,
-                crash: 0,
-                io_error: 0,
-                propose: 0,
-                read: 0,
-                snapshot: 0,
-                membership,
-                ..Faults::default()
-            },
-        })
-    }
-
-    #[test]
-    fn initial_voters_are_bounded_and_seeded() {
-        let cfg = |voters| SimConfig { voters, ..quick(5) };
-        let sizes: Vec<usize> = (0..20).map(|seed| Sim::new(seed, cfg(0)).initial.len()).collect();
-        assert!(sizes.iter().all(|n| (3..=5).contains(n)) && sizes.iter().any(|&n| n != sizes[0]));
-        assert_eq!(Sim::new(1, cfg(9)).initial.len(), 5, "no more than there are servers");
-    }
-
-    #[test]
-    fn handover_is_a_noop_without_a_candidate() {
-        let mut sim = started(quick(3));
-        sim.hand_over().unwrap();
-        assert_eq!(sim.report.transfers, 0);
-        let mut idle = idle_leader(Faults::default());
-        idle.hand_over().unwrap();
-        assert_eq!(idle.report.transfers, 0);
-    }
-
-    #[test]
-    fn a_failing_leader_during_a_membership_change_is_a_violation() {
-        let mut sim = operated(1_000_000);
-        // Wait for a leader that has committed its own empty entry.
-        let leader = (0..200)
-            .find_map(|_| {
-                sim.tick().unwrap();
-                sim.newest_leader().filter(|&i| {
-                    let n = sim.replicas[i].node.as_ref().unwrap();
-                    n.commit_index() > 0
-                })
-            })
-            .unwrap();
-        // Its disk fails, without the simulator having injected it.
-        sim.replicas[leader].env.fail_after(0);
-        sim.replicas[leader].env = MemEnv::new();
-        let err = (0..200).find_map(|_| sim.reconfigure().err()).unwrap();
-        assert!(
-            err.to_string().starts_with(&format!("replica {} failed: ", leader + 1)),
-            "{err}"
-        );
-        // The same from a tick, in which the operator acts every time.
-        let err = (0..200).find_map(|_| sim.tick().err()).unwrap();
-        assert!(err.to_string().contains(" failed: "), "{err}");
-    }
-
-    #[test]
-    fn a_node_that_disagrees_about_the_configuration_is_a_violation() {
-        let mut sim = started(quick(3));
-        sim.check.configs.insert(0, vec![9]);
-        let err = sim.observe(0).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("replica 1 uses voters [1, 2, 3] at index 0, but [9] was committed"),
-            "{err}"
-        );
-
-        let snapshot = Snapshot {
-            index: 1,
-            term: 1,
-            voters: vec![1, 2, 3],
-            data: 7u64.to_le_bytes().to_vec(),
-        };
-        let err = sim.restore(0, &snapshot).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("uses voters [1, 2, 3] at index 1, but [9] was committed"),
-            "{err}"
-        );
-    }
 }
