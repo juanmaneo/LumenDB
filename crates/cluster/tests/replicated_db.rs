@@ -2,7 +2,7 @@
 
 use flashkv::env::{FaultEnv, OsEnv};
 use lumen_cluster::*;
-use raft::{NetOptions, NodeId, NodeState, ServerOptions, Transport};
+use raft::{Message, NetOptions, NodeId, NodeState, ServerOptions, Snapshot, Transport};
 use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -484,6 +484,119 @@ fn peers_survive_a_restart() {
 
     let refused = open(&[(7, four)]).err().unwrap().to_string();
     assert!(refused.starts_with("io: "), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Sends a snapshot to `node` as a leader would, from node 9 (which the
+/// node does not know) in a term above its own. The transport is returned:
+/// dropping it can cut the message short.
+fn send_snapshot(node: &ReplicatedDb, index: u64, data: Vec<u8>) -> Transport {
+    let sender = Transport::bind(any_local(), NetOptions::default()).unwrap();
+    sender.set_peer(node.id(), node.local_addr()).unwrap();
+    let snapshot = Snapshot {
+        index,
+        term: 1,
+        voters: vec![1],
+        data,
+    };
+    let msg = Message::install_snapshot(9, node.id(), 1_000, Arc::new(snapshot), 0);
+    sender.send(&msg).unwrap();
+    sender
+}
+
+#[test]
+fn refusals_nobody_asks_for_are_kept_up_to_a_bound() {
+    let c = Cluster::start("evict", 1, 0, fast(0));
+    c.write("cpu,host=a usage=1 10");
+    let leader = c.leader();
+    // Proposed through the server, so that no writer waits for the refusals.
+    let mut last = 0;
+    for ts in 0..1025 {
+        last = leader
+            .server()
+            .propose(format!("cpu,host=a usage=2i {ts}\n").into_bytes())
+            .unwrap();
+    }
+    leader.server().wait_applied(last, LONG).unwrap();
+    assert_eq!(leader.stats().refused_entries, 1025);
+    assert_eq!(c.write("cpu,host=a usage=3 30"), 1);
+    assert_eq!(same_everywhere(&c, &usage("a"), 2).len(), 2);
+}
+
+#[test]
+fn a_snapshot_that_cannot_be_read_stops_the_node() {
+    for (name, data) in [
+        ("snapshot-bad-compression", b"\xff garbage".to_vec()),
+        ("snapshot-bad-text", flashkv::lz::compress(b"not line protocol")),
+    ] {
+        let c = Cluster::start(name, 1, 0, fast(0));
+        let node = c.node(1);
+        let _sender = send_snapshot(node, 50, data);
+        wait_until("the node to stop", || node.server().failure());
+        assert_eq!(node.stats().restores, 0, "{name}");
+    }
+}
+
+#[test]
+fn a_snapshot_from_a_leader_replaces_the_database() {
+    let c = Cluster::start("snapshot-restore", 1, 0, fast(0));
+    let node = c.node(1);
+    let _sender = send_snapshot(node, 50, flashkv::lz::compress(b"cpu,host=z usage=9 90\n"));
+    node.server().wait_applied(50, LONG).unwrap();
+    assert_eq!(node.stats().restores, 1);
+    assert_eq!(node.stats().applied_index, 50);
+    assert_eq!(node.query(&usage("z")).unwrap().len(), 1);
+    assert!(node.server().failure().is_none());
+}
+
+#[test]
+fn a_snapshot_whose_note_cannot_be_written_stops_the_node() {
+    let c = Cluster::start("snapshot-note", 1, 0, fast(0));
+    let node = c.node(1);
+    fs::create_dir(c.dir.join("1").join("applied")).unwrap();
+    let _sender = send_snapshot(node, 50, flashkv::lz::compress(b"cpu,host=z usage=9 90\n"));
+    wait_until("the node to stop", || node.server().failure());
+    assert_eq!(node.stats().restores, 1);
+}
+
+#[test]
+fn a_snapshot_behind_the_applied_note_is_not_restored_again() {
+    let mut c = Cluster::start("snapshot-behind", 3, 0, fast(0));
+    c.write("cpu,host=a usage=1 10\ncpu,host=a usage=2 20\n");
+    same_everywhere(&c, &usage("a"), 2);
+    // Alone, the restarted node cannot elect itself, so its Raft commit index
+    // starts again at the snapshot base while its note says what it applied.
+    c.stop(3);
+    c.stop(2);
+    c.stop(1);
+    c.restart(1);
+    let node = c.node(1);
+    let applied = node.stats().applied_index;
+    assert!(applied >= 2, "the note says {applied}");
+    let _sender = send_snapshot(node, 1, flashkv::lz::compress(b"cpu,host=z usage=9 90\n"));
+    node.server().wait_applied(1, LONG).unwrap();
+    assert_eq!(node.stats().restores, 0);
+    assert_eq!(node.stats().applied_index, applied);
+    assert!(node.server().failure().is_none());
+}
+
+#[test]
+fn a_snapshot_taken_without_a_note_stops_the_leader() {
+    let c = Cluster::start("snapshot-taken", 1, 0, fast(2));
+    let node = c.node(1);
+    fs::create_dir(c.dir.join("1").join("applied")).unwrap();
+    assert_eq!(c.write("cpu,host=a usage=1 10"), 1);
+    wait_until("the snapshot to fail", || node.server().failure());
+}
+
+#[test]
+fn a_stopped_node_takes_no_peers() {
+    let dir = tmpdir("stopped-peers");
+    let node = ReplicatedDb::open(&dir, 1, any_local(), &[1], &[], fast(0)).unwrap();
+    node.shutdown().unwrap();
+    let refused = node.set_peer(2, free_addr()).unwrap_err();
+    assert!(refused.to_string().starts_with("raft: "), "{refused}");
+    drop(node);
     let _ = fs::remove_dir_all(dir);
 }
 
