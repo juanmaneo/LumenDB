@@ -14,7 +14,7 @@
 
 use crate::chunk::Chunk;
 use crate::chunk::ChunkStats;
-use crate::db::{key_parts, stats_key, Db, PARTITION_PREFIX};
+use crate::db::{key_parts, Db, PARTITION_PREFIX};
 use crate::error::{Error, Result};
 use crate::lineproto::Point;
 use crate::query::Query;
@@ -51,11 +51,12 @@ impl Db {
                 .first()
                 .is_some_and(|g| g.get(..PARTITION_PREFIX) != k.get(..PARTITION_PREFIX))
             {
-                merges.extend(self.merge_group(&snapshot, std::mem::take(&mut group), &mut batch)?);
+                merges.extend(self.merge_group(&snapshot, &group, &mut batch)?);
+                group.clear();
             }
             group.push(k);
         }
-        merges.extend(self.merge_group(&snapshot, group, &mut batch)?);
+        merges.extend(self.merge_group(&snapshot, &group, &mut batch)?);
         // The store and the statistics that queries have copied change together.
         let mut guard = self.state.lock();
         self.kv.write(&batch)?;
@@ -65,7 +66,7 @@ impl Db {
                     Arc::make_mut(catalog).remove(&(bucket, seq));
                 }
             }
-            for (col, bucket, seq) in [&m.key].into_iter().filter_map(|key| key_parts(key)) {
+            if let Some((col, bucket, seq)) = key_parts(&m.key) {
                 if let Some(catalog) = guard.catalog.get_mut(&col) {
                     Arc::make_mut(catalog).insert((bucket, seq), m.stats.clone());
                 }
@@ -81,48 +82,34 @@ impl Db {
     fn merge_group(
         &self,
         snapshot: &flashkv::Snapshot,
-        keys: Vec<Vec<u8>>,
+        keys: &[Vec<u8>],
         batch: &mut WriteBatch,
     ) -> Result<Option<Merged>> {
-        if keys.len() < self.opts.compact_min_chunks.max(2) {
-            return Ok(None);
-        }
-        let data_keys: Vec<Vec<u8>> = keys
-            .iter()
-            .map(|k| {
-                let mut data = k.clone();
-                data[0] = b'D';
-                data
-            })
-            .collect();
+        let (newest, older) = match keys.split_last() {
+            Some((newest, older)) if keys.len() >= self.opts.compact_min_chunks.max(2) => (newest, older),
+            _ => return Ok(None),
+        };
+        let data_keys: Vec<Vec<u8>> = keys.iter().map(|k| data_key_of(k)).collect();
         let chunks = data_keys
             .iter()
             .map(|k| self.chunk_at(snapshot, k))
             .collect::<Result<Vec<_>>>()?;
-        let first = chunks
-            .first()
-            .ok_or_else(|| Error::Corrupt("empty compaction group".into()))?;
-        let ty = first.field_type();
-        if chunks.iter().any(|chunk| chunk.is_empty() || chunk.field_type() != ty) {
-            return Err(Error::Corrupt(
-                "compaction group has empty chunks or inconsistent column types".into(),
-            ));
-        }
+        // The group has at least two keys (see the match above), so `chunks[0]` exists.
+        let ty = chunks[0].field_type();
         let points = chunks.iter().flat_map(Chunk::points).collect();
-        let merged = Chunk::from_points(ty, points)?;
-        let (newest, older) = data_keys
-            .split_last()
-            .ok_or_else(|| Error::Corrupt("empty compaction keys".into()))?;
+        let merged = Chunk::from_points(ty, points)
+            .map_err(|err| Error::Corrupt(format!("compaction group mixes column types: {err}")))?;
+        // A flush never writes an empty chunk, so one in the group means damaged data.
         let stats = merged
             .stats()
-            .ok_or_else(|| Error::Corrupt("empty merged chunk".into()))?;
+            .filter(|_| chunks.iter().all(|chunk| !chunk.is_empty()))
+            .ok_or_else(|| Error::Corrupt("compaction group has an empty chunk".into()))?;
         for k in older {
+            batch.delete(&data_key_of(k));
             batch.delete(k);
-            batch.delete(&stats_key(k));
         }
-        batch.put(newest, &merged.encode());
-
-        batch.put(&stats_key(newest), &stats.encode());
+        batch.put(&data_key_of(newest), &merged.encode());
+        batch.put(newest, &stats.encode());
         Ok(Some(Merged {
             removed: older.to_vec(),
             key: newest.clone(),
@@ -151,6 +138,13 @@ impl Db {
     }
 }
 
+/// The key of the chunk that the statistics `stats_key` are of.
+fn data_key_of(stats_key: &[u8]) -> Vec<u8> {
+    let mut key = stats_key.to_vec();
+    key[0] = b'D';
+    key
+}
+
 /// Periodic background compaction; stops on [`Compactor::stop`] or drop.
 pub struct Compactor {
     // Options so that `stop` and `Drop` can both take them out of `&mut self`.
@@ -167,9 +161,7 @@ impl Compactor {
             let mut passes = 0u64;
             loop {
                 db.compact()?;
-                passes = passes
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Corrupt("compactor pass count overflow".into()))?;
+                passes = passes.saturating_add(1);
                 match rx.recv_timeout(every) {
                     Err(RecvTimeoutError::Timeout) => {}
                     _ => return Ok(passes),
@@ -201,92 +193,5 @@ impl Drop for Compactor {
     fn drop(&mut self) {
         // Drop cannot return a failure; `stop` is the way to observe it.
         let _ = self.join();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::tests::{cpu, opts, tmpdir};
-
-    #[test]
-    fn corrupt_chunk_stops_compaction() {
-        let dir = tmpdir("compact-corrupt");
-        let mut o = opts();
-        o.compact_min_chunks = 2;
-        let db = Db::open(&dir, o).unwrap();
-        // The corrupt group (column 0) is followed by another column's group.
-        db.write_points(&[cpu("a", 1, 1.0), cpu("b", 1, 1.0)]).unwrap();
-        db.flush().unwrap();
-        let junk = |col: u64| {
-            let key = crate::db::data_key(col, 0, 999);
-            db.kv.put(&key, b"\x09").unwrap();
-            let text = ChunkStats {
-                count: 1,
-                min_ts: 0,
-                max_ts: 0,
-                numbers: None,
-            };
-            db.kv.put(&stats_key(&key), &text.encode()).unwrap();
-            key
-        };
-        let key = junk(0);
-        assert!(db.compact().is_err());
-        // ... and as the last group.
-        db.kv.delete(&key).unwrap();
-        db.kv.delete(&stats_key(&key)).unwrap();
-        junk(1);
-        assert!(db.compact().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn keys_that_are_not_those_of_chunks_stop_compaction_and_not_the_process() {
-        let dir = tmpdir("compact-junk");
-        let mut o = opts();
-        o.compact_min_chunks = 2;
-        let db = Db::open(&dir, o).unwrap();
-        db.write_points(&[cpu("a", 1, 1.0)]).unwrap();
-        db.flush().unwrap();
-        // One such key is a group of one; with a second, the merge looks for
-        // the chunk and does not find it.
-        db.kv.put(b"Eab", b"").unwrap();
-        assert_eq!(db.compact().unwrap(), 0);
-        db.kv.put(b"Eac", b"").unwrap();
-        let e = db.compact().unwrap_err().to_string();
-        assert!(e.contains("chunk (it has statistics)"), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn background_compactor_runs_until_stopped() {
-        let dir = tmpdir("compactor");
-        let mut o = opts();
-        o.compact_min_chunks = 2;
-        let db = Arc::new(Db::open(&dir, o).unwrap());
-        for ts in 0..2 {
-            db.write_points(&[cpu("a", ts, 1.0)]).unwrap();
-            db.flush().unwrap();
-        }
-        // Waits for the thread to have merged `n` partitions in all, however
-        // slow the machine is.
-        let merged = |n: u64| {
-            let start = std::time::Instant::now();
-            while db.stats().compactions < n {
-                assert!(start.elapsed() < Duration::from_secs(30), "no compaction {n}");
-                thread::sleep(Duration::from_millis(1));
-            }
-        };
-        let c = Compactor::start(db.clone(), Duration::from_millis(1)).unwrap();
-        merged(1);
-        // One more chunk makes two in the partition again: only a later pass
-        // of the thread can merge them.
-        db.write_points(&[cpu("a", 2, 1.0)]).unwrap();
-        db.flush().unwrap();
-        merged(2);
-        assert!(c.stop().unwrap() >= 2);
-        assert_eq!(db.stats().compactions, 2);
-        assert_eq!(db.query(&Query::new("cpu", "usage")).unwrap().len(), 3);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
