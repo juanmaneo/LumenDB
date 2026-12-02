@@ -63,6 +63,14 @@ fn lines_the_fast_path_refuses_are_stored_as_the_parser_stores_them() {
 }
 
 #[test]
+fn string_fields_of_a_known_series_are_stored_as_the_parser_stores_them() {
+    let pair = Pair::open("strings");
+    pair.write("s,host=a text=\"hello\",n=1i 10");
+    pair.write("s,host=a text=\"world\",n=2i 20\ns,host=a text=\"x\",n=3i 30");
+    pair.assert_same("string fields of a known series");
+}
+
+#[test]
 fn teaching_payloads_are_stored_as_the_parser_stores_them() {
     let pair = Pair::open("teaching");
     for payload in [

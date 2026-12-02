@@ -829,9 +829,10 @@ impl Db {
                     cols.get(&*owned_name).map(|&col| (owned_name, col, st.col_types[&col]))
                 })
                 .collect();
-            // Strings are not for the fast way; nor is a name that is twice.
+            // A name that is twice is not for the fast way. String values may be
+            // cached: the fast path leaves them to the parser.
             let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
-            let fine = (slots.len() == names.len()) & distinct & slots.iter().all(|f| f.2 != FieldType::Str);
+            let fine = (slots.len() == names.len()) & distinct;
             cache.extend(fine.then(|| (series.into(), fast::Fields(slots))));
         }
     }
