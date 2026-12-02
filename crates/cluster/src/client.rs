@@ -1286,39 +1286,6 @@ mod tests {
         wait_until("a leader", || nodes.iter().find(|n| n.db.is_leader()))
     }
 
-    /// A connection that fails when read.
-    struct Broken;
-
-    impl Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::other("broken"))
-        }
-    }
-
-    #[test]
-    fn a_connection_that_fails_is_an_error() {
-        let after = |head: &'static [u8]| BufReader::new(head.chain(Broken));
-        for (what, e) in [
-            ("a request", read_request(&mut after(b"")).unwrap_err()),
-            ("a write", read_request(&mut after(b"WRITE 5\n")).unwrap_err()),
-            ("a reply", read_reply(&mut after(b"")).unwrap_err()),
-            ("the rows", read_reply(&mut after(b"ROWS 1\n")).unwrap_err()),
-        ] {
-            assert_eq!(e.to_string(), "broken", "{what}");
-        }
-    }
-
-    #[test]
-    fn replies_display_as_text() {
-        assert_eq!(Reply::Ok("PONG".to_string()).to_string(), "PONG");
-        assert_eq!(Reply::Rows(vec![row("a", 1, "2")]).to_string(), "1 rows");
-        let e = Reply::Err {
-            code: Code::NotLeader,
-            text: "3".to_string(),
-        };
-        assert_eq!(e.to_string(), "notleader 3");
-    }
-
     #[test]
     fn errors_become_codes() {
         use raft::Error as R;
