@@ -25,6 +25,7 @@ memmap2 = "0.9"
 parking_lot = "0.12"
 thiserror = "2"
 anyhow = "1"
+time = { version = "0.3", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

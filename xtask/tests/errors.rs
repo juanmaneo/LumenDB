@@ -88,6 +88,20 @@ fn release_file_and_date_errors_are_reported() {
             "SOURCE_DATE_EPOCH: invalid number",
         );
     }
+    failure(
+        &sandbox.xtask_with(
+            &["release", "0.2.0"],
+            &[("SOURCE_DATE_EPOCH", Some(OsStr::new("18446744073709551615")))],
+        ),
+        "SOURCE_DATE_EPOCH 18446744073709551615 is too large for a date",
+    );
+    failure(
+        &sandbox.xtask_with(
+            &["release", "0.2.0"],
+            &[("SOURCE_DATE_EPOCH", Some(OsStr::new("99999999999999")))],
+        ),
+        "SOURCE_DATE_EPOCH 99999999999999 is outside the supported dates",
+    );
     let manifest = sandbox.repo.join("Cargo.toml");
     fs::set_permissions(&manifest, fs::Permissions::from_mode(0o444)).expect("make manifest read-only");
     failure(&sandbox.xtask(&["release", "0.2.0"]), "cannot write");

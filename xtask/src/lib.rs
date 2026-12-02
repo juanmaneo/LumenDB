@@ -39,7 +39,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use time::{Date, OffsetDateTime};
 
 mod error;
 pub use error::{Error, ProcessFailure, VersionError};
@@ -260,19 +261,25 @@ fn publish_pause() -> Result<Duration, Error> {
     }
 }
 
-/// Seconds since 1970 of the release date: `SOURCE_DATE_EPOCH` when set, so
-/// that the notes of a release can be reproduced, else the clock.
-fn release_clock() -> Result<u64, Error> {
+/// The UTC release date: `SOURCE_DATE_EPOCH` when set, so that the notes of a
+/// release can be reproduced, else the clock.
+fn release_date() -> Result<Date, Error> {
     match env_var("SOURCE_DATE_EPOCH")? {
-        None => Ok(SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|source| Error::Clock { source })?
-            .as_secs()),
-        Some(value) => value.parse::<u64>().map_err(|source| Error::InvalidInteger {
-            flag: "SOURCE_DATE_EPOCH".to_owned(),
-            value,
-            source,
-        }),
+        None => Ok(OffsetDateTime::now_utc().date()),
+        Some(value) => {
+            let parsed = value.parse::<u64>().map_err(|source| Error::InvalidInteger {
+                flag: "SOURCE_DATE_EPOCH".to_owned(),
+                value,
+                source,
+            })?;
+            let timestamp = i64::try_from(parsed).map_err(|source| Error::EpochTooLarge { secs: parsed, source })?;
+            OffsetDateTime::from_unix_timestamp(timestamp)
+                .map(|at| at.date())
+                .map_err(|source| Error::EpochOutOfRange {
+                    secs: timestamp,
+                    source,
+                })
+        }
     }
 }
 
@@ -441,20 +448,6 @@ fn release_changelog(text: &str, version: &str, date: &str, generated: &str) -> 
     Ok((released.trim_end().to_string() + "\n", notes.to_string()))
 }
 
-/// The UTC date `secs` seconds after 1970, as YYYY-MM-DD (Howard Hinnant's
-/// `civil_from_days`).
-fn date(secs: u64) -> String {
-    let z = secs / 86_400 + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = (mp + 2) % 12 + 1;
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
 fn read(path: &Path) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(|source| Error::ReadFile {
         path: path.to_path_buf(),
@@ -500,7 +493,7 @@ fn release(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
     }
     let changelog = read(&changelog_path)?;
     let since = ctx.git(&["log", "--format=- %s", &format!("v{old}..HEAD")])?;
-    let today = date(release_clock()?);
+    let today = release_date()?.to_string();
     let (released_changelog, notes) = release_changelog(&changelog, version, &today, &since)?;
     let bumped = bump_manifest(&manifest, old, version);
     for (path, text) in [(&manifest_path, &bumped), (&changelog_path, &released_changelog)] {

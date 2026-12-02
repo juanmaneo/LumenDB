@@ -1,10 +1,10 @@
 use std::env::VarError;
 use std::io;
+use std::num::TryFromIntError;
 use std::num::{ParseFloatError, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::string::FromUtf8Error;
-use std::time::SystemTimeError;
 
 /// A failed child process, including its actual executable, status and captured stderr.
 /// Stderr is empty when the command inherited the terminal instead of being captured.
@@ -158,10 +158,17 @@ pub enum Error {
         #[source]
         source: VersionError,
     },
-    #[error("cannot determine the release date: {source}")]
-    Clock {
+    #[error("SOURCE_DATE_EPOCH {secs} is too large for a date")]
+    EpochTooLarge {
+        secs: u64,
         #[source]
-        source: SystemTimeError,
+        source: TryFromIntError,
+    },
+    #[error("SOURCE_DATE_EPOCH {secs} is outside the supported dates")]
+    EpochOutOfRange {
+        secs: i64,
+        #[source]
+        source: time::error::ComponentRange,
     },
     #[error("release validation failed; the new version is left in the working tree for inspection")]
     ReleaseCheck {
