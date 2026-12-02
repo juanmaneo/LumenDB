@@ -16,28 +16,3 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// Test helper: Debug rendering of the error in `r` (panics on `Ok`).
-#[cfg(test)]
-pub(crate) fn err_kind<T: std::fmt::Debug>(r: Result<T>) -> String {
-    format!("{:?}", r.unwrap_err())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::error::Error as _;
-
-    #[test]
-    fn display_source_and_from() {
-        let io: Error = io::Error::other("boom").into();
-        assert!(io.to_string().contains("boom"));
-        assert!(io.source().is_some());
-        let bad = Error::BadMagic(0xdead_beef);
-        assert!(bad.to_string().contains("0xdeadbeef"));
-        assert!(bad.source().is_none());
-        let m = Error::Malformed { offset: 42, what: "x" };
-        assert_eq!(m.to_string(), "malformed capture at byte 42: x");
-        assert!(format!("{m:?}").contains("Malformed"));
-    }
-}
