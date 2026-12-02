@@ -86,10 +86,10 @@ pub fn extend(crc: u32, data: &[u8]) -> u32 {
 /// takes `x^(8n-33)`, the entry `n-8`; folding an accumulator `n` bytes
 /// takes the entries `n` and `n-8`. A shape that outgrows the table fails to
 /// compile: the indices are evaluated in `const` blocks.
-#[cfg(all(not(kani), any(target_arch = "x86_64", target_arch = "aarch64")))]
 // Only `const` blocks index it, so it is never copied into the binary,
 // which is what the lint guards against.
 #[allow(clippy::large_const_arrays)]
+#[cfg(all(not(kani), any(target_arch = "x86_64", target_arch = "aarch64")))]
 const X_POW: [u32; 8193] = {
     let mut p = [0u32; 8193];
     // x^31, the lowest bit of a reflected register.
