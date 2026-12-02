@@ -21,7 +21,7 @@
 
 use crate::error::{find_io_error, Error as RaftError, WorkerPanic};
 use crate::log::{EntryKind, LogEntry};
-use crate::net::{NetOptions, Transport};
+use crate::net::{NetOptions, SendError, Transport};
 use crate::node::{Node, NodeState};
 use crate::storage::Snapshot;
 use crate::{Index, NodeId};
@@ -46,6 +46,8 @@ pub enum Error<E: std::error::Error + Send + Sync + 'static> {
     Io(#[from] io::Error),
     #[error("transport: {0}")]
     Transport(#[source] Arc<crate::net::Error>),
+    #[error("send message: {0}")]
+    Send(#[from] SendError),
     #[error("{0}")]
     WorkerPanic(#[source] WorkerPanic),
     #[error("the server failed: {0}")]
@@ -357,19 +359,30 @@ impl<E: std::error::Error + Send + Sync + 'static> Inner<E> {
     /// server's end; any other error is the message's fault.
     fn step(&self, msg: crate::Message) -> Result<(), E> {
         match self.node.step(msg) {
-            Ok(replies) => replies.iter().for_each(|m| {
-                self.transport.send(m);
-            }),
+            Ok(replies) => {
+                for message in &replies {
+                    self.send(message)?;
+                }
+            }
             Err(e @ RaftError::Storage(_)) => return Err(e.into()),
             Err(_) => {}
         }
         Ok(())
     }
 
+    fn send(&self, message: &crate::Message) -> Result<(), E> {
+        match self.transport.send(message) {
+            // Raft retries after ordinary packet loss, including peers not yet
+            // registered during membership changes and bounded queue pressure.
+            Ok(()) | Err(SendError::UnknownPeer { .. } | SendError::QueueFull { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn tick(&self) -> Result<(), E> {
         let out = self.node.tick()?;
-        for m in &out.messages {
-            self.transport.send(m);
+        for message in &out.messages {
+            self.send(message)?;
         }
         let mut app = self.app.lock();
         let mut applied = None;

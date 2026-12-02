@@ -127,7 +127,9 @@ Ampere hardware here. The CI ARM job reports its speed on GitHub's runner.
   membership are checked after every event, then the cluster must converge.
   Removing a safety rule makes seeds fail. A failing seed replays exactly.
 - **TCP transport and wire format** (`std::net` only): each message is a
-  CRC-framed record, and the transport is lossy by design.
+  CRC-framed record, and the transport is lossy by design. `Transport::send`
+  returns typed queue errors; Raft tolerates full queues and unknown peers,
+  but stops on transport failure.
 - **Shared-secret authentication**: an HMAC-SHA256 challenge-response, then
   an HMAC tag on every record (SHA-256 and HMAC are written in the crate and
   checked against the FIPS 180-4 and RFC 4231 vectors). There is no

@@ -317,15 +317,17 @@ fn a_read_round_that_loses_leadership_fails_with_the_new_leader() {
         // until the barrier returns, so the test does not depend on when
         // the leader reads the message.
         while !waiter.is_finished() {
-            s.observer.send(&Message::append_entries(
-                s.peer,
-                s.leader_id,
-                term + 1,
-                0,
-                0,
-                Vec::new(),
-                0,
-            ));
+            s.observer
+                .send(&Message::append_entries(
+                    s.peer,
+                    s.leader_id,
+                    term + 1,
+                    0,
+                    0,
+                    Vec::new(),
+                    0,
+                ))
+                .expect("queue higher-term append");
             thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(
@@ -584,7 +586,8 @@ fn a_storage_error_stops_the_server_wherever_it_happens() {
     let peer = transport();
     peer.set_peer(1, follower.local_addr()).unwrap();
     wait_until("the server to fail", || {
-        peer.send(&Message::request_vote(2, 1, 9, 0, 0));
+        peer.send(&Message::request_vote(2, 1, 9, 0, 0))
+            .expect("queue vote request");
         follower.failure()
     });
     assert_eq!(follower.node().term(), 0, "memory kept the old term");
@@ -649,12 +652,12 @@ fn messages_a_peer_should_not_send_are_dropped() {
         ..Message::request_vote(2, 1, 1, 0, 0)
     };
     for _ in 0..5 {
-        assert!(peer.send(&bad));
+        peer.send(&bad).expect("queue malformed message");
     }
 
     let append = Message::append_entries(2, 1, 1, 0, 0, vec![LogEntry::new(1, 1, number(7))], 1);
     wait_until("the entry to be applied", || {
-        peer.send(&append);
+        peer.send(&append).expect("queue append");
         match s.wait_applied(1, Duration::from_millis(20)) {
             Ok(()) => Some(()),
             Err(Error::Raft(RaftError::Timeout)) => None,
