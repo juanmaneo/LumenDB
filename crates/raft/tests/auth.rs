@@ -504,6 +504,24 @@ fn a_record_changed_on_the_wire_is_refused_wherever_it_is() {
 }
 
 #[test]
+fn a_record_cut_short_anywhere_is_an_unexpected_eof() {
+    let payload = b"hello world".to_vec();
+    let record_len = 4 + payload.len() + TAG;
+    for keep_bytes in 1..record_len {
+        let cut: Mangle = Box::new(move |_, mut frame| {
+            frame.truncate(keep_bytes);
+            vec![frame]
+        });
+        let e = read_through(cut, vec![payload.clone()]).expect_err("a truncated record is an error");
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "cut after {keep_bytes} bytes: {e}"
+        );
+    }
+}
+
+#[test]
 fn a_record_too_large_for_the_limit_is_refused() {
     let big = vec![1u8; 8];
     let e = read_through(
