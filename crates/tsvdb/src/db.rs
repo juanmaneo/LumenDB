@@ -132,7 +132,6 @@ pub struct DbStats {
     pub fast_writes: u64,
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     index: SeriesIndex,
     /// measurement → field → type.
@@ -147,7 +146,7 @@ pub(crate) struct State {
     /// directory of the database (not a key of the store: the store would
     /// write them again, in a table, and again when merging tables, to
     /// delete them at the flush).
-    wal: Option<LogWriter>,
+    wal: LogWriter,
     /// Which one it is, and the older ones (their points are in the buffer
     /// still) that are left.
     wal_gen: u64,
@@ -259,6 +258,16 @@ fn wal_name(gen: u64) -> String {
     format!("{gen:016x}.tswal")
 }
 
+/// Creates the log `gen` in `dir`: the one that writes go to from now on.
+fn start_wal(opts: &DbOptions, dir: &Path, gen: u64) -> flashkv::Result<LogWriter> {
+    let env = &opts.kv.env;
+    let file = env.create(&dir.join(wal_name(gen)))?;
+    if opts.kv.sync {
+        env.sync_dir(dir)?;
+    }
+    Ok(LogWriter::new(file))
+}
+
 fn wal_generation(name: &str) -> Result<Option<u64>> {
     let Some(stem) = name.strip_suffix(".tswal") else {
         return Ok(None);
@@ -326,6 +335,29 @@ fn in_range(q: &Query, p: &(i64, FieldValue)) -> bool {
 pub(crate) const PARTITION_PREFIX: usize = 17;
 
 impl State {
+    /// Empty, writing to the log `wal_gen`; `wal_older` are the logs whose
+    /// points are not yet in a table.
+    fn new(wal: LogWriter, wal_gen: u64, wal_older: Vec<u64>) -> State {
+        State {
+            index: SeriesIndex::default(),
+            schema: HashMap::new(),
+            cols: HashMap::new(),
+            col_types: HashMap::new(),
+            next_col: 0,
+            buffer: Batch::default(),
+            buffered: 0,
+            wal,
+            wal_gen,
+            wal_older,
+            wal_records: 0,
+            seq: 0,
+            poisoned: None,
+            deferred: None,
+            flushes: 0,
+            catalog: HashMap::new(),
+        }
+    }
+
     /// The statistics of the chunks of column `col`, read from the store
     /// the first time they are wanted.
     fn stats_of(&mut self, kv: &flashkv::Db, col: u64) -> Result<Arc<Catalog>> {
@@ -611,23 +643,6 @@ impl Db {
             None if kv.iter(b"D", Some(b"E")).next().is_some() => return Err(older()),
             None => kv.put(FORMAT_KEY, &[FORMAT])?,
         }
-        let mut entries = kv.scan(b"C", Some(b"D"))?;
-        entries.extend(kv.scan(b"F", Some(b"X"))?);
-        let mut st = State::default();
-        // Key order guarantees series, schema and columns precede the WAL.
-        for (k, v) in entries {
-            match k[0] {
-                b'C' => st.load_column(&k, &v)?,
-                b'F' => st.load_field(&k, &v)?,
-                b'M' => {
-                    let mut d = Decoder::new(&v);
-                    st.seq = d.u64();
-                    d.finish("sequence")?;
-                }
-                b'S' => st.index.restore(Series::decode(&v)?),
-                _ => {}
-            }
-        }
         let env = opts.kv.env.clone();
         let live_from = match kv.get(WAL_KEY)? {
             Some(v) => {
@@ -648,49 +663,51 @@ impl Db {
             let _ = env.remove(&dir.join(wal_name(*gen)));
         }
         gens.retain(|&g| g >= live_from);
-        for gen in &gens {
-            let name = wal_name(*gen);
-            let data = env.read_all(&dir.join(&name))?;
-            for record in log::parse_checked(&data, &name)? {
-                st.replay(record)?;
-                st.wal_records = st
-                    .wal_records
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("log record count overflow"))?;
-            }
-        }
         // Writes go to a log of their own: no record is added after a torn one.
-        st.wal_gen = match gens.last() {
+        let wal_gen = match gens.last() {
             Some(last) => last
                 .checked_add(1)
                 .ok_or_else(|| corrupt("exhausted log generations"))?,
             None => live_from,
         };
+        let wal = start_wal(&opts, dir, wal_gen)?;
+        let mut st = State::new(wal, wal_gen, Vec::new());
+        let mut entries = kv.scan(b"C", Some(b"D"))?;
+        entries.extend(kv.scan(b"F", Some(b"X"))?);
+        // Key order guarantees series, schema and columns precede the WAL.
+        for (k, v) in entries {
+            match k[0] {
+                b'C' => st.load_column(&k, &v)?,
+                b'F' => st.load_field(&k, &v)?,
+                b'M' => {
+                    let mut d = Decoder::new(&v);
+                    st.seq = d.u64();
+                    d.finish("sequence")?;
+                }
+                b'S' => st.index.restore(Series::decode(&v)?),
+                _ => {}
+            }
+        }
+        for gen in &gens {
+            let name = wal_name(*gen);
+            let data = env.read_all(&dir.join(&name))?;
+            for record in log::parse_checked(&data, &name)? {
+                st.replay(record)?;
+                // A log record takes at least one byte, so this count cannot overflow.
+                st.wal_records = st.wal_records.saturating_add(1);
+            }
+        }
         st.wal_older = gens;
-        let db = Db {
+        Ok(Db {
             dir: dir.to_path_buf(),
             kv,
             opts,
-            state: Mutex::default(),
+            state: Mutex::new(st),
             compact_lock: Mutex::new(()),
             compactions: AtomicU64::new(0),
             fast: RwLock::default(),
             fast_writes: AtomicU64::new(0),
-        };
-        let wal = db.start_wal(st.wal_gen)?;
-        st.wal = Some(wal);
-        *db.state.lock() = st;
-        Ok(db)
-    }
-
-    /// A new log, which is there after a crash.
-    fn start_wal(&self, gen: u64) -> flashkv::Result<LogWriter> {
-        let env = &self.opts.kv.env;
-        let file = env.create(&self.dir.join(wal_name(gen)))?;
-        if self.opts.kv.sync {
-            env.sync_dir(&self.dir)?;
-        }
-        Ok(LogWriter::new(file))
+        })
     }
 
     /// Writes `points` durably (see module docs). Points without a timestamp
@@ -719,24 +736,13 @@ impl Db {
         batch: WriteBatch,
         registration: Option<Registration>,
     ) -> Result<()> {
-        if st.wal.is_none() {
-            return Err(corrupt("missing open log"));
-        }
-        let records = st
-            .wal_records
-            .checked_add(1)
-            .ok_or_else(|| corrupt("log record count overflow"))?;
         let checkpoint = st.apply(staged, self.opts.chunk_points)?;
         let publish = (|| {
             // Metadata precedes the WAL, so replay can resolve every column.
             if !batch.is_empty() {
                 self.commit(st, &batch)?;
             }
-            let logged = st
-                .wal
-                .as_mut()
-                .ok_or_else(|| corrupt("missing open log"))?
-                .add(record, self.opts.kv.sync);
+            let logged = st.wal.add(record, self.opts.kv.sync);
             logged.map_err(|error| self.poison(st, error))
         })();
         if let Err(error) = publish {
@@ -746,7 +752,7 @@ impl Db {
         if let Some(metadata) = registration {
             metadata.publish(st);
         }
-        st.wal_records = records;
+        st.wal_records = st.wal_records.saturating_add(1);
         let wanted = self.opts.chunk_points.saturating_mul(st.buffer.len());
         if st.buffered >= self.opts.flush_points.max(wanted.min(MAX_BUFFERED_POINTS)) {
             // The points are already durable: a failed flush only poisons
@@ -916,13 +922,13 @@ impl Db {
             .wal_gen
             .checked_add(1)
             .ok_or_else(|| corrupt("exhausted log generations"))?;
-        let wal = self.start_wal(next).map_err(|e| self.poison(st, e))?;
+        let wal = start_wal(&self.opts, &self.dir, next).map_err(|e| self.poison(st, e))?;
         batch.put(WAL_KEY, &next.to_le_bytes());
         batch.put(META_SEQ, &sequence.to_le_bytes());
         self.commit(st, &batch)?;
         st.seq = sequence;
         st.buffer.clear();
-        st.wal = Some(wal);
+        st.wal = wal;
         let older = std::mem::take(&mut st.wal_older);
         // The committed WAL pointer makes failed unlinks harmless; recovery ignores older logs.
         for gen in older.into_iter().chain([st.wal_gen]) {
@@ -1240,7 +1246,7 @@ impl Db {
         {
             let mut guard = self.state.lock();
             guard.healthy()?;
-            guard.wal.as_mut().ok_or_else(|| corrupt("missing open log"))?.sync()?;
+            guard.wal.sync()?;
         }
         Ok(self.kv.close()?)
     }

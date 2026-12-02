@@ -126,7 +126,7 @@ impl SeriesIndex {
 
     /// Adds a series with a known id (index rebuild at open).
     pub fn restore(&mut self, s: Series) {
-        self.next_id = self.next_id.max(s.id + 1);
+        self.next_id = self.next_id.max(s.id.saturating_add(1));
         self.by_key.insert(s.key().to_string(), s.id);
         self.by_measurement
             .entry(s.measurement.clone())
