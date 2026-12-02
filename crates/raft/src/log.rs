@@ -250,6 +250,11 @@ impl Log {
     pub(crate) fn append_with(&mut self, entries: &[LogEntry], persist: impl FnOnce() -> Result<()>) -> Result<()> {
         self.check_append(entries)?;
         persist()?;
+        self.append_validated(entries);
+        Ok(())
+    }
+
+    pub(crate) fn append_validated(&mut self, entries: &[LogEntry]) {
         if let Some(k) = self.first_conflict(entries) {
             self.truncate_after(k - 1);
             let skip = (k - entries[0].index) as usize;
@@ -257,7 +262,6 @@ impl Log {
             let added = entries[skip..].iter().filter_map(|e| Some((e.index, e.voters()?)));
             self.configs.extend(added);
         }
-        Ok(())
     }
 
     /// Index of the first entry of `entries` that is not already in the log
