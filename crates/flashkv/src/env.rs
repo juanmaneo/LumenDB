@@ -150,7 +150,7 @@ impl FaultShared {
     fn tick(&self) -> io::Result<()> {
         let n = self.ops.fetch_add(1, Ordering::SeqCst);
         if n >= self.fail_at.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::Other, InjectedFault { op: n }));
+            return Err(io::Error::other(InjectedFault { op: n }));
         }
         Ok(())
     }

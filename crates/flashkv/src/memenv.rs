@@ -52,7 +52,7 @@ impl Fs {
         self.ops += 1;
         if n >= self.fail_at {
             self.injected += 1;
-            return Err(io::Error::new(io::ErrorKind::Other, InjectedFault { op: n }));
+            return Err(io::Error::other(InjectedFault { op: n }));
         }
         Ok(())
     }
