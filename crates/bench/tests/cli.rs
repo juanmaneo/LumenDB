@@ -161,6 +161,10 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
         .position(|n| n.id == heir)
         .expect("the heir is one of the nodes");
     nodes[at].kill().expect("kill the leader");
+    // An election can outlast the client's default patience, so wait for it here.
+    eventually("the survivors to elect a leader", || {
+        client(&all, &["status"]).1.matches(" role=leader ").count() == 1
+    });
     assert_eq!(client_ok(&all, &["write", &second]), "wrote 1 points\n");
     assert_eq!(client_ok(&all, &sum_query(false)), sum_is(9));
     let failover_status = client_ok(&all, &["status"]);
