@@ -38,7 +38,7 @@ use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -119,10 +119,6 @@ struct Counters {
 impl Counters {
     fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn bump_if(counter: &AtomicU64, condition: bool) {
-        counter.fetch_add(u64::from(condition), Ordering::Relaxed);
     }
 }
 
@@ -272,8 +268,16 @@ impl Transport {
     }
 
     /// The next message received, waiting up to `timeout`.
+    // The Option API intentionally treats timeout and transport shutdown alike; callers
+    // observe shutdown through `failure` and `shutdown` instead.
+    #[allow(clippy::manual_ok_err)]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Message> {
-        self.inbox.lock().recv_timeout(timeout).ok()
+        match self.inbox.lock().recv_timeout(timeout) {
+            Ok(msg) => Some(msg),
+            // A disconnected inbox means the transport stopped; `failure` and
+            // `shutdown` report why.
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+        }
     }
 
     pub fn stats(&self) -> NetStats {
@@ -422,6 +426,9 @@ fn read_loop(mut input: AuthStream, inbox: &mpsc::Sender<Message>, max: usize, c
 }
 
 /// Sends the frames queued for one peer over a connection it keeps open.
+// Raft tolerates lost messages; connection errors are represented by the unreachable
+// counter and a later retry, not propagated out of this worker.
+#[allow(clippy::manual_ok_err)]
 fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, opts: NetOptions) {
     let mut conn: Option<AuthStream> = None;
     let mut retry_at = Instant::now();
@@ -431,7 +438,12 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
             return;
         }
         if conn.is_none() && Instant::now() >= retry_at {
-            conn = connect(addr, &opts, counters);
+            conn = match connect(addr, &opts, counters) {
+                Ok(stream) => Some(stream),
+                // Raft tolerates lost messages: an unreachable peer is retried
+                // later and its messages are counted as unreachable meanwhile.
+                Err(_) => None,
+            };
             retry_at = Instant::now() + opts.retry_after * u32::from(conn.is_none());
         }
         let Some(stream) = conn.as_mut() else {
@@ -450,21 +462,17 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
 
 /// Opens a connection to `addr`; with a secret, one that has passed the
 /// handshake.
-fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters) -> Option<AuthStream> {
-    let stream = TcpStream::connect_timeout(&addr, opts.connect_timeout).ok()?;
-    // A connection whose options cannot be set is unusable, just like a
-    // failed connect; the writer counts its messages as unreachable.
-    stream.set_nodelay(true).ok()?;
-    stream.set_write_timeout(Some(opts.write_timeout)).ok()?;
+fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters) -> io::Result<AuthStream> {
+    let stream = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(opts.write_timeout))?;
     let Some(secret) = &opts.secret else {
-        return Some(AuthStream::plain(stream));
+        return Ok(AuthStream::plain(stream));
     };
     // Only the handshake reads on this connection: it waits this long for the
     // other side.
-    stream.set_read_timeout(Some(opts.handshake_timeout)).ok()?;
-    let authenticated = AuthStream::connect(stream, secret, PURPOSE);
-    Counters::bump_if(&counters.auth_failed, authenticated.is_err());
-    authenticated.ok()
+    stream.set_read_timeout(Some(opts.handshake_timeout))?;
+    AuthStream::connect(stream, secret, PURPOSE).inspect_err(|_| Counters::bump(&counters.auth_failed))
 }
 
 #[cfg(test)]

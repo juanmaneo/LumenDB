@@ -266,6 +266,8 @@ fn nonce() -> [u8; NONCE] {
         *bytes = RandomState::new().build_hasher().finish().to_le_bytes();
     }
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // The time only adds entropy to the seed and counter; a clock set before
+    // 1970 contributes zero and the nonce stays unpredictable.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     hmac_sha256(
         b"lumendb nonce",

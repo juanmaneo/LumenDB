@@ -1,4 +1,5 @@
 //! `cargo xtask <task>`: thin wrapper around [`xtask::run`].
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 fn execute() -> anyhow::Result<String> {
     let args = std::env::args_os()

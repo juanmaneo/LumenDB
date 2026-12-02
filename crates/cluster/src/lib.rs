@@ -50,6 +50,7 @@
 //! **Reads.** [`ReplicatedDb::query`] reads this node's copy, which lags the
 //! leader by at most the entries not yet applied. [`ReplicatedDb::query_consistent`]
 //! is linearizable and served by the leader.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod client;
 
@@ -199,9 +200,12 @@ fn write_framed(path: &Path, payload: &[u8]) -> io::Result<()> {
 /// The note: the index, in one CRC-framed record. A missing or damaged note
 /// means 0: replay from the start of the log.
 fn read_note(path: &Path) -> io::Result<Index> {
-    Ok(read_framed(path)?
-        .and_then(|r| <[u8; 8]>::try_from(r).ok())
-        .map_or(0, u64::from_le_bytes))
+    Ok(match read_framed(path)?.map(<[u8; 8]>::try_from) {
+        Some(Ok(bytes)) => u64::from_le_bytes(bytes),
+        // Replay is harmless (see the crate docs), so a note of the wrong size
+        // only costs replaying the log from the start.
+        Some(Err(_)) | None => 0,
+    })
 }
 
 type Peers = BTreeMap<NodeId, SocketAddr>;
@@ -209,17 +213,26 @@ type Peers = BTreeMap<NodeId, SocketAddr>;
 /// The saved peers: one `id address` line each, in one framed record. A file
 /// that is missing, damaged or not what it should be has none.
 fn read_peers(path: &Path) -> io::Result<Peers> {
-    let parse = |text: String| -> Option<Peers> {
-        let line = |line: &str| {
-            let (id, addr) = line.split_once(' ')?;
-            Some((id.parse().ok()?, addr.parse().ok()?))
-        };
-        text.lines().map(line).collect()
+    let Some(record) = read_framed(path)? else {
+        return Ok(Peers::new());
     };
-    Ok(read_framed(path)?
-        .and_then(|r| String::from_utf8(r).ok())
-        .and_then(parse)
-        .unwrap_or_default())
+    // The saved peers only add to the ones the node is started with, and the
+    // file is rewritten right after; an unreadable list is dropped rather than
+    // keeping the node from starting.
+    let Ok(text) = String::from_utf8(record) else {
+        return Ok(Peers::new());
+    };
+    let mut peers = Peers::new();
+    for line in text.lines() {
+        let Some((id_text, addr_text)) = line.split_once(' ') else {
+            return Ok(Peers::new());
+        };
+        match (id_text.parse(), addr_text.parse()) {
+            (Ok(parsed_id), Ok(parsed_addr)) => peers.insert(parsed_id, parsed_addr),
+            (Err(_), _) | (_, Err(_)) => return Ok(Peers::new()),
+        };
+    }
+    Ok(peers)
 }
 
 fn write_peers(path: &Path, peers: &Peers) -> io::Result<()> {

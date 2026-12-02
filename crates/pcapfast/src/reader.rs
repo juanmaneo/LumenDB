@@ -309,6 +309,7 @@ pub fn parse_file(path: &Path, opts: &ParseOptions) -> Result<ParseStats> {
     // process truncates the capture concurrently we may fault, which is the
     // documented memmap2 caveat for input files (DB files are never mmapped).
     let map = unsafe { Mmap::map(&file)? };
+    // Best-effort: the advice only tunes read-ahead; parsing is correct without it.
     #[cfg(unix)]
     let _ = map.advise(memmap2::Advice::Sequential);
     parse_bytes(&map, opts)

@@ -34,6 +34,7 @@
 //!
 //! The cargo used can be overridden with `XTASK_CARGO` (the tests point it at
 //! a fake, so they never recurse into real builds), and git with `XTASK_GIT`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};

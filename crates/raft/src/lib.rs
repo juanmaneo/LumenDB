@@ -8,6 +8,7 @@
 //!
 //! The node's time is purely logical (Lamport clocks) — never the wall clock.
 //! Only [`Server`] ties a tick to real time.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod auth;
 pub mod clock;

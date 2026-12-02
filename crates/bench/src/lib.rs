@@ -4,6 +4,7 @@
 //! Every storage-backed command accepts `--fail-after N`, which makes the
 //! N-th filesystem operation (and all later ones) fail through flashkv's
 //! fault-injecting `Env` — a quick way to watch crash handling from a shell.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use cluster::client::Change;
 use cluster::{ClientServer, ClusterClient, ClusterOptions, ReplicatedDb, Reply, Request};

@@ -396,6 +396,7 @@ impl FileStorage {
             let old_snap =
                 name.starts_with(SNAP_PREFIX) & name.ends_with(".snap") & (Some(&name) != current.1.as_ref());
             if old_log | old_snap {
+                // Best-effort: a file that survives is garbage again at the next open.
                 let _ = env.remove(&dir.join(name));
             }
         }
@@ -501,6 +502,8 @@ impl Storage for FileStorage {
                 next.log.append(entries)?;
                 let gen = g.gen + 1;
                 let writer = write_log(&*self.env, &self.dir, &next, gen)?;
+                // Best-effort: the state file no longer points at the old log, so
+                // the next open removes it if this fails.
                 let _ = self.env.remove(&self.dir.join(log_name(g.gen)));
                 *g = Inner {
                     state: next,
@@ -525,6 +528,8 @@ impl Storage for FileStorage {
         write_snapshot(&*self.env, &self.dir, &snapshot)?;
         let gen = g.gen + 1;
         let writer = write_log(&*self.env, &self.dir, &next, gen)?;
+        // Best-effort: the state file no longer points at the old log and
+        // snapshot, so the next open removes whatever survives.
         let _ = self.env.remove(&self.dir.join(log_name(g.gen)));
         if let Some(old) = &g.state.snapshot {
             let _ = self.env.remove(&self.dir.join(snap_name(old.index)));

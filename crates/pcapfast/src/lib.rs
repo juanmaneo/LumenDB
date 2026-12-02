@@ -6,6 +6,7 @@
 //! scoped threads. Packets are never copied: link / IP / L4 headers are read
 //! in place from the mapping, and each thread aggregates into its own
 //! [`FlowTable`] and timeline which are merged at the end.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod error;
 pub mod flow;

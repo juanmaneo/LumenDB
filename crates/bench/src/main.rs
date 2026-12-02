@@ -1,4 +1,5 @@
 //! Thin wrapper around [`lumen_bench::run`].
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::io::Write as _;
 use std::process::ExitCode;
