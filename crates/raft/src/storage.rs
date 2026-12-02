@@ -670,7 +670,7 @@ mod tests {
         write_current_log(&dir, &[&encode_batch(&[e(2, 1)])]);
         let st = FileStorage::open(&dir).unwrap().load().unwrap();
         assert!(st.recovering && st.log.is_empty());
-        // State file without an intact copy.
+
         fs::write(dir.join(STATE_FILE), b"garbage").unwrap();
         assert!(FileStorage::open(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
@@ -914,7 +914,7 @@ mod tests {
         assert_eq!((st.log.base_index(), st.log.base_term()), (3, 2));
         assert_eq!(st.log.entries(), &[e(4, 2), e(5, 2)]);
         assert_eq!(st.snapshot.as_deref(), Some(&*snap(3, 2, b"three")));
-        // Appends continue after it, and so does a conflict rewrite.
+
         s.append_entries(&[e(6, 2)]).unwrap();
         s.append_entries(&[e(6, 3)]).unwrap();
         assert_eq!(s.load().unwrap().log.entries(), &[e(4, 2), e(5, 2), e(6, 3)]);

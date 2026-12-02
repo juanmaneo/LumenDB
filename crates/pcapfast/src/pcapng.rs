@@ -463,7 +463,6 @@ mod tests {
         let s = scan(&v, 1).unwrap();
         assert_eq!(s.cuts.len(), 7);
         assert_eq!((s.end_offset, s.torn), (v.len(), false));
-        // every cut parsed independently yields the same packets as one pass
         let mut pkts = Vec::new();
         for (i, (start, st)) in s.cuts.iter().enumerate() {
             let end = s.cuts.get(i + 1).map_or(v.len(), |c| c.0);

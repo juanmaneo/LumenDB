@@ -295,7 +295,7 @@ mod tests {
         let whole = Message::install_snapshot_chunk(1, 2, 4, &snap, (0, 6), 9);
         assert!(Arc::ptr_eq(whole.snapshot.as_ref().unwrap(), &snap));
         assert_eq!(whole, Message::install_snapshot(1, 2, 4, snap.clone(), 9));
-        // A part carries the metadata and its bytes, and says where it is.
+
         let part = Message::install_snapshot_chunk(1, 2, 4, &snap, (2, 5), 9);
         let chunk = part.snapshot.as_ref().unwrap();
         assert_eq!((chunk.index, chunk.term, &chunk.voters), (10, 3, &vec![1, 2]));
@@ -310,7 +310,7 @@ mod tests {
         let empty = Arc::new(Snapshot::default());
         let m = Message::install_snapshot_chunk(1, 2, 4, &empty, (0, 0), 0);
         assert!(Arc::ptr_eq(m.snapshot.as_ref().unwrap(), &empty));
-        // Progress.
+
         let p = Message::install_snapshot_progress(2, 1, 4, 10, (3, 6));
         assert_eq!(
             (p.msg_type, p.success, p.match_index),

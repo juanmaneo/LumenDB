@@ -269,7 +269,6 @@ mod tests {
             want.append(b[id].clone()).unwrap();
             assert_eq!(both, &want);
         }
-        // Bodies that do not agree on the type of a column: not a record.
         let mut other = Batch::default();
         other.insert(7, ColumnPoints::new(FieldType::Bool));
         assert!(decode(&record(&[encode_body(&a), encode_body(&other)])).is_err());

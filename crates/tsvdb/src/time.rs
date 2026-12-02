@@ -252,7 +252,6 @@ mod tests {
         }
         assert_eq!(parse_time("now-1h", i64::MIN), None);
         assert_eq!(parse_time("now+1h", i64::MAX), None);
-        // Every truncation of a valid instant is invalid, or a valid shorter one.
         let full = "2023-11-14T22:13:20.123456789+02:00";
         let valid: Vec<usize> = (0..full.len())
             .filter(|&n| parse_time(&full[..n], now).is_some())

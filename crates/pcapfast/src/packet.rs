@@ -205,7 +205,6 @@ mod tests {
         let mut bad_ihl = v4(PROTO_TCP, 0, &PORTS);
         bad_ihl[0] = 0x44;
         assert_eq!(ip(&bad_ihl), None);
-        // ethertype says IPv4 but the version nibble disagrees (both ways)
         assert_eq!(flow_key(1, &eth(&[ETHERTYPE_IPV4], &v6(PROTO_UDP, &PORTS))), None);
         assert_eq!(flow_key(1, &eth(&[ETHERTYPE_IPV6], &v4(PROTO_UDP, 0, &[0; 40]))), None);
     }

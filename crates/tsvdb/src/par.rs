@@ -122,9 +122,7 @@ mod tests {
         // the measurement, so the work is shared.
         let (_, threads) = run(4, 40, Duration::from_millis(1));
         assert!(threads.len() > 1, "{threads:?}");
-        // Not more threads than are allowed, and not the first one alone.
         assert!(threads.len() <= 4, "{threads:?}");
-        // One thread is no sharing at all.
         let (_, threads) = run(1, 40, Duration::from_millis(1));
         assert_eq!(threads.len(), 1);
     }

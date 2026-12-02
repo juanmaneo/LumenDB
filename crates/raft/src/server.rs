@@ -525,7 +525,7 @@ mod tests {
             Err(Error::NotLeader(Some(leader.node().id())))
         );
         assert!(leader.transport().stats().sent > 0);
-        // Waiting for an index that never comes times out.
+
         assert_eq!(
             leader.wait_applied(last + 100, Duration::from_millis(30)),
             Err(Error::Timeout)
@@ -567,7 +567,7 @@ mod tests {
             }
             l.inner.changed.notify_all();
             assert_eq!(waiter.join().unwrap(), Err(Error::NotLeader(Some(l.node().id()))));
-            // The server stops while a barrier waits.
+
             let waiter = scope.spawn(|| l.read_barrier(LONG));
             wait_until("the barrier to wait", || {
                 (!l.inner.state.lock().waiting.is_empty()).then_some(())
@@ -587,7 +587,7 @@ mod tests {
         let target = servers.iter().find(|s| s.node().id() != old_id).unwrap();
         let target_id = target.node().id();
         wait_for_leader_hint(target, old_id);
-        // Refused: the leader itself, a server that is not one, a follower.
+
         assert_eq!(
             old.transfer_leadership(old_id, LONG),
             Err(Error::Transfer("the target is this node"))
@@ -632,12 +632,12 @@ mod tests {
             Err(Error::Transfer("the target did not take over in time"))
         );
         assert_eq!(leader.node().transferring(), None);
-        // ... or the caller gives up first.
+
         assert_eq!(
             leader.transfer_leadership(target_id, Duration::from_millis(20)),
             Err(Error::Timeout)
         );
-        // The server stops while it waits, or has stopped.
+
         thread::scope(|scope| {
             let waiter = scope.spawn(|| leader.transfer_leadership(target_id, LONG));
             wait_until("the transfer to start", || leader.node().transferring());
@@ -662,7 +662,7 @@ mod tests {
         let second = new.propose(number(10)).unwrap();
         new.wait_applied(second, LONG).unwrap();
         assert_eq!(new.with_app(|c| c.sum), 11);
-        // The stopped server refuses everything.
+
         assert_eq!(old.propose(number(1)), Err(Error::Stopped));
         assert_eq!(old.wait_applied(99, Duration::from_millis(10)), Err(Error::Stopped));
         assert_eq!(old.read_barrier(Duration::from_millis(10)), Err(Error::Stopped));
@@ -698,13 +698,13 @@ mod tests {
                 .all(|s| s.node().voters() == vec![1, 2, 3, 4])
                 .then_some(())
         });
-        // The enlarged cluster keeps working, with the newcomer in it.
+
         let more = leader.propose(number(1000)).unwrap();
         for s in &servers {
             s.wait_applied(more, LONG).unwrap();
             assert_eq!(s.with_app(|c| c.sum), 1820);
         }
-        // A server that is removed stops being part of it.
+
         leader.node().remove_voter(4).unwrap();
         wait_until("removal", || (leader.node().voters() == vec![1, 2, 3]).then_some(()));
     }
@@ -816,7 +816,7 @@ mod tests {
             preload(&node);
             let s = Server::start(node, transport(), fails, opts(snapshot_every));
             wait_until("leadership", || (s.node().role() == NodeState::Leader).then_some(()));
-            // Something with data to apply, which also takes a snapshot.
+
             let _ = s.propose(number(1));
             let why = stopped_by(&s);
             assert_eq!(s.propose(number(2)), Err(Error::Stopped));
@@ -870,7 +870,7 @@ mod tests {
         for _ in 0..5 {
             assert!(peer.send(&bad));
         }
-        // The server carries on: it hears a leader and takes its entries.
+
         let append = Message::append_entries(2, 1, 1, 0, 0, vec![LogEntry::new(1, 1, number(7))], 1);
         wait_until("the entry to be applied", || {
             peer.send(&append);
@@ -888,7 +888,7 @@ mod tests {
         servers[0].shutdown();
         assert_eq!(servers[0].transport().peers().len(), 0);
         drop(servers);
-        // Nobody listens any more.
+
         wait_until("the port to close", || {
             std::net::TcpStream::connect(addr).is_err().then_some(())
         });

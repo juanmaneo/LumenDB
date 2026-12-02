@@ -486,13 +486,11 @@ mod tests {
         assert!(q.clone().range(5, 5).validate().is_err());
         assert!(q.clone().every(0).validate().is_err());
         assert!(q.clone().filter("k", "v").every(1).validate().is_ok());
-        // A fill needs an aggregate and a window.
         let filled = q.fill(Fill::Prev);
         assert!(filled.validate().is_err());
         assert!(filled.clone().agg(Agg::Sum).validate().is_err());
         assert!(filled.clone().every(5).validate().is_err());
         assert!(filled.agg(Agg::Sum).every(5).validate().is_ok());
-        // The latest point is a point, not an aggregate.
         let latest = Query::new("m", "f").latest();
         assert!(latest.validate().is_ok());
         assert!(latest.clone().agg(Agg::Sum).validate().is_err());
@@ -516,7 +514,6 @@ mod tests {
         for (agg, want) in expect {
             assert_eq!(evaluate(&p, &q.clone().agg(agg)).unwrap(), vec![(0, want)]);
         }
-        // Whole time range: one window starting at i64::MIN.
         let all = Query::new("m", "f").agg(Agg::Count);
         assert_eq!(evaluate(&p, &all).unwrap(), vec![(i64::MIN, FieldValue::UInt(3))]);
         assert!(evaluate(&[], &all).unwrap().is_empty());
@@ -643,7 +640,6 @@ mod tests {
         close(filled(&p, &lead.clone().fill(Fill::Prev)), &prev_to_the_end);
         assert_eq!(filled(&p, &lead.clone().fill(Fill::Linear)).len(), 8);
         assert_eq!(filled(&p, &lead.clone().fill(Fill::Value(0.0))).len(), 12);
-        // Windows anchored at the start of the range.
         let anchored = Query::new("m", "f")
             .range(5, 100)
             .align(Align::Start)
@@ -651,7 +647,6 @@ mod tests {
             .every(10);
         let rows = filled(&p, &anchored.fill(Fill::Value(0.0)));
         assert_eq!((rows[0], rows[1], rows[2].0, rows.len()), ((5, 1.0), (15, 0.0), 25, 10));
-        // No point, no row, whatever the fill.
         assert!(filled(&[], &q.fill(Fill::Value(1.0))).is_empty());
     }
 
@@ -715,7 +710,6 @@ mod tests {
         // A nanosecond window over decades is the case it is for.
         let huge = Query::new("m", "f").agg(Agg::Sum).every(1).fill(Fill::Prev);
         assert!(evaluate(&pts(&[(0, 1.0), (i64::MAX, 2.0)]), &huge).is_err());
-        // Without a fill, the same query is fine.
         assert_eq!(
             evaluate(&pts(&[(0, 1.0), (i64::MAX, 2.0)]), &Query { fill: None, ..huge })
                 .unwrap()
@@ -784,7 +778,6 @@ mod tests {
         assert_eq!(sum(&[]), 0.0);
         assert_eq!(sum(&[0.1; 10]), 1.0);
         assert_eq!([0.1; 10].iter().sum::<f64>(), 0.9999999999999999);
-        // Infinities and NaN are not turned into something else.
         assert_eq!(sum(&[1.0, f64::INFINITY]), f64::INFINITY);
         assert_eq!(sum(&[f64::INFINITY, 1.0]), f64::INFINITY);
         assert_eq!(sum(&[f64::NEG_INFINITY, 1.0]), f64::NEG_INFINITY);

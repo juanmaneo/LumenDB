@@ -1116,7 +1116,6 @@ mod tests {
             assert!(out.ends_with("3 rows\n"), "{out}");
             let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 0 --end 9223372036854775807 --every 3600000000000")).unwrap();
             assert!(out.contains("2000"), "{out}");
-            // The same with human units: calendar windows, and anchored at the start.
             for align in ["calendar", "start"] {
                 let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 1970-01-01 --end now+1d --every 1d --align {align}")).unwrap();
                 assert!(out.contains("2000"), "{align}: {out}");
@@ -1125,7 +1124,6 @@ mod tests {
             let out = cmd(&format!("query --db {db} --measurement traffic --field packets --agg sum --start 1970-01-01 --end now+1d --every 1d --fill 0")).unwrap();
             let rows = out.lines().count();
             assert!(out.contains("2000") && rows > 20_000, "{rows} rows");
-            // The newest point of each series, with its own timestamp; the top 2 of them.
             let out = cmd(&format!("query --db {db} --latest 1")).unwrap();
             assert!(out.lines().count() > 2, "{out}");
             assert!(
@@ -1139,7 +1137,6 @@ mod tests {
             assert_eq!(out, "0 rows\n");
             assert!(cmd(&format!("query --db {db} --start 5 --end 5")).is_err());
         }
-        // Torn tail is reported, not fatal.
         let cap = d.join("c.pcap");
         let bytes = std::fs::read(&cap).unwrap();
         std::fs::write(&cap, &bytes[..bytes.len() - 3]).unwrap();
@@ -1207,7 +1204,6 @@ mod tests {
         for size in ["64 bytes", "4096 bytes", "1048576 bytes"] {
             assert!(out.contains(&format!("{size}, 1 times:")), "{out}");
         }
-        // An engine that disagrees with the reference fails the command.
         let wrong = cpu::crc32c::Engine {
             name: "wrong",
             extend: |crc, data| !cpu::crc32c::extend(crc, data),
@@ -1247,7 +1243,6 @@ mod tests {
 
     #[test]
     fn the_cluster_demo_replicates_fails_over_and_reports_problems() {
-        // Three nodes: replicate, then lose the leader.
         let dir = tmp("demo");
         let kept = dir.join("kept");
         let out = cmd(&format!(
@@ -1271,14 +1266,12 @@ mod tests {
         );
         assert!(out.contains("the 2 survivors hold the same data: true\n"), "{out}");
         assert!(kept.join("1").join("raft").exists(), "--dir keeps the files");
-        // One node has nobody to fail over to; the files go when no --dir is given.
         let out = cmd("cluster-demo --nodes 1 --packets 200 --flows 2").unwrap();
         assert!(out.starts_with("1 nodes on loopback"), "{out}");
         assert!(out.contains("(a failover needs at least 3 nodes)"), "{out}");
         assert!(!std::env::temp_dir()
             .join(format!("lumendb-cluster-demo-{}", std::process::id()))
             .exists());
-        // Problems are reported: arguments, the directory, and no time to elect.
         assert_eq!(err("cluster-demo --nodes 0"), "--nodes must be between 1 and 7");
         assert_eq!(err("cluster-demo --nodes 8"), "--nodes must be between 1 and 7");
         assert_eq!(
@@ -1380,7 +1373,6 @@ mod tests {
             .to_string()
             .starts_with("bad database: invalid query"));
 
-        // Retention: an hour of data kept, on every node.
         assert_eq!(
             c("retain --keep 1h").unwrap(),
             "dropped what ends before -3599999999980 ns since 1970, on every node\n"
@@ -1390,7 +1382,6 @@ mod tests {
             "no data: nothing to drop\n"
         );
 
-        // Membership: the leader does it or says why not.
         assert_eq!(c("add-learner 2").unwrap(), "added\n");
         assert_eq!(c("remove-learner 2").unwrap(), "removed\n");
         let refused = "refused raft: membership change refused: ";
@@ -1403,7 +1394,6 @@ mod tests {
             format!("{refused}not a learner, add it as one first")
         );
         assert_eq!(c("peer 9 127.0.0.1:9").unwrap(), format!("{node}: ok\n"));
-        // Leadership: nobody to hand it to in a cluster of one.
         assert_eq!(
             c("transfer 1").unwrap_err().to_string(),
             "refused raft: leadership transfer failed: the target is this node"
@@ -1443,8 +1433,6 @@ mod tests {
             .to_string()
             .contains("No such file"));
 
-        // Nodes that are down: shown by `status`, fatal for `peer`; and
-        // nothing to talk to at all is an error.
         let dead = TcpListener::bind(loopback()).unwrap().local_addr().unwrap();
         let mixed = format!("client --nodes {dead},{node} --patience-ms 50");
         let status = cmd(&format!("{mixed} status")).unwrap();
@@ -1454,8 +1442,6 @@ mod tests {
         assert!(e.starts_with("1 of 2 nodes failed:\n"), "{e}");
         assert!(e.contains(&format!("{dead}: unreachable: ")), "{e}");
         assert!(e.contains(&format!("{node}: ok")), "{e}");
-        // `ping` is a health check: it fails too, and says which node did not
-        // answer and which did.
         let e = err(&format!("{mixed} ping"));
         assert!(e.starts_with("1 of 2 nodes failed:\n"), "{e}");
         assert!(e.contains(&format!("{dead}: unreachable: ")), "{e}");
@@ -1535,12 +1521,10 @@ mod tests {
             ("--snapshot-every z", "--snapshot-every: invalid number \"z\""),
             ("--snapshot-chunk z", "--snapshot-chunk: invalid number \"z\""),
             ("--timeout-ms z", "--timeout-ms: invalid number \"z\""),
-            // a node that is not among the voters it is asked to start
             ("--voters 2,3", "raft: node not in peer set"),
         ] {
             assert_eq!(err(&format!("{base} {extra}")), want, "{extra}");
         }
-        // The client port is taken.
         let taken = TcpListener::bind(loopback()).unwrap();
         let e = err(&format!(
             "serve --id 1 --dir {} --raft 127.0.0.1:0 --client {}",
@@ -1601,14 +1585,12 @@ mod tests {
                 ))
             };
             assert_eq!(c(&good, "ping").unwrap(), format!("{addr}: PONG\n"));
-            // Another secret: nothing is answered, and the client is told why.
             let e = c(&other, "ping").unwrap_err().to_string();
             assert!(e.starts_with("1 of 1 nodes failed:"), "{e}");
             assert!(e.contains("same secret"), "{e}");
             let status = c(&other, "status").unwrap();
             assert!(status.starts_with(&format!("{addr}: unreachable: ")), "{status}");
             assert!(c(&other, "shutdown").is_err());
-            // None at all.
             let e = err(&format!(
                 "client --nodes {addr} --timeout-ms 400 --patience-ms 100 ping"
             ));
@@ -1657,7 +1639,6 @@ mod tests {
         assert_eq!(out, "dropped 1 chunks that end before 86400000000000 ns since 1970\n");
         assert_eq!(rows("cpu", "usage"), "cpu,host=a\t90000000000000\t2\n1 rows\n");
         assert_eq!(rows("mem", "free"), "mem,host=a\t1000000000000\t3u\n1 rows\n");
-        // Without a measurement, all of them; and again: nothing is left to drop.
         let out = cmd(&format!("retain --db {db} --keep 1h")).unwrap();
         assert_eq!(out, "dropped 1 chunks that end before 86400000000000 ns since 1970\n");
         assert_eq!(rows("mem", "free"), "0 rows\n");

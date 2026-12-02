@@ -626,7 +626,6 @@ mod tests {
     fn roundtrip_every_type() {
         for values in samples() {
             let ty = values[0].field_type();
-            // Irregular timestamps, including negative and huge jumps.
             let ts = [-7, 0, 10, 20, 30, 1_000_000_007, i64::MAX - 1, i64::MAX, 40, 50];
             let pts: Vec<(i64, FieldValue)> = ts.iter().copied().zip(values).collect();
             let chunk = Chunk::from_points(ty, pts.clone()).unwrap();
@@ -721,7 +720,6 @@ mod tests {
                 c.push(values[0].clone()).unwrap();
                 c
             });
-            // Points out of order and written twice, of every type.
             let ts = [5, 1, 5, 3];
             let shuffled: Vec<(i64, FieldValue)> = ts.iter().copied().zip(values.clone()).collect();
             let want = normalize(shuffled.clone());
@@ -766,7 +764,6 @@ mod tests {
             .numbers
             .unwrap();
         assert_eq!((n.first.value(), n.sum), (FieldValue::UInt(u64::MAX), u64::MAX as f64));
-        // Every type, as it is stored, and back; text and booleans have no numbers.
         for values in samples() {
             let ty = values[0].field_type();
             let pts: Vec<(i64, FieldValue)> = (-3..).zip(values).collect();
@@ -774,7 +771,6 @@ mod tests {
             assert_eq!(stats.numbers.is_some(), !matches!(ty, FieldType::Bool | FieldType::Str));
             assert_eq!(ChunkStats::decode(&stats.encode()).unwrap(), stats, "{ty:?}");
         }
-        // A chunk with nothing in it has nothing to say.
         assert_eq!(Chunk::from_points(FieldType::Float, Vec::new()).unwrap().stats(), None);
     }
 

@@ -460,7 +460,7 @@ mod tests {
             assert_eq!(err, Error::LogInconsistency(LogError::NotAboveBase { index, base: 2 }));
             assert_eq!(a, before);
         }
-        // Reading and appending past a base.
+
         assert_eq!(a.entries_after(2, 4).unwrap(), vec![e(3, 2), e(4, 2)]);
         assert_eq!(a.entries_after(3, 4).unwrap(), vec![e(4, 2)]);
         assert!(a.entries_after(1, 4).is_err(), "below the base");
@@ -516,7 +516,7 @@ mod tests {
         // A conflicting suffix takes its configuration back to the one before.
         l.append(&[e(4, 3)]).unwrap();
         assert_eq!((l.voters(), l.config_index()), (&[1, 2, 3, 4][..], 2));
-        // Truncating, appending a replacement.
+
         l.append(&[c(3, 4, &[2, 3])]).unwrap();
         assert_eq!((l.voters(), l.config_index(), l.last_index()), (&[2, 3][..], 3, 3));
         l.truncate_after(1);

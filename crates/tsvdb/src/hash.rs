@@ -38,7 +38,6 @@ mod tests {
             m.insert(k, k * 2);
         }
         assert!((0..10_000).all(|k| m[&k] == k * 2));
-        // The low bits of the hashes of consecutive numbers are not all alike.
         let low: std::collections::HashSet<u64> = (0..1000u64)
             .map(|k| {
                 let mut h = Fast::default();
@@ -48,7 +47,6 @@ mod tests {
             .collect();
         let distinct = low.len();
         assert!(distinct > 128, "{distinct}");
-        // Bytes hash too, for whatever else is a key.
         let mut bytes: FastMap<&[u8], u8> = FastMap::default();
         bytes.insert(b"ab", 1);
         bytes.insert(b"ba", 2);

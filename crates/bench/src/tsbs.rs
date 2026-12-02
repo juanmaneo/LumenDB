@@ -230,7 +230,6 @@ fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
         .map_err(Into::into)
 }
 
-/// The size of the files in `dir`.
 fn disk_bytes(dir: &str) -> u64 {
     let files = std::fs::read_dir(Path::new(dir)).into_iter().flatten().flatten();
     files.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
@@ -367,7 +366,6 @@ mod tests {
                 assert!((0.0..=100.0).contains(&v.as_f64().unwrap()));
             }
         }
-        // Another seed, other values.
         make(&b, 2);
         assert_ne!(text, std::fs::read_to_string(&b).unwrap());
         std::fs::remove_dir_all(&d).unwrap();
@@ -413,7 +411,6 @@ mod tests {
         ] {
             assert_eq!(err(args), want, "{args}");
         }
-        // Not a place a file can be made.
         assert!(cmd("gen-cpu /nonexistent-dir/x.lp").is_err());
         // A full disk (/dev/full), when a batch is written and when the last bytes are.
         assert!(cmd("gen-cpu /dev/full --hosts 100 --hours 1").is_err());
@@ -451,7 +448,6 @@ mod tests {
         assert!(out.contains("   40 rows\n"), "{out}");
         assert!(out.contains("   8 rows\n"), "{out}");
         assert!(out.contains("\ndisk: "), "{out}");
-        // Queries on what is there: the same rows, and no ingestion.
         let again = cmd(&format!(
             "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --runs 1 --ingest 0 --sync 0",
             d.display()
@@ -486,14 +482,12 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&d).unwrap();
-        // One case.
         let one = cmd(&format!(
             "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --runs 1 --ingest 0 --sync 0 --only lastpoint",
             d.display()
         ))
         .unwrap();
         assert!(one.contains("  lastpoint") && !one.contains("groupby"), "{one}");
-        // No runs, no queries.
         let out = cmd(&format!(
             "tsdb-bench --db {} --hosts 2 --hours 1 --interval 10m --runs 0 --sync 0",
             d.display()

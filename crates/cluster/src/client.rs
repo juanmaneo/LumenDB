@@ -1114,7 +1114,7 @@ mod tests {
             assert_eq!(read_request(&mut input).unwrap(), Some(req.clone()), "{req:?}");
             assert!(input.is_empty(), "{req:?} left bytes behind");
         }
-        // They follow each other on one connection.
+
         let stream: Vec<u8> = all_requests().iter().flat_map(Request::encode).collect();
         let mut input = &stream[..];
         for req in all_requests() {
@@ -1206,7 +1206,7 @@ mod tests {
             assert_eq!(&read_reply(&mut input).unwrap(), reply);
         }
         assert!(input.is_empty());
-        // Text that has a newline in it stays one line.
+
         assert_eq!(Reply::Ok("two\nlines\r".to_string()).encode(), b"OK two lines \n");
     }
 
@@ -1244,7 +1244,6 @@ mod tests {
 
     #[test]
     fn a_connection_that_fails_is_an_error() {
-        // `head` arrives, then the connection breaks.
         let after = |head: &'static [u8]| BufReader::new(head.chain(Broken));
         for (what, e) in [
             ("a request", read_request(&mut after(b"")).unwrap_err()),
@@ -1378,7 +1377,6 @@ mod tests {
         let bad = retain(None, 0);
         assert!(bad.to_string().starts_with("bad database: invalid query"), "{bad}");
 
-        // Nobody to hand leadership to in a cluster of one.
         assert_eq!(
             run(Request::Transfer(1)).to_string(),
             "refused raft: leadership transfer failed: the target is this node"
@@ -1506,7 +1504,6 @@ mod tests {
             assert_eq!(reply, want);
         }
 
-        // Stopping closes the connections that are idle, and is idempotent.
         let mut idle = TcpStream::connect(n.addr()).unwrap();
         n.gate.stop();
         n.gate.stop();
@@ -1527,10 +1524,10 @@ mod tests {
                 Reply::Ok("stopping".to_string())
             );
             waiter.join().unwrap();
-            // The connection ends after SHUTDOWN.
+
             assert!(client.call(&Request::Ping).is_err());
         });
-        // It stays shut down.
+
         n.gate.wait_shutdown();
     }
 
@@ -1605,7 +1602,6 @@ mod tests {
             (copies.iter().all(|(_, reply)| reply.as_ref().ok() == Some(&copy))).then_some(())
         });
 
-        // A client has to know it, and gets told when it does not.
         let short = Duration::from_millis(300);
         let wrong = Client::connect_with(addrs[0], short, Some(&other_secret()))
             .err()
@@ -1626,7 +1622,7 @@ mod tests {
         raw.read_exact(&mut [0u8; 32]).unwrap();
         raw.write_all(&[0xAA; 100]).unwrap();
         assert_eq!(raw.read(&mut [0u8; 1]).unwrap_or(0), 0);
-        // Nothing of that got in, and the cluster is as it was.
+
         assert_eq!(c.call(&local).unwrap(), copy);
         assert_eq!(
             c.each(&Request::Ping).iter().filter(|(_, reply)| reply.is_ok()).count(),
@@ -1642,7 +1638,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("same secret"), "{e}");
-        // And the server is as it was.
+
         let mut client = Client::connect(nodes[0].addr(), LONG).unwrap();
         assert_eq!(client.call(&Request::Ping).unwrap(), Reply::Ok("PONG".to_string()));
     }
@@ -1659,7 +1655,7 @@ mod tests {
                 text: "unknown".to_string()
             }
         );
-        // A request that any node answers does not need one.
+
         assert_eq!(c.call(&Request::Ping).unwrap(), Reply::Ok("PONG".to_string()));
 
         let patience = Duration::from_millis(50);

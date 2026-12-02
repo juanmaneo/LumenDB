@@ -183,7 +183,6 @@ mod tests {
         let mut o = opts();
         o.compact_min_chunks = 3;
         let db = Db::open(&dir, o).unwrap();
-        // Three flushes of the same partition, with an overwrite.
         for (ts, v) in [(1, 1.0), (2, 2.0), (1, 7.0)] {
             db.write_points(&[cpu("a", ts, v), cpu("b", ts, v)]).unwrap();
             db.flush().unwrap();

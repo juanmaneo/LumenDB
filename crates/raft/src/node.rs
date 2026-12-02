@@ -1709,14 +1709,14 @@ mod tests {
     fn storage_failures_surface_and_leave_state_unchanged() {
         let cfg = || Config::cluster(1, vec![1, 2, 3]);
         assert!(Node::new(cfg(), Failing::new(0)).is_err());
-        // Higher term seen.
+
         let n = Node::new(cfg(), Failing::new(1)).unwrap();
         assert!(n.step(Message::append_entries(2, 1, 4, 0, 0, vec![], 0)).is_err());
         assert_eq!(n.term(), 0);
-        // Granting a vote.
+
         let n = Node::new(cfg(), Failing::new(1)).unwrap();
         assert!(n.step(Message::request_vote(2, 1, 0, 0, 0)).is_err());
-        // Appending as follower.
+
         let n = Node::new(cfg(), Failing::new(2)).unwrap();
         n.step(Message::append_entries(2, 1, 0, 0, 0, vec![entry(1, 0, b"a")], 0))
             .unwrap();
@@ -1740,7 +1740,7 @@ mod tests {
         assert!(errs > 0);
         assert_eq!(n.role(), NodeState::Candidate);
         assert!(n.log_snapshot().1.is_empty());
-        // Proposing.
+
         let n = Node::new(Config::single(1), Failing::new(3)).unwrap();
         leader_of(&n, 20);
         assert!(n.propose(b"x".to_vec()).is_err());
@@ -2117,7 +2117,7 @@ mod tests {
         assert!(n.step(m).is_err());
         assert!(n.recovering());
         assert_eq!(n.snapshot_index(), 4);
-        // Compacting.
+
         // (the budget covers load, the vote, the empty entry and two proposals)
         let n = Node::new(Config::single(1), Failing::new(5)).unwrap();
         leader_of(&n, 20);
@@ -2150,7 +2150,6 @@ mod tests {
         assert_eq!(net.snapshots[(lag - 1) as usize].len(), 1);
         assert_eq!(net.snapshots[(lag - 1) as usize][0].data, b"state");
         assert_eq!(net.node(lag).commit_index(), applied);
-        // It keeps replicating normally from there.
         net.node(leader).propose(b"after".to_vec()).unwrap();
         net.run(20, &[]);
         let want = net.node(leader).log_snapshot().1;
@@ -2410,7 +2409,7 @@ mod tests {
             .step(Message::install_snapshot_progress(3, 1, t, 2, (4, 10)))
             .unwrap();
         assert_eq!(chunk_data(&r[0]).0, 4);
-        // The leader commits one more entry and snapshots again.
+
         node.propose(b"y".to_vec()).unwrap();
         node.step(Message::append_entries_reply(2, 1, t, true, 3)).unwrap();
         assert_eq!(node.tick().unwrap().committed.len(), 1);
@@ -2422,7 +2421,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].last_log_index, r[0].snap_offset, r[0].snap_total), (3, 0, 10));
         assert_eq!(r[0].snapshot.as_ref().unwrap().data, b"ABCD");
-        // Its answers continue it.
+
         let r = node
             .step(Message::install_snapshot_progress(3, 1, t, 3, (4, 10)))
             .unwrap();
@@ -2505,7 +2504,6 @@ mod tests {
             assert_eq!(got[0].index, applied);
             assert_eq!(net.node(lag).snapshot_index(), applied);
             assert_eq!(net.node(lag).commit_index(), applied);
-            // It keeps replicating normally from there.
             net.node(leader).propose(b"after".to_vec()).unwrap();
             net.run(20, &[]);
             assert_eq!(net.node(lag).log_snapshot().1, net.node(leader).log_snapshot().1);
@@ -2543,7 +2541,7 @@ mod tests {
             net.node(old).propose(b"x".to_vec()),
             Err(Error::NotLeader(Some(target)))
         );
-        // The new leader takes writes, and every log agrees.
+
         net.node(target).propose(b"after".to_vec()).unwrap();
         net.run(10, &[]);
         let want = net.node(target).log_snapshot().1;
@@ -2557,7 +2555,7 @@ mod tests {
     #[test]
     fn a_transfer_waits_for_the_target_to_have_the_log_and_is_abandoned_in_time() {
         let node = Node::new(classic(1, vec![1, 2, 3]), MemoryStorage::new()).unwrap();
-        // Not a leader yet.
+
         assert_eq!(node.transfer_leadership(2), Err(Error::NotLeader(None)));
         campaign(&node);
         let t = node.term();
@@ -2885,7 +2883,7 @@ mod tests {
         assert_eq!(f.remove_learner(4), Err(not_leader()));
         assert_eq!(f.add_voter(4), Err(not_leader()));
         assert_eq!(f.remove_voter(1), Err(not_leader()));
-        // What the leader refuses.
+
         assert_eq!(net.node(leader).add_learner(leader), refused("this node is the leader"));
         assert_eq!(net.node(leader).add_learner(follower), refused("already a voter"));
         assert_eq!(net.node(leader).remove_learner(4), refused("not a learner"));
@@ -2907,7 +2905,7 @@ mod tests {
         );
         assert!(joiner.voters().is_empty());
         assert_eq!(net.node(leader).voters(), vec![1, 2, 3]);
-        // It can be dropped again, and picked up again.
+
         net.node(leader).remove_learner(4).unwrap();
         assert!(net.node(leader).learners().is_empty());
         net.node(leader).add_learner(4).unwrap();

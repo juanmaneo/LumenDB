@@ -102,7 +102,6 @@ fn client(nodes: &str, rest: &[&str]) -> (bool, String) {
     (out.status.success(), text + &String::from_utf8_lossy(&out.stderr))
 }
 
-/// Like `client`, for a command that must succeed.
 fn client_ok(nodes: &str, rest: &[&str]) -> String {
     let (ok, text) = client(nodes, rest);
     assert!(ok, "bench client {rest:?} failed: {text}");
@@ -114,7 +113,6 @@ fn addrs(nodes: &[Node]) -> String {
     all.join(",")
 }
 
-/// The id of the node whose `status` line says it is the leader.
 fn leader_id(status: &str) -> u64 {
     let line = status.lines().find(|l| l.contains(" role=leader ")).unwrap();
     let id = line.split_whitespace().find_map(|w| w.strip_prefix("id=")).unwrap();
@@ -156,7 +154,6 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
     }
     assert_eq!(client_ok(&all, &["write", &first]), "wrote 2 points\n");
     assert_eq!(client_ok(&all, &sum), sum_is(4));
-    // Every node ends up with the data.
     for n in &nodes {
         eventually("a node to have the write", || {
             let mut args = sum.to_vec();
@@ -170,8 +167,6 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
     let pong = client_ok(&all, &["ping"]);
     assert_eq!(pong.matches(": PONG\n").count(), 3, "{pong}");
 
-    // Leadership is handed to another node on request, and the cluster goes
-    // on with it.
     let heir = (1..=3).find(|&id| id != leader_id(&status)).unwrap();
     assert_eq!(client_ok(&all, &["transfer", &heir.to_string()]), "transferred\n");
     eventually("the heir to lead alone", || {
@@ -179,8 +174,6 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
         status.matches(" role=leader ").count() == 1 && leader_id(&status) == heir
     });
 
-    // Kill the leader without any goodbye. The others elect a new one, and
-    // the client goes around the node that is gone.
     let leader_id = heir;
     let at = nodes.iter().position(|n| n.id == leader_id).unwrap();
     nodes[at].child.kill().unwrap();
@@ -190,7 +183,6 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
     let status = client_ok(&all, &["status"]);
     assert_eq!(status.matches("unreachable").count(), 1, "{status}");
     assert_eq!(status.matches(" role=leader ").count(), 1, "{status}");
-    // A health check fails while a node is down, and says which.
     let (ok, text) = client(&all, &["ping"]);
     assert!(!ok && text.contains("1 of 3 nodes failed:"), "{text}");
     assert_eq!(
@@ -230,7 +222,6 @@ fn processes_form_a_cluster_that_replicates_fails_over_and_grows() {
         client(&nodes[3].client, &args) == (true, sum_is(9))
     });
 
-    // Stopping every node ends the processes.
     let stopped = client_ok(&all, &["shutdown"]);
     assert_eq!(stopped.matches(": stopping").count(), 4, "{stopped}");
     for n in &mut nodes {
@@ -315,7 +306,6 @@ fn processes_with_a_secret_answer_only_those_who_have_it() {
     args.extend(sum);
     assert_eq!(client_ok(&all, &args), sum_is);
 
-    // The secret stops them all.
     assert_eq!(with(&["shutdown"]).matches(": stopping").count(), 3);
     for n in &mut nodes {
         assert!(n.child.wait().unwrap().success());

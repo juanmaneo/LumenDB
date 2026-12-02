@@ -742,14 +742,14 @@ mod tests {
         assert_eq!(leader.query_consistent(&q, LONG).unwrap().len(), 1);
         let err = follower.query_consistent(&q, LONG).unwrap_err();
         assert_eq!(err.to_string(), hint);
-        // Points are written the same way, and a write of none is a no-op.
+
         let point = Point::new("cpu")
             .tag("host", "p")
             .field("usage", FieldValue::Float(7.0));
         assert_eq!(leader.write_points(&[point.clone(), point.at(5)], LONG).unwrap(), 2);
         assert_eq!(leader.write_points(&[], LONG).unwrap(), 0);
         same_everywhere(&c, &usage("p"), 2);
-        // A query that is no query is the caller's error, on any node.
+
         let err = leader.query(&q.clone().range(5, 5)).unwrap_err();
         assert!(err.to_string().starts_with("database: invalid query"), "{err}");
         assert_eq!(leader.stats().refused_entries, 0);
@@ -771,7 +771,7 @@ mod tests {
             c.up().all(|n| n.stats().refused_entries == 1).then_some(())
         });
         assert_eq!(same_everywhere(&c, &usage("a"), 1).len(), 1);
-        // Nothing stopped: the next write goes through.
+
         assert_eq!(c.write("cpu,host=a usage=3 30"), 1);
         same_everywhere(&c, &usage("a"), 2);
         assert!(leader.server().failure().is_none());
@@ -782,7 +782,7 @@ mod tests {
         let c = Cluster::start("retain", 3, 0, fast(0));
         let leader = c.leader();
         let hour = 3_600_000_000_000;
-        // No data: nothing to keep, nothing to drop, and nothing in the log.
+
         assert_eq!(c.retain(None, hour), None);
         let before = leader.server().node().commit_index();
         assert_eq!(c.retain(None, hour), None);
@@ -795,7 +795,7 @@ mod tests {
         let rows = same_everywhere(&c, &usage("a"), 1);
         assert_eq!(rows[0].ts, 90_000_000_000_000);
         same_everywhere(&c, &Query::new("mem", "free"), 1);
-        // Everything: now mem goes too.
+
         assert_eq!(c.retain(None, hour), Some(24 * hour));
         same_everywhere(&c, &Query::new("mem", "free"), 0);
         same_everywhere(&c, &usage("a"), 1);
@@ -842,7 +842,6 @@ mod tests {
 
     #[test]
     fn a_new_node_is_brought_up_from_a_snapshot() {
-        // In chunks of a few bytes, and in one piece.
         for (name, chunk) in [("snapshot-chunks", 16), ("snapshot-whole", 0)] {
             brought_up_from_a_snapshot(name, chunk);
         }
@@ -873,7 +872,7 @@ mod tests {
                 .all(|n| n.server().node().voters() == vec![1, 2, 3, 4])
                 .then_some(())
         });
-        // It takes part from now on.
+
         c.write("cpu,host=a usage=99 99");
         same_everywhere(&c, &usage("a"), 13);
         assert_eq!(newcomer.stats().refused_entries, 0);
@@ -888,8 +887,7 @@ mod tests {
         let asked = client::execute(old, &Request::Transfer(target), LONG);
         assert_eq!(asked, Reply::Ok("transferred".to_string()));
         assert_eq!(c.leader().id(), target);
-        // A write goes to the new leader and reaches every copy, and the old
-        // leader says where to go.
+
         c.write("cpu,host=a usage=2 20\n");
         same_everywhere(&c, &usage("a"), 2);
         let err = old.write_lines("cpu,host=a usage=3 30", LONG).unwrap_err();
@@ -905,7 +903,7 @@ mod tests {
         c.write("cpu,host=a usage=1 10");
         let old = c.leader().id();
         c.stop(old);
-        // The two that remain elect a leader and carry on.
+
         assert_eq!(c.write("cpu,host=a usage=2 20"), 1);
         same_everywhere(&c, &usage("a"), 2);
         c.restart(old);
@@ -940,11 +938,11 @@ mod tests {
             let opened = ReplicatedDb::open(d, id, listen, voters, &[], fast(0));
             opened.err().unwrap().to_string()
         };
-        // The directory cannot be created.
+
         fs::write(dir.join("file"), b"x").unwrap();
         let err = open(&dir.join("file").join("n"), 1, free_addr(), &[1]);
         assert!(err.starts_with("io: "), "{err}");
-        // The Raft state, or the database, is not where it should be.
+
         let node = dir.join("a");
         fs::create_dir_all(&node).unwrap();
         fs::write(node.join("raft"), b"x").unwrap();
@@ -953,13 +951,13 @@ mod tests {
         fs::create_dir_all(&node).unwrap();
         fs::write(node.join("db"), b"x").unwrap();
         assert!(open(&node, 1, free_addr(), &[1]).starts_with("database: "));
-        // This node is not one of the voters.
+
         let err = open(&dir.join("c"), 9, free_addr(), &[1, 2]);
         assert_eq!(err, "raft: node not in peer set");
         // The address is not this machine's.
         let elsewhere: SocketAddr = "192.0.2.1:0".parse().unwrap();
         assert!(open(&dir.join("d"), 1, elsewhere, &[1]).starts_with("io: "));
-        // Errors say what they are.
+
         for (e, want) in [
             (Error::from(raft::Error::Timeout), "raft: timed out"),
             (Error::from(io::Error::other("full")), "io: full"),
@@ -1043,11 +1041,11 @@ mod tests {
         assert!(shared.refused.lock()[&2].contains("schema conflict"));
         assert!(shared.refused.lock()[&3].contains("line 1"));
         assert_eq!(shared.applied(), 3, "a refused entry is applied too");
-        // The note follows after NOTE_EVERY entries, and read_note reads it.
+
         assert_eq!(read_note(&shared.note), 0);
         app.apply(&entry(NOTE_EVERY + 3, "cpu,host=a usage=4 40\n")).unwrap();
         assert_eq!(read_note(&shared.note), NOTE_EVERY + 3);
-        // Old refusals are forgotten beyond a limit.
+
         for i in 0..KEPT_REFUSALS as u64 + 5 {
             shared.refuse(1_000 + i, "x".into());
         }
@@ -1112,7 +1110,7 @@ mod tests {
         let err = app.apply(&entry(1, "cpu,host=a usage=1 10\n")).unwrap_err();
         assert!(err.starts_with("storage"), "{err}");
         assert_eq!(app.shared.applied(), 0);
-        // So is a note that cannot be written.
+
         let (mut app, dir2) = app_with_bad_note("note-apply");
         let err = app
             .apply(&entry(NOTE_EVERY + 1, "cpu,host=a usage=1 10\n"))
@@ -1177,7 +1175,7 @@ mod tests {
         };
         target.restore(&nothing).unwrap();
         assert_eq!(shared.applied(), 5);
-        // A snapshot needs the note to be writable, and a database that works.
+
         let (mut stuck, dir_d) = app_with_bad_note("note-snapshot");
         assert!(stuck.snapshot().is_err());
         let fault = Arc::new(FaultEnv::new(Arc::new(OsEnv)));
@@ -1211,7 +1209,7 @@ mod tests {
         fault.fail_after(0);
         assert!(target.restore(&snapshot).is_err());
         assert_eq!(target.shared.applied(), 0);
-        // A note that cannot be written after the restore fails it too.
+
         let (mut target, dir_c) = app_with_bad_note("note-restore");
         assert!(target.restore(&snapshot).is_err());
         for d in [dir_a, dir_b, dir_c] {
@@ -1287,11 +1285,11 @@ mod tests {
         let open = |known: &[(NodeId, SocketAddr)]| ReplicatedDb::open(&dir, 1, any_local(), &[1], known, fast(0));
         let node = open(&[(2, two)]).unwrap();
         assert_eq!(peers(&node), [(2, two)].into());
-        // Told afterwards: saved as well.
+
         node.set_peer(3, three).unwrap();
         assert_eq!(peers(&node), [(2, two), (3, three)].into());
         drop(node);
-        // A restart without being told finds both again.
+
         let node = open(&[]).unwrap();
         assert_eq!(peers(&node), [(2, two), (3, three)].into());
         assert_eq!(read_peers(&dir.join("peers")), peers(&node));
@@ -1311,7 +1309,7 @@ mod tests {
         assert!(err.to_string().starts_with("io: "), "{err}");
         assert_eq!(peers(&node), [(5, two), (6, three)].into());
         drop(node);
-        // ... and so can saving at the start, which stops the node opening.
+
         let err = open(&[(7, four)]).err().unwrap().to_string();
         assert!(err.starts_with("io: "), "{err}");
         let _ = fs::remove_dir_all(dir);

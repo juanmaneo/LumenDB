@@ -139,8 +139,6 @@ mod tests {
         assert_eq!(all.len(), 2);
     }
 
-    /// The fused algorithm is CRC32C whatever its shape, including several
-    /// accumulators and a single stream.
     #[test]
     fn every_shape_is_crc32c() {
         assert!(Sse42::detect().is_some());

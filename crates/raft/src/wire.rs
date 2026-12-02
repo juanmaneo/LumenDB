@@ -283,7 +283,7 @@ mod tests {
         for m in samples() {
             assert_eq!(decode(&payload(&m)).unwrap(), m, "{m:?}");
         }
-        // Frames follow each other on a stream, which then ends cleanly.
+
         let mut stream = Vec::new();
         for m in samples() {
             stream.extend(encode(&m));
@@ -372,7 +372,7 @@ mod tests {
         let mut lie = framed.clone();
         lie[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_frame(&mut &lie[..], MAX_FRAME).is_err());
-        // Reading in small pieces gives the same result.
+
         struct Dribble<'a>(&'a [u8]);
         impl Read for Dribble<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -384,7 +384,7 @@ mod tests {
         }
         let got = read_frame(&mut Dribble(&framed), MAX_FRAME).unwrap().unwrap();
         assert_eq!(decode(&got).unwrap(), samples()[3]);
-        // Errors of the stream itself surface.
+
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -392,7 +392,7 @@ mod tests {
             }
         }
         assert_eq!(read_frame(&mut Broken, MAX_FRAME).unwrap_err().to_string(), "reset");
-        // ... also in the middle of a frame, after its header.
+
         struct BreaksAfterHeader(Vec<u8>);
         impl Read for BreaksAfterHeader {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

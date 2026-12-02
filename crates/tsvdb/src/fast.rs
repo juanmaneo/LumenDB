@@ -45,7 +45,6 @@ fn split(line: &str) -> Option<(&str, &str, Option<&str>)> {
         None => Some((&line[..first], rest, None)),
         Some(i) if bytes[i] == b' ' => {
             let time = &rest[i + 1..];
-            // Nothing special after the timestamp, which is a number.
             let plain = time.bytes().all(|b| b.is_ascii_digit() | (b == b'-'));
             plain.then_some((&line[..first], &rest[..i], Some(time)))
         }
@@ -400,7 +399,6 @@ mod tests {
     fn anything_else_is_left_to_the_slow_way() {
         let known = "cpu,host=a usage=1.5,cores=4i,up=t 10";
         assert!(parse(known, &cache(), 0).is_some());
-        // No line at all is nothing to write.
         assert_eq!(parse("", &cache(), 0).unwrap().1, 0);
         assert_eq!(parse("\n\n", &cache(), 0).unwrap().1, 0);
         for line in [
@@ -438,7 +436,6 @@ mod tests {
             "cpu\\,host=a usage=1.5,cores=4i,up=t 10",
         ] {
             assert!(parse(line, &cache(), 0).is_none(), "{line:?}");
-            // One line like that makes the whole payload slow.
             assert!(parse(&format!("{known}\n{line}"), &cache(), 0).is_none(), "{line:?}");
         }
     }
@@ -534,7 +531,6 @@ mod tests {
         }
         let types = [FieldType::Float, FieldType::Int, FieldType::UInt, FieldType::Bool];
         for text in &texts {
-            // What the slow way makes of `m v=<text> 5`, and of the text without a timestamp.
             let slow = parse_line(&format!("m v={text} 5")).ok().map(|p| p.fields["v"].clone());
             for ty in types {
                 let mut cache = Cache::new();

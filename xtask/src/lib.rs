@@ -600,7 +600,6 @@ pub(crate) mod tests {
         assert!(!log(&d).contains("llvm-cov"));
         assert!(log(&d).ends_with("clippy --workspace --all-targets -- -D warnings\ntest --workspace\n"));
         fs::remove_dir_all(&d).unwrap();
-        // Without the gate, the tests are run on their own.
         let d = tmp("nocov-fail");
         let e = run(&args("dev-check --no-coverage"), &ctx(&d, "test*")).unwrap_err();
         assert_eq!(e, "`cargo test --workspace` failed");
@@ -765,7 +764,6 @@ rand = { version = "0.1.0" }
 memmap2 = "0.9"
 "#;
 
-    /// A changelog with notes written under Unreleased, and one without.
     const WRITTEN: &str =
         "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- A thing.\n\n## [0.1.0] - 2026-11-10\n\nFirst.\n";
     const EMPTY: &str = "# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-11-10\n\nFirst.\n";
@@ -858,7 +856,6 @@ memmap2 = "0.9"
             workspace_version("[workspace.package]\nversion = \"2.0.0\"\n"),
             Some("2.0.0")
         );
-        // Another section's version is not the workspace's.
         for manifest in [
             "[package]\nversion = \"9.9.9\"\n[workspace.package]\nedition = \"2021\"\n",
             "[workspace.package]\nedition = \"2021\"\n\n[other]\nversion = \"3.0.0\"\n",
@@ -881,7 +878,6 @@ memmap2 = "0.9"
                 )
                 .replace("crates/cpu\", version = \"0.1.0\"", "crates/cpu\", version = \"0.2.0\"")
         );
-        // A foreign crate that happens to be at the same version keeps it.
         assert!(bumped.contains("rand = { version = \"0.1.0\" }\nmemmap2 = \"0.9\"\n"));
         assert_eq!(bump_manifest("a = 1", "0.1.0", "0.2.0"), "a = 1\n");
     }
@@ -895,17 +891,14 @@ memmap2 = "0.9"
             out,
             "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2027-01-02\n\n- new\n\n## [0.1.0] - 2026-11-10\n\nFirst.\n"
         );
-        // Nothing written: the generated notes are used.
         let (out, notes) = release_changelog(EMPTY, "0.2.0", "2027-01-02", "- gen\n").unwrap();
         assert_eq!(notes, "- gen");
         assert_eq!(
             out,
             "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2027-01-02\n\n- gen\n\n## [0.1.0] - 2026-11-10\n\nFirst.\n"
         );
-        // Unreleased is the last section.
         let (out, _) = release_changelog("# C\n\n## [Unreleased]\n\n- new\n", "1.0.0", "2027-01-02", "").unwrap();
         assert_eq!(out, "# C\n\n## [Unreleased]\n\n## [1.0.0] - 2027-01-02\n\n- new\n");
-        // Neither written nor generated: nothing to release.
         assert!(release_changelog(EMPTY, "0.2.0", "2027-01-02", " \n")
             .unwrap_err()
             .starts_with("nothing to release"));
@@ -969,7 +962,6 @@ memmap2 = "0.9"
             "LumenDB 0.1.1\n\n### Added\n\n- A thing."
         );
 
-        // And the tagged commit is what `publish` accepts.
         let out = run(&args("publish"), &c).unwrap();
         assert!(out.contains("every crate of v0.1.1 is on crates.io"), "{out}");
         fs::remove_dir_all(&d).unwrap();
@@ -1002,7 +994,6 @@ memmap2 = "0.9"
             let e = run(&args(&format!("release {bad}")), &c).unwrap_err();
             assert_eq!(e, format!("invalid version {bad:?}: expected MAJOR.MINOR.PATCH"));
         }
-        // A version that was released.
         assert_eq!(
             run(&args("release 0.1.0"), &c).unwrap_err(),
             "tag v0.1.0 already exists"
@@ -1012,7 +1003,6 @@ memmap2 = "0.9"
             run(&args("release 0.3.0"), &c).unwrap_err(),
             "tag v0.3.0 already exists"
         );
-        // One that does not come after the current one.
         assert_eq!(
             run(&args("release 0.0.9"), &c).unwrap_err(),
             "0.0.9 does not come after the current version 0.1.0"
@@ -1022,14 +1012,12 @@ memmap2 = "0.9"
             run(&args("release 0.1.0"), &c).unwrap_err(),
             "0.1.0 does not come after the current version 0.1.0"
         );
-        // Uncommitted changes.
         fs::write(c.root.join("junk"), "").unwrap();
         let e = run(&args("release 0.1.1"), &c).unwrap_err();
         assert!(
             e.starts_with("the working tree has changes") && e.contains("junk"),
             "{e}"
         );
-        // Nothing was run or touched.
         assert_eq!(log(&d), "");
         fs::remove_file(c.root.join("junk")).unwrap();
         assert_eq!(git(&c.root, &["status", "--porcelain"]), "");
@@ -1188,7 +1176,6 @@ Requests): too many new crates' >&2; exit 101;;"
         let (d, c) = repo("pub", WRITTEN, "never");
         pauses();
         let out = run(&args("publish"), &c).unwrap();
-        // One pause after each crate but the last.
         assert_eq!(pauses(), vec![PUBLISH_PAUSE; PUBLISH_ORDER.len() - 1]);
         assert_eq!(PUBLISH_PAUSE, Duration::from_secs(60));
         let published: String = PUBLISH_ORDER
@@ -1201,7 +1188,6 @@ Requests): too many new crates' >&2; exit 101;;"
         );
         let calls: String = PUBLISH_ORDER.iter().map(|n| format!("publish -p {n}\n")).collect();
         assert_eq!(log(&d), calls);
-        // Dependencies come first: no crate is published before the ones it needs.
         let pos = |n: &str| PUBLISH_ORDER.iter().position(|&p| p == n).unwrap();
         assert!(pos("lumen-cpu") < pos("lumen-flashkv") && pos("lumen-flashkv") < pos("tsvdb"));
         assert!(pos("pcapfast") < pos("tsvdb") && pos("lumen-raft") < pos("lumen-cluster"));
@@ -1256,7 +1242,6 @@ Requests): too many new crates' >&2; exit 101;;"
         let c = rules_cargo(c, &rules.join("\n"));
         pauses();
         let out = run(&args("publish"), &c).unwrap();
-        // Nothing was published, so there was nothing to wait for.
         assert_eq!(pauses(), vec![]);
         assert_eq!(out.matches(": already on crates.io\n").count(), PUBLISH_ORDER.len());
         assert!(out.ends_with("push with `git push origin HEAD v0.1.0`\n"));
@@ -1285,7 +1270,6 @@ Requests): too many new crates' >&2; exit 101;;"
     fn publish_needs_the_release_to_be_made() {
         let _serial = serial();
         let (d, c) = repo("pub-refuse", WRITTEN, "never");
-        // A commit after the tag, and a tag that is only similar.
         commit(&c.root, "a.txt", Some(""), "later");
         let e = run(&args("publish"), &c).unwrap_err();
         assert!(e.starts_with("HEAD is not tagged v0.1.0: make the release with"), "{e}");
@@ -1293,7 +1277,6 @@ Requests): too many new crates' >&2; exit 101;;"
         assert!(run(&args("publish"), &c)
             .unwrap_err()
             .starts_with("HEAD is not tagged v0.1.0"));
-        // Tagged, with changes.
         git(&c.root, &["tag", "-f", "v0.1.0"]);
         fs::write(c.root.join("junk"), "").unwrap();
         let e = run(&args("publish"), &c).unwrap_err();

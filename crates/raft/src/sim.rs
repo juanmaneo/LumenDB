@@ -1020,7 +1020,7 @@ mod tests {
                 total.add(&r);
             }
         }
-        // The faults really happened.
+
         assert!(total.crashes > 50, "{total}");
         assert!(total.corruptions > 5, "{total}");
         assert!(total.reads_served > 100, "{total}");
@@ -1186,7 +1186,7 @@ mod tests {
         sim.queue.insert((sim.now, 0), bad);
         let err = sim.tick().unwrap_err();
         assert!(err.starts_with("replica 1 failed: "), "{err}");
-        // From `tick` and `propose` too.
+
         let mut sim = started(quick(1));
         let env = sim.replicas[0].env.clone();
         env.fail_after(0);
@@ -1528,7 +1528,6 @@ mod tests {
 
     #[test]
     fn a_node_that_disagrees_about_the_configuration_is_a_violation() {
-        // The checker was told the committed configuration is another one.
         let mut sim = started(quick(3));
         sim.check.configs.insert(0, vec![9]);
         let err = sim.observe(0).unwrap_err();
@@ -1536,7 +1535,7 @@ mod tests {
             err.contains("replica 1 uses voters [1, 2, 3] at index 0, but [9] was committed"),
             "{err}"
         );
-        // The same for the configuration a snapshot brings.
+
         let snapshot = Snapshot {
             index: 1,
             term: 1,

@@ -62,8 +62,6 @@ pub const TAG: usize = 32;
 
 const NONCE: usize = 32;
 
-// ----------------------------------------------------------------- SHA-256
-
 /// FIPS 180-4: the first 32 bits of the fractional parts of the cube roots of
 /// the first 64 primes.
 const K: [u32; 64] = [
@@ -199,8 +197,6 @@ fn same(a: &[u8; TAG], b: &[u8; TAG]) -> bool {
     a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-// ------------------------------------------------------------------ secret
-
 /// A pre-shared secret. Its `Debug` output does not show it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
@@ -237,8 +233,6 @@ impl fmt::Debug for Secret {
         f.write_str("Secret(..)")
     }
 }
-
-// --------------------------------------------------------------- handshake
 
 /// 32 bytes that nobody can predict.
 fn nonce() -> [u8; NONCE] {
@@ -349,8 +343,6 @@ fn server_handshake(
     w.write_all(&derive(secret, purpose, "server proof", &nonce_s, &nonce_c))?;
     Ok(Session::new(secret, purpose, &nonce_s, &nonce_c, true))
 }
-
-// ----------------------------------------------------------------- records
 
 /// The tag of the record that has the number `seq`.
 fn record_tag(key: &[u8; TAG], seq: u64, payload: &[u8]) -> [u8; TAG] {
@@ -613,7 +605,7 @@ mod tests {
             ),
         ] {
             assert_eq!(hex(&hmac_sha256(&key, &[&data])), mac);
-            // However the data is cut into parts.
+
             let (a, b) = data.split_at(data.len() / 3);
             assert_eq!(hex(&hmac_sha256(&key, &[a, &[], b])), mac);
         }
@@ -665,7 +657,7 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert_eq!(Secret::from_file(&path).unwrap(), want, "{text:?}");
         }
-        // The text that is left has to be long enough.
+
         std::fs::write(&path, b"short\n").unwrap();
         let e = Secret::from_file(&path).err().unwrap();
         assert!(e.to_string().starts_with(&path.display().to_string()), "{e}");
@@ -854,11 +846,11 @@ mod tests {
         let huge = (MAX_RECORD as u32 + 1).to_le_bytes().to_vec();
         let e = read_everything(client_reading(huge)).err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        // The largest record is fine.
+
         let big = pattern(MAX_RECORD);
         let record = seal(&server.send_key, 0, &big);
         assert_eq!(read_everything(client_reading(record)).unwrap(), big);
-        // An error of the connection itself.
+
         let mut mem = Mem::reading(Vec::new());
         mem.fail_reads = true;
         let mut s = AuthStream::over(Box::new(mem), Some(sessions().0));
@@ -883,7 +875,7 @@ mod tests {
         want.extend(seal(&server.recv_key, 2, &data[MAX_RECORD..2 * MAX_RECORD]));
         want.extend(seal(&server.recv_key, 3, &data[2 * MAX_RECORD..]));
         assert_eq!(sent, want);
-        // And the other side reads them back as one stream.
+
         let mut back = AuthStream::over(Box::new(Mem::reading(sent)), Some(sessions().1));
         let mut got = vec![0u8; 5 + data.len()];
         back.read_exact(&mut got).unwrap();

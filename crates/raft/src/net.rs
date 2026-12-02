@@ -436,7 +436,7 @@ mod tests {
         for term in 1..=50 {
             assert_eq!(b.recv_timeout(LONG), Some(vote(1, 2, term)));
         }
-        // Both directions, each over its own connection; big messages too.
+
         let big = Message::append_entries(2, 1, 1, 0, 0, vec![LogEntry::new(1, 1, vec![7; 3 << 20])], 0);
         assert!(b.send(&big));
         assert_eq!(a.recv_timeout(LONG), Some(big));
@@ -461,7 +461,7 @@ mod tests {
         assert!(t.send(&vote(1, 5, 1)));
         assert!(!t.send(&vote(1, 5, 2)));
         assert_eq!(t.stats().dropped_unqueued, 2);
-        // A forgotten peer is unknown again.
+
         t.remove_peer(5);
         assert!(!t.send(&vote(1, 5, 3)));
         assert!(t.peers().is_empty());
@@ -479,7 +479,7 @@ mod tests {
         // Within the retry delay, no new attempt: dropped at once.
         assert!(a.send(&vote(1, 2, 2)));
         wait_until("the second drop", || a.stats().dropped_unreachable == 2);
-        // The peer comes back on the same address: delivery resumes.
+
         let b = Transport::bind(addr, fast()).unwrap();
         let start = Instant::now();
         while b.recv_timeout(Duration::from_millis(20)).is_none() {
@@ -491,7 +491,6 @@ mod tests {
 
     #[test]
     fn a_peer_that_hangs_up_costs_messages_not_the_connection_attempt() {
-        // A listener that accepts, then closes at once.
         let l = TcpListener::bind(local()).unwrap();
         let addr = l.local_addr().unwrap();
         let closer = thread::spawn(move || {
@@ -525,7 +524,7 @@ mod tests {
         });
         let good = encode(&vote(3, 1, 4));
         let connect = || TcpStream::connect(t.local_addr()).unwrap();
-        // A flipped bit.
+
         let mut flipped = good.clone();
         flipped[12] ^= 1;
         let mut s = connect();
@@ -542,7 +541,7 @@ mod tests {
         s.write_all(&junk).unwrap();
         assert!(closed_by_peer(s));
         wait_until("three bad frames", || t.stats().bad_frames == 3);
-        // A good message after a bad one arrives, on a new connection.
+
         let mut s = connect();
         s.write_all(&good).unwrap();
         assert_eq!(t.recv_timeout(LONG), Some(vote(3, 1, 4)));
@@ -642,7 +641,7 @@ mod tests {
         raw.write_all(&forged).unwrap();
         assert!(closed_by_peer(raw));
         wait_until("two bad records", || t.stats().bad_frames == 2);
-        // A real frame, through the same handshake, still arrives.
+
         let (_raw, mut stream) = handshake();
         stream.write_all(&encode(&vote(3, 1, 4))).unwrap();
         assert_eq!(t.recv_timeout(LONG), Some(vote(3, 1, 4)));
@@ -679,20 +678,20 @@ mod tests {
         a.set_peer(2, b.local_addr());
         assert!(a.send(&vote(1, 2, 1)));
         assert!(b.recv_timeout(LONG).is_some());
-        // The same id at another address: c receives from now on.
+
         a.set_peer(2, c.local_addr());
         assert_eq!(a.peers()[&2], c.local_addr());
         assert!(a.send(&vote(1, 2, 2)));
         assert_eq!(c.recv_timeout(LONG), Some(vote(1, 2, 2)));
         assert_eq!(b.recv_timeout(Duration::from_millis(30)), None);
-        // Shutdown can be repeated.
+
         a.shutdown();
         a.shutdown();
         assert!(!a.send(&vote(1, 2, 3)));
-        // Nobody listens on a closed transport.
+
         let addr = a.local_addr();
         wait_until("the listener to close", || TcpStream::connect(addr).is_err());
-        // Dropping does the same, with connections open.
+
         let s = TcpStream::connect(b.local_addr()).unwrap();
         let mut s2 = s.try_clone().unwrap();
         wait_until("the connection", || !b.shared.inbound.lock().is_empty());

@@ -137,16 +137,13 @@ mod tests {
         assert_eq!(db.retention_cutoff(None, 5, 1000).unwrap(), None);
         db.write_points(&[cpu("a", 100, 1.0), cpu("b", 120, 1.0), mem(500)])
             .unwrap();
-        // Stored or buffered, the newest of everything counts...
         assert_eq!(db.retention_cutoff(None, 30, 10_000).unwrap(), Some(470));
         db.flush().unwrap();
         assert_eq!(db.retention_cutoff(None, 30, 10_000).unwrap(), Some(470));
-        // ...or of one measurement.
         assert_eq!(db.retention_cutoff(Some("cpu"), 30, 10_000).unwrap(), Some(90));
         assert_eq!(db.retention_cutoff(Some("nothing"), 30, 10_000).unwrap(), None);
         // A point dated after now does not move the cutoff past now - ttl.
         assert_eq!(db.retention_cutoff(None, 30, 300).unwrap(), Some(270));
-        // The time to keep is a positive time.
         for ttl in [0, -1] {
             assert!(db.retention_cutoff(None, ttl, 1000).is_err());
         }
@@ -192,12 +189,10 @@ mod tests {
         assert_eq!(times(&db, "cpu", "usage"), [25, 31]);
         assert!(times(&db, "mem", "free").is_empty());
         assert_eq!(db.drop_before(Some("nothing"), 1000).unwrap(), 0);
-        // After a restart, nothing comes back from the log.
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
         assert_eq!(times(&db, "cpu", "usage"), [25, 31]);
         assert!(times(&db, "mem", "free").is_empty());
-        // The series is still listed, with no data; the rest of the data is dropped by the next call.
         assert_eq!(db.measurements(), ["cpu", "mem"]);
         assert_eq!(db.drop_before(None, i64::MAX).unwrap(), 2);
         assert!(times(&db, "cpu", "usage").is_empty());
@@ -270,7 +265,6 @@ mod tests {
             if done {
                 assert_eq!(got, [25], "fault at op {n}");
             }
-            // Whatever the state, a second call finishes the job.
             db.drop_before(None, 20).unwrap();
             assert_eq!(
                 times(&db, "cpu", "usage").iter().filter(|&&t| t < 20).count(),
