@@ -284,24 +284,31 @@ fn line(before: &Window, after: &Window, at: i128) -> Result<FieldValue> {
     like(&before.1, x + (y - x) * t)
 }
 
-/// Appends the rows of the empty windows `gap`, which lie between `before`
-/// and `after` (either may be missing at an end of the range).
+#[derive(Clone, Copy)]
+enum Neighbors<'a> {
+    Leading(&'a Window),
+    Between(&'a Window, &'a Window),
+    Trailing(&'a Window),
+}
+
+/// Every gap in a nonempty series has at least one neighboring window.
 fn fill_gap(
     out: &mut Vec<(i64, FieldValue)>,
     gap: Range<i128>,
     fill: Fill,
-    (before, after): (Option<&Window>, Option<&Window>),
+    neighbors: Neighbors<'_>,
     stamp: &dyn Fn(i128) -> i64,
 ) -> Result<()> {
     for at in gap {
-        let value = match (fill, before, after) {
-            (Fill::Prev, Some(b), _) => Some(b.1.clone()),
-            (Fill::Linear, Some(b), Some(a)) => Some(line(b, a, at)?),
-            (Fill::Value(c), ..) => {
-                let beside = before
-                    .or(after)
-                    .ok_or_else(|| Error::Query("a constant fill needs a neighboring window".into()))?;
-                Some(like(&beside.1, c)?)
+        let value = match (fill, neighbors) {
+            (Fill::Prev, Neighbors::Between(before, _) | Neighbors::Trailing(before)) => Some(before.1.clone()),
+            (Fill::Linear, Neighbors::Between(before, after)) => Some(line(before, after, at)?),
+            (Fill::Value(constant), _) => {
+                let beside = match neighbors {
+                    Neighbors::Leading(after) => after,
+                    Neighbors::Between(before, _) | Neighbors::Trailing(before) => before,
+                };
+                Some(like(&beside.1, constant)?)
             }
             _ => None,
         };
@@ -394,16 +401,12 @@ pub(crate) fn fill_windows(windows: Vec<Window>, q: &Query, budget: usize) -> Re
     let Some(fill) = q.fill else {
         return Ok(windows.into_iter().map(|(w, v)| (stamp(w), v)).collect());
     };
-    if windows.is_empty() {
+    let Some((head, tail)) = windows.split_first() else {
         return Ok(Vec::new());
-    }
+    };
     // Fill from the window of the start of the range to that of its end, or
     // where the data begins and ends if the range is open on that side.
-    let first = if q.start == i64::MIN {
-        windows[0].0
-    } else {
-        window(q.start)
-    };
+    let first = if q.start == i64::MIN { head.0 } else { window(q.start) };
     let last = if q.end == i64::MAX {
         windows[windows.len() - 1].0
     } else {
@@ -416,13 +419,21 @@ pub(crate) fn fill_windows(windows: Vec<Window>, q: &Query, budget: usize) -> Re
         )));
     }
     let mut out = Vec::new();
-    let (mut before, mut next) = (None, first);
-    for w in &windows {
-        fill_gap(&mut out, next..w.0, fill, (before, Some(w)), &stamp)?;
-        out.push((stamp(w.0), w.1.clone()));
-        (before, next) = (Some(w), w.0 + 1);
+    fill_gap(&mut out, first..head.0, fill, Neighbors::Leading(head), &stamp)?;
+    out.push((stamp(head.0), head.1.clone()));
+    let (mut before, mut next) = (head, head.0 + 1);
+    for current in tail {
+        fill_gap(
+            &mut out,
+            next..current.0,
+            fill,
+            Neighbors::Between(before, current),
+            &stamp,
+        )?;
+        out.push((stamp(current.0), current.1.clone()));
+        (before, next) = (current, current.0 + 1);
     }
-    fill_gap(&mut out, next..last + 1, fill, (before, None), &stamp)?;
+    fill_gap(&mut out, next..last + 1, fill, Neighbors::Trailing(before), &stamp)?;
     Ok(out)
 }
 

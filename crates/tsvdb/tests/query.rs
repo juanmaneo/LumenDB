@@ -8,6 +8,41 @@ fn pts(v: &[(i64, f64)]) -> Vec<(i64, FieldValue)> {
 }
 
 #[test]
+fn constant_fill_preserves_the_neighbor_type_at_each_gap_position() {
+    let query = Query::new("m", "f")
+        .range(-10, 40)
+        .agg(Agg::First)
+        .every(10)
+        .fill(Fill::Value(7.0));
+    let points = [(0, FieldValue::Int(1)), (20, FieldValue::Int(2))];
+    assert_eq!(
+        evaluate(&points, &query).expect("integer neighbors support constant fills"),
+        vec![
+            (-10, FieldValue::Int(7)),
+            (0, FieldValue::Int(1)),
+            (10, FieldValue::Int(7)),
+            (20, FieldValue::Int(2)),
+            (30, FieldValue::Int(7)),
+        ],
+        "leading, internal and trailing fills must retain the result type"
+    );
+    for range in [(-10, 1), (0, 21), (20, 40)] {
+        let text = [(0, FieldValue::Str("a".into())), (20, FieldValue::Str("b".into()))];
+        let selected: Vec<_> = text
+            .iter()
+            .filter(|(timestamp, _)| (range.0..range.1).contains(timestamp))
+            .cloned()
+            .collect();
+        let error = evaluate(&selected, &query.clone().range(range.0, range.1))
+            .expect_err("a constant numeric fill must reject a string neighbor at every gap position");
+        assert!(
+            matches!(error, tsvdb::Error::Query(_)),
+            "retain the query error: {error}"
+        );
+    }
+}
+
+#[test]
 fn agg_names_roundtrip() {
     for a in [
         Agg::Sum,
