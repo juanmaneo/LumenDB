@@ -55,7 +55,7 @@ use crate::{Error, ReplicatedDb};
 use parking_lot::{Condvar, Mutex};
 use raft::{AuthStream, NodeId, Secret};
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{AddrParseError, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::{ParseFloatError, ParseIntError};
@@ -578,7 +578,7 @@ impl Reply {
             Reply::Rows(rows) => {
                 let mut s = format!("ROWS {}\n", rows.len());
                 for r in rows {
-                    let _ = writeln!(s, "{}\t{}\t{}", escape(&r.series), r.ts, escape(&r.value));
+                    s.push_str(&format!("{}\t{}\t{}\n", escape(&r.series), r.ts, escape(&r.value)));
                 }
                 s
             }

@@ -33,7 +33,7 @@ use raft::{is_majority, quorum, Index, LamportClock, Log, LogEntry, Term};
 pub fn varint_roundtrip(v: u64) -> bool {
     let mut buf = Vec::with_capacity(10);
     put_uvarint64(&mut buf, v);
-    buf.len() <= 10 && decode_uvarint64(&buf).ok() == Some((v, buf.len()))
+    buf.len() <= 10 && matches!(decode_uvarint64(&buf), Ok(decoded) if decoded == (v, buf.len()))
 }
 
 /// Property 2a: CRC32C check values (RFC 3720 §B.4 and the "123456789" check).
@@ -72,9 +72,10 @@ pub fn log_invariants(log: &Log) -> bool {
 pub fn log_append_is_safe(prefix: &[Term], batch_pairs: &[(Index, Term)]) -> bool {
     let mut log = Log::new();
     let initial: Vec<LogEntry> = prefix.iter().zip(1..).map(|(&t, i)| entry(i, t)).collect();
-    if log.append(&initial).is_err() {
+    // An invalid prefix is outside the property's domain, so there is nothing to check.
+    let Ok(()) = log.append(&initial) else {
         return true;
-    }
+    };
     let before = log.clone();
     let batch_entries: Vec<LogEntry> = batch_pairs.iter().map(|&(i, t)| entry(i, t)).collect();
     match log.append(&batch_entries) {

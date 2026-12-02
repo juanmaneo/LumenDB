@@ -961,7 +961,8 @@ fn serve_node(a: &Args, announce: &dyn Fn(String) -> Res<()>) -> Res<String> {
     .map_err(|source| Error::AnnounceNode {
         source: Box::new(source),
     });
-    if let Ok(()) = &announced {
+    // A failed announce is kept in `announced` and reported with the shutdown errors below.
+    if announced.is_ok() {
         server.wait_shutdown();
     }
     // The node first: a request in flight is answered `stopped` at once.
