@@ -73,9 +73,8 @@ NEON PMULL) implement the traits, and the algorithms are written once over
 them. A plain Rust version covers other processors and kani. The best
 implementation is picked at the first call.
 
-CRC32C uses the [corsix/fast-crc32](https://github.com/corsix/fast-crc32)
-fusion algorithm. `bench crc-bench` on a Ryzen 7 5800U (Zen 3, laptop), with
-the block shape chosen by a hyperfine sweep:
+CRC32C is built on [corsix/fast-crc32](https://github.com/corsix/fast-crc32).
+`bench crc-bench` on a Ryzen 7 5800U (GB/s, measured with hyperfine):
 
 | buffer | fused | SSE4.2, one stream | tables |
 |---|---|---|---|
@@ -83,10 +82,8 @@ the block shape chosen by a hyperfine sweep:
 | 4 KiB | 16.0 GB/s | 4.9 GB/s | 0.97 GB/s |
 | 1 MiB | 13.7 GB/s | 4.6 GB/s | 0.96 GB/s |
 
-The aarch64 shape is the one corsix measured fastest on Ampere Altra. It has
-not been measured on Ampere hardware here: it is tested under QEMU
-(Neoverse N1 and N2, `cargo test-aarch64`), and the CI's ARM job prints its
-speed on GitHub's runner.
+The aarch64 path is tested under QEMU (Neoverse N1 and N2) and has not run on
+Ampere hardware here. The CI ARM job reports its speed on GitHub's runner.
 
 ### flashkv: the storage engine
 
@@ -328,33 +325,10 @@ directories; tsvdb's migration to integration tests is in progress.
 the bounds stated in each:
 
 - the flashkv varint round-trips every `u64`;
-- CRC32C matches its published check values (the portable version: kani
-  cannot model the CPU instructions; integration tests check each available
-  hardware version against a bitwise reference), and CRC masking is a bijection;
-
-  A masked CRC is the raw CRC passed through a fixed post-processing step.
-  flashkv uses the LevelDB form,
-  `mask(c) = c.rotate_right(15).wrapping_add(0xa282_e8a8)`. Other common
-  masks:
-
-  | mask | what it is |
-  |---|---|
-  | `crc(x) ⊕ 0xFFFFFFFF` | complement, as in the IEEE 802.3 FCS |
-  | `crc(x) ⊕ k` | XOR with a fixed constant `k`, e.g. zlib |
-  | `swap_bytes(crc(x))` | bit or byte reversal |
-
-  Each transform is a bijection on the 32-bit checksum space: XOR with a
-  constant is its own inverse, rotation and byte order are permutations,
-  and adding a constant modulo 2³² is undone by subtracting it. Therefore
-  `masked(a) = masked(b)` ⟺ `crc(a) = crc(b)`. Masking neither creates nor
-  hides collisions. It is cosmetic, and every collision and
-  burst-error-detection property of CRC-32 carries over unchanged.
-
-  The Ethernet FCS is the canonical example: it is just `crc32(frame)` run
-  through complement and byte swap (transmitted most-significant byte
-  first). It is not a new checksum and changes nothing about error
-  detection. It only makes the wire encoding well-behaved: an all-zeros
-  frame no longer maps to an all-zeros checksum.
+- CRC32C matches its published check values. Kani checks the portable
+  version, since it cannot model CPU instructions; integration tests compare
+  each hardware version with a bitwise reference. CRC masking is a bijection,
+  so it neither creates nor hides collisions.
 
 - any two majority quorums intersect;
 - the Lamport clock is monotonic.
@@ -379,7 +353,7 @@ This code was initially written with the help of **Le Chonk**, aka
 [Mistral Large 4](https://mistral.ai) from Mistral.ai. Le Chonk is a
 large language model, and the entire codebase — crates, tests, proofs and
 CI — was generated through conversations with it, then reviewed and edited
-by a human (aka https://github.com/juanmaneo).
+by a human: [Juan Manuel CABA](https://github.com/juanmaneo) (`juanmaneo`).
 
 ## License
 
