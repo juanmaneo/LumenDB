@@ -153,8 +153,9 @@ impl Db {
 
 /// Periodic background compaction; stops on [`Compactor::stop`] or drop.
 pub struct Compactor {
-    stop: mpsc::Sender<()>,
-    handle: JoinHandle<Result<u64>>,
+    // Options so that `stop` and `Drop` can both take them out of `&mut self`.
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<Result<u64>>>,
 }
 
 impl Compactor {
@@ -175,15 +176,31 @@ impl Compactor {
                 }
             }
         })?;
-        Ok(Compactor { stop, handle })
+        Ok(Compactor {
+            stop: Some(stop),
+            handle: Some(handle),
+        })
     }
 
     /// Stops the thread; returns the completed pass count, or its failure.
-    pub fn stop(self) -> Result<u64> {
-        let Compactor { stop, handle } = self;
+    pub fn stop(mut self) -> Result<u64> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<u64> {
         // Disconnecting wakes recv_timeout even if the worker already exited.
-        drop(stop);
-        handle.join().map_err(|_| Error::WorkerPanic("compactor"))?
+        drop(self.stop.take());
+        match self.handle.take() {
+            Some(handle) => handle.join().map_err(|_| Error::WorkerPanic("compactor"))?,
+            None => Ok(0),
+        }
+    }
+}
+
+impl Drop for Compactor {
+    fn drop(&mut self) {
+        // Drop cannot return a failure; `stop` is the way to observe it.
+        let _ = self.join();
     }
 }
 
