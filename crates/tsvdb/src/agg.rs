@@ -123,9 +123,9 @@ struct Acc {
 }
 
 impl Acc {
-    fn new(first: FieldValue, last: FieldValue) -> Acc {
+    fn new(count: u64, first: FieldValue, last: FieldValue) -> Acc {
         Acc {
-            count: 0,
+            count,
             total: 0.0,
             error: 0.0,
             min: f64::INFINITY,
@@ -135,14 +135,8 @@ impl Acc {
         }
     }
 
-    /// Folds in the values of a run of points, in time order. The count may
-    /// already hold a count read from the statistics of a chunk, so it is
-    /// checked too.
-    fn add_run(&mut self, agg: Agg, run: Slice) -> Result<()> {
-        self.count = self
-            .count
-            .checked_add(run.len() as u64)
-            .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
+    /// Folds in the values of a run of points, in time order.
+    fn add_run(&mut self, agg: Agg, run: Slice) {
         match agg {
             Agg::Count => {}
             Agg::Sum | Agg::Mean => {
@@ -159,16 +153,10 @@ impl Acc {
             Agg::First => {}
             Agg::Last => self.last = run.value(run.len() - 1),
         }
-        Ok(())
     }
 
-    /// Folds in a chunk of `count` points that `n` describes, which is in
-    /// the window and after what is in it.
-    fn add_stats(&mut self, agg: Agg, count: u64, n: &Numbers) -> Result<()> {
-        self.count = self
-            .count
-            .checked_add(count)
-            .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
+    /// Folds in a chunk that `n` describes, which comes after what is in the window.
+    fn add_stats(&mut self, agg: Agg, n: &Numbers) {
         match agg {
             Agg::Count => {}
             Agg::Sum | Agg::Mean => add(&mut self.total, &mut self.error, n.sum),
@@ -177,7 +165,6 @@ impl Acc {
             Agg::First => {}
             Agg::Last => self.last = n.last.value(),
         }
-        Ok(())
     }
 
     fn result(self, agg: Agg) -> FieldValue {
@@ -215,21 +202,29 @@ impl Aggregator {
         }
     }
 
-    /// A window is published only with its first run or chunk, never empty.
+    /// Folds `count` points into window `w`. A window is published only with
+    /// its first run or chunk, never empty. Only a window that already has
+    /// points can overflow its count.
     fn add_window(
         &mut self,
         w: i128,
+        count: u64,
         endpoints: impl FnOnce() -> (FieldValue, FieldValue),
-        add_values: impl FnOnce(&mut Acc) -> Result<()>,
+        fold: impl FnOnce(&mut Acc),
     ) -> Result<()> {
         if let Some((last, acc)) = self.windows.last_mut() {
             if *last == w {
-                return add_values(acc);
+                acc.count = acc
+                    .count
+                    .checked_add(count)
+                    .ok_or_else(|| Error::Corrupt("aggregate count overflow".into()))?;
+                fold(acc);
+                return Ok(());
             }
         }
         let (first, last) = endpoints();
-        let mut acc = Acc::new(first, last);
-        add_values(&mut acc)?;
+        let mut acc = Acc::new(count, first, last);
+        fold(&mut acc);
         self.windows.push((w, acc));
         Ok(())
     }
@@ -249,8 +244,10 @@ impl Aggregator {
             let j = i + ts[i..hi].partition_point(|&t| i128::from(t) < next);
             let agg = self.agg;
             let run = values.range(i, j);
+            // usize is at most 64 bits on every supported target, so this is lossless.
             self.add_window(
                 w,
+                run.len() as u64,
                 || (run.value(0), run.value(run.len() - 1)),
                 |acc| acc.add_run(agg, run),
             )?;
@@ -269,8 +266,9 @@ impl Aggregator {
         let agg = self.agg;
         self.add_window(
             w,
+            s.count,
             || (numbers.first.value(), numbers.last.value()),
-            |acc| acc.add_stats(agg, s.count, numbers),
+            |acc| acc.add_stats(agg, numbers),
         )?;
         Ok(true)
     }
