@@ -1,54 +1,57 @@
-use lumen_bench::run;
+//! The `gen-cpu` and `tsdb-bench` commands, through the public runner.
 
-fn cmd(s: &str) -> lumen_bench::Res<String> {
-    run(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
-}
+#[path = "support/command.rs"]
+mod command;
+#[path = "support/failure.rs"]
+mod failure;
+#[path = "support/scratch.rs"]
+mod scratch;
+
+use command::{cmd, ok};
+use failure::err;
+use scratch::tmp;
 
 #[test]
 fn generator_is_deterministic_and_complete() {
-    let d = std::env::temp_dir().join(format!("bench-{}-gen-cpu", std::process::id()));
-    match std::fs::remove_dir_all(&d) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("remove stale test directory: {error}"),
-    }
-    std::fs::create_dir_all(&d).unwrap();
-    let (a, b) = (d.join("a.lp"), d.join("b.lp"));
-    let make = |f: &std::path::Path, seed: u32| {
-        cmd(&format!(
+    let dir = tmp("gen-cpu");
+    let (a, b) = (dir.join("a.lp"), dir.join("b.lp"));
+    let make = |file: &std::path::Path, seed: u32| {
+        ok(&format!(
             "gen-cpu {} --hosts 3 --hours 1 --interval 10m --seed {seed}",
-            f.display()
+            file.display()
         ))
-        .unwrap()
     };
     assert!(make(&a, 1).starts_with("wrote 18 rows ("));
     make(&b, 1);
-    let text = std::fs::read_to_string(&a).unwrap();
-    assert_eq!(text, std::fs::read_to_string(&b).unwrap());
+    let text = std::fs::read_to_string(&a).expect("read the first file");
+    let twin = std::fs::read_to_string(&b).expect("read the second file");
+    assert_eq!(text, twin, "the same seed must write the same rows");
     assert_eq!(text.lines().count(), 18);
-    let first = text.lines().next().unwrap();
+    let first = text.lines().next().expect("the first row");
     assert!(first.starts_with("cpu,datacenter=dc_0,hostname=host_0,region=region_0 usage_user="));
     assert!(first.ends_with(" 1451606400000000000"));
     // Time order, then host order; every value in [0, 100].
-    assert!(text.lines().nth(3).unwrap().contains("hostname=host_0,"));
-    assert!(text.lines().nth(3).unwrap().ends_with(" 1451607000000000000"));
-    let points = tsvdb::lineproto::parse(&text).unwrap();
+    let fourth = text.lines().nth(3).expect("the fourth row");
+    assert!(fourth.contains("hostname=host_0,"));
+    assert!(fourth.ends_with(" 1451607000000000000"));
+    let points = tsvdb::lineproto::parse(&text).expect("the rows parse as line protocol");
     assert_eq!(points.len(), 18);
-    for p in &points {
-        assert_eq!(p.fields.len(), 10);
-        for v in p.fields.values() {
-            assert!((0.0..=100.0).contains(&v.as_f64().unwrap()));
+    for point in &points {
+        assert_eq!(point.fields.len(), 10);
+        for value in point.fields.values() {
+            let number = value.as_f64().expect("every gauge is a float");
+            assert!((0.0..=100.0).contains(&number), "gauge {number} out of range");
         }
     }
     make(&b, 2);
-    assert_ne!(text, std::fs::read_to_string(&b).unwrap());
-    std::fs::remove_dir_all(&d).unwrap();
+    let reseeded = std::fs::read_to_string(&b).expect("read the reseeded file");
+    assert_ne!(text, reseeded, "a new seed must change the rows");
+    std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
 }
 
 #[test]
 fn bad_arguments() {
-    let err = |s: &str| cmd(s).unwrap_err().to_string();
-    for (args, want) in [
+    for (line, want) in [
         ("gen-cpu", "missing output file"),
         ("gen-cpu f --x 1", "unknown flag --x"),
         (
@@ -83,27 +86,25 @@ fn bad_arguments() {
             "--flush-points: invalid number \"z\"",
         ),
     ] {
-        assert_eq!(err(args), want, "{args}");
+        assert_eq!(err(line), want, "{line}");
     }
-    assert!(cmd("gen-cpu /nonexistent-dir/x.lp").is_err());
+    assert!(
+        err("gen-cpu /nonexistent-dir/x.lp").contains("No such file or directory"),
+        "a missing directory must be reported"
+    );
     // A full disk (/dev/full), when a batch is written and when the last bytes are.
-    assert!(cmd("gen-cpu /dev/full --hosts 100 --hours 1").is_err());
-    assert!(cmd("gen-cpu /dev/full --hosts 1 --hours 1 --interval 1h").is_err());
+    assert!(err("gen-cpu /dev/full --hosts 100 --hours 1").contains("No space left on device"));
+    assert!(err("gen-cpu /dev/full --hosts 1 --hours 1 --interval 1h").contains("No space left on device"));
 }
 
 #[test]
 fn benchmark_reports_every_case() {
-    let d = std::env::temp_dir().join(format!("bench-{}-tsdb-bench", std::process::id()));
-    match std::fs::remove_dir_all(&d) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("remove stale test directory: {error}"),
-    }
-    let out = cmd(&format!(
+    let root = tmp("tsdb-bench");
+    let db = root.join("db");
+    let out = ok(&format!(
         "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --batch 50 --runs 2 --flush-points 400 --sync 0",
-        d.display()
-    ))
-    .unwrap();
+        db.display()
+    ));
     assert!(out.starts_with("4 hosts x 10 gauges, 120 readings each every 60000 ms: 480 rows, 4800 values, batch 50\n"));
     for name in [
         "single-groupby-1-1-1 ",
@@ -124,11 +125,10 @@ fn benchmark_reports_every_case() {
     assert!(out.contains("   40 rows\n"), "{out}");
     assert!(out.contains("   8 rows\n"), "{out}");
     assert!(out.contains("\ndisk: "), "{out}");
-    let again = cmd(&format!(
+    let again = ok(&format!(
         "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --runs 1 --ingest 0 --sync 0",
-        d.display()
-    ))
-    .unwrap();
+        db.display()
+    ));
     assert!(
         again.contains("\ningest: skipped\nqueries (best of 1 runs):\n"),
         "{again}"
@@ -137,69 +137,59 @@ fn benchmark_reports_every_case() {
         again.contains("   120 rows\n") && again.contains("   40 rows\n"),
         "{again}"
     );
-    std::fs::remove_dir_all(&d).unwrap();
-    // Several writers, and a failure of one of them (a database that is poisoned).
-    let parallel = cmd(&format!(
+    // Several writers, on a fresh database.
+    let parallel = ok(&format!(
         "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --batch 50 --runs 1 --writers 3 --sync 0",
-        d.display()
-    ))
-    .unwrap();
+        root.join("parallel").display()
+    ));
     assert!(parallel.contains(" on 3 threads ("), "{parallel}");
     assert!(parallel.contains("   120 rows\n"), "{parallel}");
-    std::fs::remove_dir_all(&d).unwrap();
+    // A failure of one of several writers, at every storage operation in turn.
     for n in 0.. {
-        let r = cmd(&format!(
+        let result = cmd(&format!(
             "tsdb-bench --db {}/w{n} --hosts 2 --hours 1 --interval 10m --batch 3 --runs 0 --writers 2 \
              --flush-points 4 --background 0 --fail-after {n}",
-            d.display()
+            root.display()
         ));
-        match r {
+        match result {
             Ok(_) => break,
             Err(error) => assert_injected_io(&error),
         }
         assert!(n < 10_000, "fault sweep must reach a successful command");
     }
-    std::fs::remove_dir_all(&d).unwrap();
-    let one = cmd(&format!(
+    let one = ok(&format!(
         "tsdb-bench --db {} --hosts 4 --hours 2 --interval 1m --runs 1 --ingest 0 --sync 0 --only lastpoint",
-        d.display()
-    ))
-    .unwrap();
+        root.join("only").display()
+    ));
     assert!(one.contains("  lastpoint") && !one.contains("groupby"), "{one}");
-    let no_queries = cmd(&format!(
+    let no_queries = ok(&format!(
         "tsdb-bench --db {} --hosts 2 --hours 1 --interval 10m --runs 0 --sync 0",
-        d.display()
-    ))
-    .unwrap();
+        root.join("no-queries").display()
+    ));
     assert!(
         no_queries.contains("queries (best of 0 runs):\n\ndisk: "),
         "{no_queries}"
     );
     assert!(!no_queries.contains("groupby"), "{no_queries}");
-    std::fs::remove_dir_all(&d).unwrap();
+    std::fs::remove_dir_all(&root).expect("remove the scratch directory");
 }
 
 #[test]
 fn storage_errors_surface() {
-    let d = std::env::temp_dir().join(format!("bench-{}-tsdb-bench-sweep", std::process::id()));
-    match std::fs::remove_dir_all(&d) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("remove stale test directory: {error}"),
-    }
+    let root = tmp("tsdb-bench-sweep");
     for n in 0.. {
-        let r = cmd(&format!(
+        let result = cmd(&format!(
             "tsdb-bench --db {}/db{n} --hosts 2 --hours 1 --interval 10m --batch 5 --runs 1 \
              --flush-points 10 --background 0 --fail-after {n}",
-            d.display()
+            root.display()
         ));
-        match r {
+        match result {
             Ok(_) => break,
             Err(error) => assert_injected_io(&error),
         }
         assert!(n < 10_000, "fault sweep must reach a successful command");
     }
-    std::fs::remove_dir_all(&d).unwrap();
+    std::fs::remove_dir_all(&root).expect("remove the scratch directory");
 }
 
 fn assert_injected_io(error: &lumen_bench::Error) {
