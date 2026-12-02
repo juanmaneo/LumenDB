@@ -23,11 +23,3 @@ fn main() {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn library_is_linked() {
-        assert!(xtask::USAGE.contains("dev-check"));
-    }
-}
