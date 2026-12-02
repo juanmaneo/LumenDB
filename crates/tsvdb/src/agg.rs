@@ -9,7 +9,7 @@
 //! [`crate::chunk::normalize`] and [`crate::query::evaluate_within`], which
 //! this has to agree with.
 
-use crate::chunk::{ChunkStats, Column, Num, Numbers};
+use crate::chunk::{Chunk, ChunkStats, Column, Num, Numbers};
 use crate::error::{Error, Result};
 use crate::lineproto::FieldValue;
 use crate::query::{Agg, Geometry, Query, Window};
@@ -233,14 +233,12 @@ impl Aggregator {
         Ok(())
     }
 
-    /// Adds the points `(ts[i], values[i])`. Those outside the range of the
+    /// Adds the points of a numeric chunk. Those outside the range of the
     /// query are skipped; all of them are after the ones added before.
-    pub(crate) fn push(&mut self, ts: &[i64], values: Slice) -> Result<()> {
-        if ts.len() != values.len() {
-            return Err(Error::Corrupt(
-                "aggregate timestamps and values differ in length".into(),
-            ));
-        }
+    pub(crate) fn push(&mut self, chunk: &Chunk) -> Result<()> {
+        let values = Slice::of(chunk.column())
+            .ok_or_else(|| Error::Corrupt("numeric statistics for a non-numeric chunk".into()))?;
+        let ts = chunk.timestamps();
         let lo = ts.partition_point(|&t| t < self.start);
         let hi = ts.partition_point(|&t| t < self.end);
         let mut i = lo;
@@ -292,7 +290,7 @@ impl Aggregator {
 /// Whether no two of the ranges (earliest and latest timestamp) have a
 /// timestamp in common, so that no point is overwritten by another.
 pub(crate) fn disjoint(ranges: impl Iterator<Item = (i64, i64)>) -> bool {
-    let mut ranges: Vec<(i64, i64)> = ranges.collect();
-    ranges.sort_unstable();
-    ranges.windows(2).all(|w| w[0].1 < w[1].0)
+    let mut sorted: Vec<(i64, i64)> = ranges.collect();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|w| w[0].1 < w[1].0)
 }

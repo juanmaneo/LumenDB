@@ -191,38 +191,6 @@ impl Compactor {
 mod tests {
     use super::*;
     use crate::db::tests::{cpu, opts, tmpdir};
-    use crate::lineproto::FieldValue;
-    use crate::query::Agg;
-
-    #[test]
-    fn compaction_merges_and_keeps_answers() {
-        let dir = tmpdir("compact");
-        let mut o = opts();
-        o.compact_min_chunks = 3;
-        let db = Db::open(&dir, o).unwrap();
-        for (ts, v) in [(1, 1.0), (2, 2.0), (1, 7.0)] {
-            db.write_points(&[cpu("a", ts, v), cpu("b", ts, v)]).unwrap();
-            db.flush().unwrap();
-        }
-        // Another partition with a single chunk is left alone.
-        db.write_points(&[cpu("a", 10 * crate::partition::HOUR_NS, 3.0)])
-            .unwrap();
-        db.flush().unwrap();
-        let q = Query::new("cpu", "usage").filter("host", "a");
-        let before = db.query(&q).unwrap();
-        assert_eq!(before[0].value, FieldValue::Float(7.0));
-        let reader = db.kv.snapshot();
-        assert_eq!(db.compact().unwrap(), 2, "one partition per host");
-        assert_eq!(db.stats().compactions, 2);
-        assert_eq!(db.query(&q).unwrap(), before);
-        assert_eq!(db.compact().unwrap(), 0, "nothing left to merge");
-        // A reader's snapshot still sees the pre-compaction chunks.
-        let old: Vec<_> = db.kv.iter_at(&reader, b"D", Some(b"E")).collect();
-        assert_eq!(old.len(), 7);
-        let chunks = db.kv.scan(b"D", Some(b"E")).unwrap();
-        assert_eq!(chunks.len(), 3);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn corrupt_chunk_stops_compaction() {
@@ -270,27 +238,6 @@ mod tests {
         db.kv.put(b"Eac", b"").unwrap();
         let e = db.compact().unwrap_err().to_string();
         assert!(e.contains("chunk (it has statistics)"), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn rollup_downsamples() {
-        let dir = tmpdir("rollup");
-        let db = Db::open(&dir, opts()).unwrap();
-        let pts: Vec<Point> = (0..6).map(|i| cpu("a", i * 10, i as f64)).collect();
-        db.write_points(&pts).unwrap();
-        let q = Query::new("cpu", "usage").range(0, 60).agg(Agg::Mean).every(30);
-        assert_eq!(db.rollup(&q, "cpu_30").unwrap(), 2);
-        let rows = db.query(&Query::new("cpu_30", "usage")).unwrap();
-        assert_eq!(
-            rows.iter().map(|r| (r.ts, r.value.clone())).collect::<Vec<_>>(),
-            vec![(0, FieldValue::Float(1.0)), (30, FieldValue::Float(4.0))]
-        );
-        assert_eq!(rows[0].tags["host"], "a");
-        assert!(db.rollup(&Query::new("cpu", "usage"), "x").is_err());
-        assert!(db.rollup(&Query::new("cpu", "usage").agg(Agg::Sum), "x").is_err());
-        let empty_range = Query::new("cpu", "usage").agg(Agg::Sum).every(5).range(9, 9);
-        assert!(db.rollup(&empty_range, "x").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

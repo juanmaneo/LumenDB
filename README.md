@@ -319,17 +319,18 @@ Nothing is pushed: a release is `cargo xtask release 0.2.0`,
 Prerequisites: `cargo install cargo-llvm-cov` and
 `cargo install --locked kani-verifier && cargo kani setup`.
 
-**Coverage**: every line and region of every file is covered, binaries
-included. Flashkv's tests live in `crates/flashkv/tests` and exercise its
-public APIs.
+**Coverage policy**: 100% of lines and regions in every file, binaries
+included. `dev-check` enforces the threshold; the rules migration still has
+coverage gaps. Flashkv and CPU tests use public APIs from their `tests/`
+directories; tsvdb's migration to integration tests is in progress.
 
 **Proofs**: the kani harnesses in [`proofs`](proofs/src/lib.rs) prove, within
 the bounds stated in each:
 
 - the flashkv varint round-trips every `u64`;
 - CRC32C matches its published check values (the portable version: kani
-  cannot model the CPU instructions; unit tests check every hardware version
-  against it), and CRC masking is a bijection;
+  cannot model the CPU instructions; integration tests check each available
+  hardware version against a bitwise reference), and CRC masking is a bijection;
 
   A masked CRC is the raw CRC passed through a fixed post-processing step.
   flashkv uses the LevelDB form,

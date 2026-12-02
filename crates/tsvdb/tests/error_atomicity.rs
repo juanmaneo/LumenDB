@@ -1,3 +1,4 @@
+use flashkv::env::Env;
 use flashkv::memenv::MemEnv;
 use std::path::Path;
 use std::sync::Arc;
@@ -120,10 +121,10 @@ fn aggregate_count_overflow_is_an_error() -> TestResult {
     let (_, opts) = options();
     let path = Path::new("aggregate-count-overflow");
     let db = Db::open(path, opts.clone())?;
-    for timestamp in [1, 2] {
-        db.write_points(&[point("cpu", timestamp)])?;
-        db.flush()?;
-    }
+    db.write_points(&[point("cpu", 1)])?;
+    db.flush()?;
+    db.write_points(&[point("cpu", 2), point("cpu", 3)])?;
+    db.flush()?;
     db.close()?;
 
     let kv = flashkv::Db::open(path, opts.kv.clone())?;
@@ -139,7 +140,37 @@ fn aggregate_count_overflow_is_an_error() -> TestResult {
         reopened.query(&Query::new("cpu", "value").agg(Agg::Count)),
         Err(Error::Corrupt(_))
     ));
-    assert_eq!(reopened.query(&Query::new("cpu", "value"))?.len(), 2);
+    assert!(matches!(
+        reopened.query(&Query::new("cpu", "value").range(1, 3).agg(Agg::Count)),
+        Err(Error::Corrupt(_))
+    ));
+    assert_eq!(reopened.query(&Query::new("cpu", "value"))?.len(), 3);
+    reopened.close()?;
+    Ok(())
+}
+
+#[test]
+fn aggregate_rejects_empty_statistics() -> TestResult {
+    let (_, opts) = options();
+    let path = Path::new("aggregate-empty-statistics");
+    let db = Db::open(path, opts.clone())?;
+    db.write_points(&[point("cpu", 1)])?;
+    db.flush()?;
+    db.close()?;
+
+    let kv = flashkv::Db::open(path, opts.kv.clone())?;
+    let entries = kv.scan(b"E", Some(b"F"))?;
+    let (key, bytes) = entries.first().ok_or("missing fixture statistics")?;
+    let mut stats = ChunkStats::decode(bytes)?;
+    stats.count = 0;
+    kv.put(key, &stats.encode())?;
+    kv.close()?;
+
+    let reopened = Db::open(path, opts)?;
+    assert!(matches!(
+        reopened.query(&Query::new("cpu", "value").agg(Agg::Count)),
+        Err(Error::Corrupt(_))
+    ));
     reopened.close()?;
     Ok(())
 }
@@ -231,6 +262,58 @@ fn failed_fast_wal_append_restores_existing_columns() -> TestResult {
 }
 
 #[test]
+fn failed_wal_append_rolls_back_every_field_type_and_preserves_untouched_columns() -> TestResult {
+    let (env, opts) = options();
+    let path = Path::new("all-types-buffer-rollback");
+    let db = Db::open(path, opts.clone())?;
+    let original = Point::new("mixed")
+        .field("float", FieldValue::Float(1.5))
+        .field("int", FieldValue::Int(-2))
+        .field("uint", FieldValue::UInt(3))
+        .field("bool", FieldValue::Bool(true))
+        .field("str", FieldValue::Str("accepted".into()))
+        .at(1);
+    db.write_points(&[original.clone(), point("untouched", 10)])?;
+    let before = db.stats();
+    let rejected = Point::new("mixed")
+        .field("float", FieldValue::Float(2.5))
+        .field("int", FieldValue::Int(-4))
+        .field("uint", FieldValue::UInt(6))
+        .field("bool", FieldValue::Bool(false))
+        .field("str", FieldValue::Str("rejected".into()))
+        .at(2);
+    env.fail_after(0);
+    assert!(
+        db.write_points(&[rejected]).is_err(),
+        "the WAL failure rejects the batch"
+    );
+    env.heal();
+    assert_eq!(
+        db.stats(),
+        before,
+        "rollback restores point counts for all five field types"
+    );
+    drop(db);
+
+    let reopened = Db::open(path, opts)?;
+    for (field, expected) in original.fields {
+        let rows = reopened.query(&Query::new("mixed", &field))?;
+        assert_eq!(rows.len(), 1, "{field}: the rejected point must not replay");
+        assert_eq!(rows[0].ts, 1, "{field}: the acknowledged timestamp survives");
+        assert_eq!(rows[0].value, expected, "{field}: the acknowledged value survives");
+    }
+    let untouched = reopened.query(&Query::new("untouched", "value"))?;
+    assert_eq!(
+        untouched.len(),
+        1,
+        "rollback preserves columns absent from the failed batch"
+    );
+    assert_eq!(untouched[0].value, FieldValue::Int(10), "the untouched value survives");
+    reopened.close()?;
+    Ok(())
+}
+
+#[test]
 fn failed_automatic_flush_defers_non_storage_errors_without_losing_the_write() -> TestResult {
     let (env, mut opts) = options();
     let path = Path::new("deferred-flush-error");
@@ -297,6 +380,75 @@ fn failed_automatic_flush_defers_non_storage_errors_without_losing_the_write() -
     assert_eq!(reopened.stats(), before);
     assert_eq!(reopened.query(&Query::new("cpu", "value"))?, rows);
     reopened.close()?;
+    Ok(())
+}
+
+#[test]
+fn recovery_rejects_exhausted_wal_generations_without_wrapping() -> TestResult {
+    let (env, opts) = options();
+    let path = Path::new("exhausted-wal-recovery");
+    let db = Db::open(path, opts.clone())?;
+    db.write_points(&[point("cpu", 1)])?;
+    db.close()?;
+    let initial_log = path.join("0000000000000000.tswal");
+    let original_bytes = env.read_all(&initial_log)?;
+    let last_log = path.join("ffffffffffffffff.tswal");
+    env.create(&last_log)?.sync()?;
+    let result = Db::open(path, opts);
+    assert!(
+        matches!(result, Err(Error::Corrupt(_))),
+        "an exhausted log generation must be a recovery error"
+    );
+    assert_eq!(
+        env.read_all(&initial_log)?,
+        original_bytes,
+        "recovery must not truncate generation zero"
+    );
+    assert!(
+        env.read_all(&last_log)?.is_empty(),
+        "recovery must not modify the last generation"
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausted_wal_generation_does_not_publish_a_flush() -> TestResult {
+    let (env, opts) = options();
+    let path = Path::new("exhausted-wal-flush");
+    let db = Db::open(path, opts.clone())?;
+    db.write_points(&[point("cpu", 1)])?;
+    db.close()?;
+    env.rename(
+        &path.join("0000000000000000.tswal"),
+        &path.join("fffffffffffffffe.tswal"),
+    )?;
+
+    let reopened = Db::open(path, opts.clone())?;
+    reopened.write_points(&[point("cpu", 2)])?;
+    let before = reopened.stats();
+    let expected = reopened.query(&Query::new("cpu", "value"))?;
+    assert!(
+        matches!(reopened.flush(), Err(Error::Corrupt(_))),
+        "flush must reject an exhausted log generation"
+    );
+    assert_eq!(
+        reopened.stats(),
+        before,
+        "a rejected flush preserves the buffered counts"
+    );
+    assert_eq!(
+        reopened.query(&Query::new("cpu", "value"))?,
+        expected,
+        "a rejected flush preserves acknowledged points"
+    );
+    reopened.close()?;
+
+    let kv = flashkv::Db::open(path, opts.kv)?;
+    assert!(
+        kv.scan(b"D", Some(b"F"))?.is_empty(),
+        "no chunks or statistics are published by the rejected flush"
+    );
+    kv.close()?;
     Ok(())
 }
 

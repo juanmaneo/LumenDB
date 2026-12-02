@@ -90,7 +90,10 @@ fn float_prefix(bytes: &[u8]) -> Option<(f64, usize)> {
 pub(crate) fn parse_float(text: &str) -> Option<f64> {
     match float_prefix(text.as_bytes()) {
         Some((value, used)) if used == text.len() => Some(value),
-        _ => text.parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => match text.parse::<f64>() {
+            Ok(value) if value.is_finite() => Some(value),
+            Ok(_) | Err(_) => None,
+        },
     }
 }
 
@@ -140,7 +143,11 @@ fn suffixed<T: FromStr + From<i64>>(text: &str, suffix: u8, signed: bool) -> Opt
         Some((v, used)) => (T::from(v), used),
         None => {
             let digits = value_len(bytes).checked_sub(1)?;
-            (text[..digits].parse().ok()?, digits)
+            let value = match text[..digits].parse() {
+                Ok(value) => value,
+                Err(_) => return None,
+            };
+            (value, digits)
         }
     };
     (bytes.get(used) == Some(&suffix) && ends_value(bytes, used + 1)).then_some((value, used + 1))
@@ -154,7 +161,11 @@ fn unsigned(text: &str) -> Option<(u64, usize)> {
         Some((v, used)) => (v as u64, used),
         None => {
             let digits = value_len(bytes).checked_sub(1)?;
-            (text[..digits].parse().ok()?, digits)
+            let value = match text[..digits].parse() {
+                Ok(value) => value,
+                Err(_) => return None,
+            };
+            (value, digits)
         }
     };
     (bytes.get(used) == Some(&b'u') && ends_value(bytes, used + 1)).then_some((value, used + 1))
@@ -219,7 +230,11 @@ pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize
         let Fields(slots) = cache.get(series)?;
         let (fields, ts) = match rest.split_once(' ') {
             Some((fields, time)) if time.bytes().all(|b| b.is_ascii_digit() | (b == b'-')) => {
-                (fields, time.parse::<i64>().ok()?)
+                let timestamp = match time.parse::<i64>() {
+                    Ok(timestamp) => timestamp,
+                    Err(_) => return None,
+                };
+                (fields, timestamp)
             }
             Some(_) => return None,
             None => (rest, now),

@@ -232,14 +232,17 @@ mod tests {
     #[test]
     fn a_record_holds_what_the_batch_holds() {
         let batch = sample();
-        assert_eq!(points_in(&batch).unwrap(), 12);
+        assert_eq!(points_in(&batch).expect("the sample batch count should fit"), 12);
         let record = encode(&batch);
         assert_eq!(decode(&record).unwrap(), batch);
         // The same batch is always the same bytes, whatever the order in the map.
         assert_eq!(encode(&decode(&record).unwrap()), record);
         let empty = encode(&Batch::default());
         assert_eq!(decode(&empty).unwrap(), Batch::default());
-        assert_eq!(points_in(&Batch::default()).unwrap(), 0);
+        assert_eq!(
+            points_in(&Batch::default()).expect("the empty batch count should fit"),
+            0
+        );
     }
 
     #[test]

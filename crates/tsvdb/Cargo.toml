@@ -17,3 +17,6 @@ flashkv.workspace = true
 pcapfast.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

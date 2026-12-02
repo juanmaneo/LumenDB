@@ -17,6 +17,8 @@
 //!   heaviest pcap flows). [`time`] reads durations and dates.
 //! - [`retain`] drops the partitions older than a time to live.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 pub(crate) mod agg;
 pub(crate) mod batch;
 pub mod chunk;

@@ -47,36 +47,3 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::error::Error as _;
-
-    #[test]
-    fn display_and_source() {
-        let cases = [
-            (Error::Schema("s".into()), "schema conflict: s"),
-            (Error::Corrupt("c".into()), "corrupt data: c"),
-            (Error::Query("q".into()), "invalid query: q"),
-        ];
-        for (e, want) in cases {
-            assert_eq!(e.to_string(), want);
-            assert!(e.source().is_none());
-        }
-        let parse = Error::Parse {
-            line: 3,
-            source: crate::lineproto::ParseError::MissingFields,
-        };
-        assert_eq!(parse.to_string(), "line 3: missing fields");
-        assert!(parse.source().is_some());
-        let validation: Error = crate::lineproto::ValidationError::EmptyMeasurement.into();
-        assert_eq!(validation.to_string(), "invalid point: empty measurement");
-        assert!(validation.source().is_some());
-        let kv: Error = flashkv::Error::Corruption("bad".into()).into();
-        assert_eq!(kv.to_string(), "storage: corruption: bad");
-        assert!(kv.source().is_some());
-        let io: Error = std::io::Error::other("disk").into();
-        assert_eq!(io.to_string(), "storage: io error: disk");
-    }
-}

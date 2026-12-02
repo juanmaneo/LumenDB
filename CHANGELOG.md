@@ -17,11 +17,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   than calling production `unwrap` or `expect`.
 - Retention and snapshot dumps check sticky failures before reading metadata,
   including when the database is empty.
+- Tsvdb rejects exhausted WAL generations during recovery instead of panicking
+  or wrapping to generation zero.
 
 ### Changed
 
 - Flashkv tests now exercise public APIs from `tests/`; production code forbids
   unsafe code and denies Clippy's unwrap, expect and panic lints.
+- CPU tests exercise available CRC engines through their public API against
+  an independent bitwise reference. CRC constants and tables remain compile-time
+  calculations. Tsvdb codec, query, retention, compaction, dump and fill checks
+  are moving to public-API integration tests. Fault-injection tests cover WAL
+  rollback across every column type and preservation of untouched columns.
 - Low-level flashkv API changes: `WriteBatch::ops()` returns an iterator;
   `Memtable::apply()` takes a validated `SeqRange` bound to its batch;
   `Error::Background` contains `Arc<BackgroundError>` rather than a string,

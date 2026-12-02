@@ -30,7 +30,7 @@
 //! `F`+measurement+field → type, `Mseq` → sequence, `S`+series key → series,
 //! `V` → format of the database, `Z` → the first live log.
 
-use crate::agg::{self, Aggregator, Slice};
+use crate::agg::{self, Aggregator};
 use crate::batch::{self, Batch, ColumnPoints};
 use crate::chunk::{normalize, Chunk, ChunkStats};
 use crate::error::{BackgroundError, Error, Result};
@@ -235,13 +235,16 @@ pub(crate) fn key_parts(key: &[u8]) -> Option<(u64, i64, u64)> {
     if key.len() != 25 {
         return None;
     }
-    let column = key.get(1..9)?.try_into().ok()?;
-    let bucket = key.get(9..17)?.try_into().ok()?;
-    let sequence = key.get(17..25)?.try_into().ok()?;
+    let mut column_bytes = [0; 8];
+    column_bytes.copy_from_slice(&key[1..9]);
+    let mut bucket_bytes = [0; 8];
+    bucket_bytes.copy_from_slice(&key[9..17]);
+    let mut sequence_bytes = [0; 8];
+    sequence_bytes.copy_from_slice(&key[17..25]);
     Some((
-        u64::from_be_bytes(column),
-        decode_bucket(bucket),
-        u64::from_be_bytes(sequence),
+        u64::from_be_bytes(column_bytes),
+        decode_bucket(bucket_bytes),
+        u64::from_be_bytes(sequence_bytes),
     ))
 }
 
@@ -256,8 +259,14 @@ fn wal_name(gen: u64) -> String {
     format!("{gen:016x}.tswal")
 }
 
+// Keep the non-log filename case explicit instead of hiding a parse failure with `.ok()`.
+#[allow(clippy::manual_ok_err)]
 fn wal_generation(name: &str) -> Option<u64> {
-    u64::from_str_radix(name.strip_suffix(".tswal")?, 16).ok()
+    match u64::from_str_radix(name.strip_suffix(".tswal")?, 16) {
+        Ok(generation) => Some(generation),
+        // Directory entries that do not name a generation are not database logs.
+        Err(_) => None,
+    }
 }
 
 /// Timestamped values of one column.
@@ -365,7 +374,9 @@ impl State {
             (Ok(()), Some(ty)) => {
                 self.cols.entry(sid).or_default().insert(field, col);
                 self.col_types.insert(col, ty);
-                self.next_col = self.next_col.max(col + 1);
+                self.next_col = self
+                    .next_col
+                    .max(col.checked_add(1).ok_or_else(|| corrupt("exhausted column ids"))?);
                 Ok(())
             }
             _ => Err(corrupt("column")),
@@ -629,7 +640,7 @@ impl Db {
         };
         let mut gens: Vec<u64> = env.list(dir)?.iter().filter_map(|n| wal_generation(n)).collect();
         gens.sort_unstable();
-        // The logs of points that are in chunks, which a crash left, go.
+        // A failed unlink only leaves an obsolete log; recovery ignores it below `live_from`.
         for gen in gens.iter().filter(|&&g| g < live_from) {
             let _ = env.remove(&dir.join(wal_name(*gen)));
         }
@@ -639,11 +650,19 @@ impl Db {
             let data = env.read_all(&dir.join(&name))?;
             for record in log::parse_checked(&data, &name)? {
                 st.replay(record)?;
-                st.wal_records += 1;
+                st.wal_records = st
+                    .wal_records
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("log record count overflow"))?;
             }
         }
         // Writes go to a log of their own: no record is added after a torn one.
-        st.wal_gen = gens.last().map_or(live_from, |last| last + 1);
+        st.wal_gen = match gens.last() {
+            Some(last) => last
+                .checked_add(1)
+                .ok_or_else(|| corrupt("exhausted log generations"))?,
+            None => live_from,
+        };
         st.wal_older = gens;
         let db = Db {
             dir: dir.to_path_buf(),
@@ -901,6 +920,7 @@ impl Db {
         st.buffer.clear();
         st.wal = Some(wal);
         let older = std::mem::take(&mut st.wal_older);
+        // The committed WAL pointer makes failed unlinks harmless; recovery ignores older logs.
         for gen in older.into_iter().chain([st.wal_gen]) {
             let _ = self.opts.kv.env.remove(&self.dir.join(wal_name(gen)));
         }
@@ -1028,10 +1048,7 @@ impl Db {
                 if aggregator.push_stats(&piece.stats)? {
                     continue;
                 }
-                let chunk = self.load(snapshot, col, piece)?;
-                let values =
-                    Slice::of(chunk.column()).ok_or_else(|| corrupt("numeric statistics for a non-numeric chunk"))?;
-                aggregator.push(chunk.timestamps(), values)?;
+                aggregator.push(&self.load(snapshot, col, piece)?)?;
             }
             return query::fill_windows(aggregator.finish(), q, budget);
         }
@@ -1160,10 +1177,13 @@ impl Db {
     /// The fields of `measurement` and their types (empty if unknown).
     pub fn fields(&self, measurement: &str) -> BTreeMap<String, FieldType> {
         let st = self.state.lock();
-        let fields = st.schema.get(measurement);
-        fields
-            .map(|m| m.iter().map(|(k, &t)| (k.clone(), t)).collect())
-            .unwrap_or_default()
+        let schema = st.schema.get(measurement);
+        schema.map_or_else(BTreeMap::new, |known_fields| {
+            known_fields
+                .iter()
+                .map(|(key, &field_type)| (key.clone(), field_type))
+                .collect()
+        })
     }
 
     /// Every point of the database as line protocol, one line per series
@@ -1255,183 +1275,6 @@ pub(crate) mod tests {
 
     fn values(db: &Db, q: &Query) -> Vec<(i64, FieldValue)> {
         db.query(q).unwrap().into_iter().map(|r| (r.ts, r.value)).collect()
-    }
-
-    #[test]
-    fn a_dump_rebuilds_the_same_database() {
-        let (a, b) = (tmpdir("dump-a"), tmpdir("dump-b"));
-        let db = Db::open(&a, opts()).unwrap();
-        db.write_lines(
-            "cpu,host=a usage=1.5,cores=4i 10\ncpu,host=a usage=2.5 20\ncpu,host=b\\ x=y usage=9 10\n\
-             mem,host=a free=7u,up=true,note=\"hi, \\\"you\\\"\" 10\n",
-        )
-        .unwrap();
-        db.flush().unwrap();
-        // Later writes (a rewrite, a new field) live in the buffer.
-        db.write_lines("cpu,host=a usage=3.5 20\nmem,host=a free=8u 30\n")
-            .unwrap();
-        let text = db.dump().unwrap();
-        assert_eq!(text.lines().count(), 5, "{text}");
-        let fresh = Db::open(&b, opts()).unwrap();
-        assert_eq!(fresh.write_lines(&text).unwrap(), 5);
-        assert_eq!(fresh.measurements(), db.measurements());
-        for m in db.measurements() {
-            let fields = db.fields(&m);
-            assert_eq!(fresh.fields(&m), fields);
-            for f in fields.keys() {
-                let q = Query::new(&m, f);
-                assert_eq!(fresh.query(&q).unwrap(), db.query(&q).unwrap(), "{m}.{f}");
-            }
-        }
-        assert_eq!(fresh.dump().unwrap(), text, "stable");
-        assert_eq!(db.fields("cpu").len(), 2);
-        assert!(db.fields("nothing").is_empty());
-        assert_eq!(Db::open(&tmpdir("dump-c"), opts()).unwrap().dump().unwrap(), "");
-        for d in [a, b, tmpdir("dump-c")] {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    }
-
-    #[test]
-    fn fill_applies_to_stored_and_buffered_points() {
-        let dir = tmpdir("fill");
-        let mut o = opts();
-        o.max_fill_rows = 15;
-        let db = Db::open(&dir, o).unwrap();
-        let s = 1_000_000_000;
-        db.write_points(&[cpu("a", s, 1.0), cpu("a", 4 * s, 4.0), cpu("b", 2 * s, 7.0)])
-            .unwrap();
-        db.flush().unwrap();
-        db.write_points(&[cpu("a", 6 * s, 6.0)]).unwrap();
-        let q = Query::new("cpu", "usage")
-            .filter("host", "a")
-            .range(0, 8 * s)
-            .agg(Agg::Max)
-            .every(s)
-            .fill(Fill::Prev);
-        let got: Vec<(i64, f64)> = db
-            .query(&q)
-            .unwrap()
-            .into_iter()
-            .map(|r| (r.ts / s, r.value.as_f64().unwrap()))
-            .collect();
-        // Nothing before the first point; the last one is carried to the end.
-        let want = [(1, 1.0), (2, 1.0), (3, 1.0), (4, 4.0), (5, 4.0), (6, 6.0), (7, 6.0)];
-        assert_eq!(got, want);
-        // Each series is filled on its own.
-        let both = Query::new("cpu", "usage")
-            .range(0, 8 * s)
-            .agg(Agg::Max)
-            .every(s)
-            .fill(Fill::Value(0.0));
-        let rows = db.query(&both.clone().range(0, 7 * s)).unwrap();
-        assert_eq!(rows.len(), 14);
-        assert_eq!(rows.iter().filter(|r| &*r.series == "cpu,host=b").count(), 7);
-        // The budget is for the whole query: 8 rows for the first series leave 7.
-        let e = db.query(&both).unwrap_err().to_string();
-        assert!(e.contains("filling would make 8 rows, more than the 7 allowed"), "{e}");
-        assert!(db.query(&Query::new("cpu", "usage").fill(Fill::Prev)).is_err());
-    }
-
-    /// The latest point of each series, as the last row of a plain query.
-    fn last_of_each_series(db: &Db, q: &Query) -> Vec<Row> {
-        let mut last: Vec<Row> = Vec::new();
-        for row in db.query(q).unwrap() {
-            match last.last_mut() {
-                Some(l) if l.series == row.series => *l = row,
-                _ => last.push(row),
-            }
-        }
-        last
-    }
-
-    #[test]
-    fn latest_is_the_last_point_of_each_series() {
-        let dir = tmpdir("latest");
-        let mut o = opts();
-        o.partition = Partitioner::new(10);
-        let db = Db::open(&dir, o.clone()).unwrap();
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move |n: u64| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) % n
-        };
-        let hosts = ["a", "b", "c"];
-        let mut ranges = vec![(i64::MIN, i64::MAX)];
-        for round in 0..60 {
-            // A few points anywhere in ten partitions: some behind the newest, some a rewrite.
-            let points: Vec<Point> = (0..next(6))
-                .map(|_| cpu(hosts[next(3) as usize], next(100) as i64, next(1000) as f64))
-                .collect();
-            db.write_points(&points).unwrap();
-            match next(4) {
-                0 => db.flush().unwrap(),
-                1 if round % 7 == 0 => {
-                    db.flush().unwrap();
-                    db.compact().unwrap();
-                }
-                _ => {}
-            }
-            let start = next(110) as i64 - 5;
-            ranges.push((start, start + 1 + next(60) as i64));
-            for &(start, end) in &ranges[ranges.len().saturating_sub(3)..] {
-                let all = Query::new("cpu", "usage").range(start, end);
-                let latest = db.query(&all.clone().latest()).unwrap();
-                assert_eq!(
-                    latest,
-                    last_of_each_series(&db, &all),
-                    "round {round}, [{start}, {end})"
-                );
-            }
-        }
-        let all = Query::new("cpu", "usage");
-        let latest = db.query(&all.clone().latest()).unwrap();
-        assert_eq!(latest.len(), 3, "{latest:?}");
-        assert_eq!(latest, last_of_each_series(&db, &all));
-        db.close().unwrap();
-        let db = Db::open(&dir, o).unwrap();
-        assert_eq!(db.query(&all.clone().latest()).unwrap(), latest);
-        for &(start, end) in &ranges {
-            let all = all.clone().range(start, end);
-            assert_eq!(db.query(&all.clone().latest()).unwrap(), last_of_each_series(&db, &all));
-        }
-        assert!(db.query(&all.clone().range(1000, 2000).latest()).unwrap().is_empty());
-        assert!(db.query(&Query::new("cpu", "nope").latest()).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn latest_prefers_the_buffer_on_a_tie_and_looks_back_when_the_newest_partition_is_out_of_range() {
-        let dir = tmpdir("latest-tie");
-        let mut o = opts();
-        o.partition = Partitioner::new(10);
-        let db = Db::open(&dir, o).unwrap();
-        db.write_points(&[
-            cpu("a", 5, 1.0),
-            cpu("a", 15, 2.0),
-            cpu("a", 25, 3.0),
-            cpu("a", 35, 4.0),
-        ])
-        .unwrap();
-        db.flush().unwrap();
-        let q = Query::new("cpu", "usage").latest();
-        let value = |q: &Query| db.query(q).unwrap()[0].value.clone();
-        assert_eq!(value(&q), FieldValue::Float(4.0));
-        // The newest partition [30, 40) has a point, but it is past the end;
-        // the one before it has the answer.
-        assert_eq!(value(&q.clone().range(0, 30)), FieldValue::Float(3.0));
-        assert_eq!(db.query(&q.clone().range(0, 30)).unwrap()[0].ts, 25);
-        // Neither partition [30, 40) nor the one before it has a point in [36, 39).
-        assert_eq!(db.query(&q.clone().range(36, 39)).unwrap().len(), 0);
-        // A rewrite in the buffer wins the tie at ts 35; an older point does not win.
-        db.write_points(&[cpu("a", 35, 9.0), cpu("a", 1, 7.0)]).unwrap();
-        assert_eq!(value(&q), FieldValue::Float(9.0));
-        db.write_points(&[cpu("a", 36, 5.5)]).unwrap();
-        let row = &db.query(&q).unwrap()[0];
-        assert_eq!((row.ts, row.value.clone()), (36, FieldValue::Float(5.5)));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

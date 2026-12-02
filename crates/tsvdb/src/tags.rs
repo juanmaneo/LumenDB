@@ -143,7 +143,10 @@ impl SeriesIndex {
 
     /// Series of `measurement` matching every `tag = value` filter, by id.
     pub fn lookup(&self, measurement: &str, filters: &[(String, String)]) -> Vec<u64> {
-        let mut acc = self.by_measurement.get(measurement).cloned().unwrap_or_default();
+        let mut acc = self
+            .by_measurement
+            .get(measurement)
+            .map_or_else(BTreeSet::new, Clone::clone);
         for (k, v) in filters {
             let key = (measurement.to_string(), k.clone(), v.clone());
             acc = self
@@ -164,56 +167,5 @@ impl SeriesIndex {
             .into_iter()
             .filter_map(|id| self.series[&id].tags.get(key).cloned())
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    fn f(k: &str, v: &str) -> (String, String) {
-        (k.to_string(), v.to_string())
-    }
-
-    #[test]
-    fn insert_and_lookup() {
-        let mut idx = SeriesIndex::new();
-        assert!(idx.is_empty());
-        let (a, new_a) = idx.insert("cpu", &tags(&[("host", "a"), ("dc", "eu")]));
-        let (b, _) = idx.insert("cpu", &tags(&[("host", "b"), ("dc", "eu")]));
-        let (c, _) = idx.insert("mem", &tags(&[("host", "a")]));
-        let (a2, new_a2) = idx.insert("cpu", &tags(&[("dc", "eu"), ("host", "a")]));
-        assert!(new_a && !new_a2 && a == a2);
-        assert_eq!(idx.len(), 3);
-        assert_eq!(idx.lookup("cpu", &[]), vec![a, b]);
-        assert_eq!(idx.lookup("cpu", &[f("dc", "eu")]), vec![a, b]);
-        assert_eq!(idx.lookup("cpu", &[f("dc", "eu"), f("host", "b")]), vec![b]);
-        assert!(idx.lookup("cpu", &[f("host", "zz")]).is_empty());
-        assert!(idx.lookup("disk", &[]).is_empty());
-        assert_eq!(idx.lookup("mem", &[f("host", "a")]), vec![c]);
-        assert_eq!(idx.measurements(), vec!["cpu".to_string(), "mem".to_string()]);
-        assert_eq!(
-            idx.tag_values("cpu", "host").into_iter().collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-        assert!(idx.tag_values("cpu", "nope").is_empty());
-        assert_eq!(idx.series(a).unwrap().key(), "cpu,dc=eu,host=a");
-        assert_eq!(idx.get("cpu,dc=eu,host=a"), Some(a));
-    }
-
-    #[test]
-    fn persistence_roundtrip() {
-        let s = Series::new(42, "net work".into(), tags(&[("k,1", "v=2"), ("z", "")]));
-        assert_eq!(s.key(), "net\\ work,k\\,1=v\\=2,z=");
-        let back = Series::decode(&s.encode()).unwrap();
-        assert_eq!(back, s);
-        assert!(Series::decode(&s.encode()[..10]).is_err());
-        let mut idx = SeriesIndex::new();
-        idx.restore(s);
-        assert_eq!(idx.insert("x", &BTreeMap::new()), (43, true));
     }
 }

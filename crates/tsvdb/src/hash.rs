@@ -26,30 +26,3 @@ impl Hasher for Fast {
 }
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Fast>>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_map_of_numbers_keeps_them_apart() {
-        let mut m: FastMap<u64, u64> = FastMap::default();
-        for k in 0..10_000 {
-            m.insert(k, k * 2);
-        }
-        assert!((0..10_000).all(|k| m[&k] == k * 2));
-        let low: std::collections::HashSet<u64> = (0..1000u64)
-            .map(|k| {
-                let mut h = Fast::default();
-                h.write_u64(k);
-                h.finish() & 0xff
-            })
-            .collect();
-        let distinct = low.len();
-        assert!(distinct > 128, "{distinct}");
-        let mut bytes: FastMap<&[u8], u8> = FastMap::default();
-        bytes.insert(b"ab", 1);
-        bytes.insert(b"ba", 2);
-        assert_eq!((bytes[&b"ab"[..]], bytes[&b"ba"[..]]), (1, 2));
-    }
-}
