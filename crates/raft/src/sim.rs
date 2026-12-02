@@ -1741,72 +1741,21 @@ mod tests {
     }
 
     #[test]
-    fn the_operator_changes_the_cluster_and_the_voters_are_counted() {
-        // Some servers wait to be added; the operator can be switched off.
-        let cfg = |voters, membership| SimConfig {
-            replicas: 5,
-            voters,
-            ticks: 600,
-            heal_ticks: 400,
-            faults: Faults {
-                membership,
-                ..quick(5).faults
-            },
-        };
-        let idle = run(4, &cfg(4, 0)).unwrap();
-        assert!(idle.committed > 0 && idle.reconfigs == 0);
-        let busy = run(4, &cfg(4, 100_000)).unwrap();
-        assert!(busy.reconfigs > 0, "{busy}");
-        assert!(busy.to_string().contains("membership changes"), "{busy}");
-        let mut sum = Report::default();
-        sum.add(&busy);
-        sum.add(&busy);
-        assert_eq!(sum.reconfigs, 2 * busy.reconfigs);
-        // The seed picks how many start as voters when none is asked for.
-        let sizes: Vec<usize> = (0..20).map(|seed| Sim::new(seed, cfg(0, 0)).initial.len()).collect();
+    fn initial_voters_are_bounded_and_seeded() {
+        let cfg = |voters| SimConfig { voters, ..quick(5) };
+        let sizes: Vec<usize> = (0..20).map(|seed| Sim::new(seed, cfg(0)).initial.len()).collect();
         assert!(sizes.iter().all(|n| (3..=5).contains(n)) && sizes.iter().any(|&n| n != sizes[0]));
-        assert_eq!(
-            Sim::new(1, cfg(9, 0)).initial.len(),
-            5,
-            "no more than there are servers"
-        );
+        assert_eq!(Sim::new(1, cfg(9)).initial.len(), 5, "no more than there are servers");
     }
 
     #[test]
-    fn leadership_is_handed_over_in_the_simulator() {
-        let cfg = |transfer| SimConfig {
-            replicas: 5,
-            voters: 5,
-            ticks: 600,
-            heal_ticks: 400,
-            faults: Faults {
-                drop: 0,
-                duplicate: 0,
-                partition: 0,
-                crash: 0,
-                io_error: 0,
-                membership: 0,
-                transfer,
-                ..Faults::default()
-            },
-        };
-        let none = run(2, &cfg(0)).unwrap();
-        assert_eq!((none.transfers, none.handovers), (0, 0));
-        let r = run(2, &cfg(30_000)).unwrap();
-        assert!(r.transfers > 5 && r.handovers > 5 && r.handovers <= r.transfers, "{r}");
-        assert!(r.to_string().contains(" leadership transfers "), "{r}");
-        let mut sum = Report::default();
-        sum.add(&r);
-        sum.add(&r);
-        assert_eq!((sum.transfers, sum.handovers), (2 * r.transfers, 2 * r.handovers));
-        // Nothing to ask while there is no leader, and nobody to hand over to
-        // in a cluster of one.
+    fn handover_is_a_noop_without_a_candidate() {
         let mut sim = started(quick(3));
         sim.hand_over().unwrap();
         assert_eq!(sim.report.transfers, 0);
-        let mut sim = idle_leader(Faults::default());
-        sim.hand_over().unwrap();
-        assert_eq!(sim.report.transfers, 0);
+        let mut idle = idle_leader(Faults::default());
+        idle.hand_over().unwrap();
+        assert_eq!(idle.report.transfers, 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use lumen_raft::sim::{run, Faults, SimConfig};
+use lumen_raft::sim::{run, Faults, Report, SimConfig};
 
 fn quick(replicas: u64) -> SimConfig {
     SimConfig {
@@ -62,4 +62,62 @@ fn one_replica_converges_without_faults() {
     let report = run(1, &cfg).expect("the single replica converges");
     assert!(report.committed > 0 && report.crashes == 0);
     assert_eq!(SimConfig::default().replicas, 5);
+}
+
+#[test]
+fn membership_changes_can_be_disabled_or_enabled() {
+    let config = |membership| SimConfig {
+        replicas: 5,
+        voters: 4,
+        ticks: 600,
+        heal_ticks: 400,
+        faults: Faults {
+            membership,
+            ..quick(5).faults
+        },
+    };
+    let idle = run(4, &config(0)).expect("the idle membership run converges");
+    assert!(idle.committed > 0 && idle.reconfigs == 0);
+    let active = run(4, &config(100_000)).expect("the membership run converges");
+    assert!(active.reconfigs > 0, "{active}");
+    assert!(active.to_string().contains("membership changes"), "{active}");
+    let mut total = Report::default();
+    total.add(&active);
+    total.add(&active);
+    assert_eq!(total.reconfigs, 2 * active.reconfigs);
+}
+
+#[test]
+fn leadership_transfer_statistics_are_reported() {
+    let config = |transfer| SimConfig {
+        replicas: 5,
+        voters: 5,
+        ticks: 600,
+        heal_ticks: 400,
+        faults: Faults {
+            drop: 0,
+            duplicate: 0,
+            partition: 0,
+            crash: 0,
+            io_error: 0,
+            membership: 0,
+            transfer,
+            ..Faults::default()
+        },
+    };
+    let disabled = run(2, &config(0)).expect("the no-transfer run converges");
+    assert_eq!((disabled.transfers, disabled.handovers), (0, 0));
+    let active = run(2, &config(30_000)).expect("the transfer run converges");
+    assert!(
+        active.transfers > 5 && active.handovers > 5 && active.handovers <= active.transfers,
+        "{active}"
+    );
+    assert!(active.to_string().contains(" leadership transfers "), "{active}");
+    let mut total = Report::default();
+    total.add(&active);
+    total.add(&active);
+    assert_eq!(
+        (total.transfers, total.handovers),
+        (2 * active.transfers, 2 * active.handovers)
+    );
 }
