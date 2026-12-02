@@ -685,7 +685,7 @@ impl Sim {
             self.inject()?;
         }
         for i in 0..self.replicas.len() {
-            if self.replicas[i].node.is_none() & (self.replicas[i].down_until <= self.now) {
+            if self.replicas[i].node.is_none() && self.replicas[i].down_until <= self.now {
                 self.start(i)?;
             }
         }
@@ -715,16 +715,16 @@ impl Sim {
                 Some(Err(e)) => self.failed(i, e)?,
             }
         }
-        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) & self.rng.chance(self.cfg.faults.propose) {
+        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.propose) {
             self.propose()?;
         }
-        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) & self.rng.chance(self.cfg.faults.read) {
+        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.read) {
             self.read()?;
         }
-        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) & self.rng.chance(self.cfg.faults.membership) {
+        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.membership) {
             self.reconfigure()?;
         }
-        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) & self.rng.chance(self.cfg.faults.transfer) {
+        if (self.now < self.cfg.ticks + self.cfg.heal_ticks / 2) && self.rng.chance(self.cfg.faults.transfer) {
             self.hand_over()?;
         }
         self.deliver()?;
@@ -784,7 +784,7 @@ impl Sim {
         if self.partition.as_ref().is_some_and(|(until, _)| *until <= self.now) {
             self.partition = None;
         }
-        if self.partition.is_none() & self.rng.chance(f.partition) {
+        if self.partition.is_none() && self.rng.chance(f.partition) {
             let sides = self.replicas.iter().map(|_| self.rng.next() & 1 == 1).collect();
             self.partition = Some((self.now + self.rng.range((10, 100)), sides));
             self.report.partitions += 1;
@@ -797,13 +797,13 @@ impl Sim {
         let bound = (self.fewest_voters() as usize).saturating_sub(1) / 2;
         for i in 0..self.replicas.len() {
             let up = self.replicas[i].node.is_some();
-            if up & self.rng.chance(f.crash) {
+            if up && self.rng.chance(f.crash) {
                 let damaged = (self.replicas.iter().enumerate())
                     .filter(|(replica_index, r)| r.damaged & voting.contains(&(*replica_index as NodeId + 1)))
                     .count();
-                let corrupt = self.rng.chance(f.corrupt) & (damaged < bound);
+                let corrupt = self.rng.chance(f.corrupt) && damaged < bound;
                 self.crash(i, corrupt)?;
-            } else if up & self.rng.chance(f.io_error) {
+            } else if up && self.rng.chance(f.io_error) {
                 let n = self.rng.below(8);
                 self.replicas[i].env.fail_after(n);
             }
@@ -952,7 +952,7 @@ impl Sim {
         if !node.config_pending() {
             self.check.config_at(id, commit, &node.voters())?;
         }
-        if r.damaged & !node.recovering() {
+        if r.damaged && !node.recovering() {
             r.damaged = false;
             self.report.recoveries += 1;
         }
@@ -979,7 +979,7 @@ impl Sim {
             operation: "reconfigure",
         })?;
         let (voters, learners) = (node.voters(), node.learners());
-        let outside = (1..=self.cfg.replicas).filter(|id| !voters.contains(id) & !learners.contains(id));
+        let outside = (1..=self.cfg.replicas).filter(|id| !voters.contains(id) && !learners.contains(id));
         let mut ops: Vec<(Op, NodeId)> = outside.map(|id| (Op::AddLearner, id)).collect();
         ops.extend(
             learners
