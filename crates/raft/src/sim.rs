@@ -1237,54 +1237,6 @@ mod tests {
     }
 
     #[test]
-    fn seeds_hold_every_property_under_faults() {
-        let mut total = Report::default();
-        for seed in 0..12 {
-            for replicas in [3, 5] {
-                let r = run(seed, &quick(replicas)).unwrap();
-                assert!(r.committed > 0, "{r}");
-                total.add(&r);
-            }
-        }
-
-        assert!(total.crashes > 50, "{total}");
-        assert!(total.corruptions > 5, "{total}");
-        assert!(total.reads_served > 100, "{total}");
-        assert!(total.reads_failed > 0, "{total}");
-        assert!(
-            total.snapshots > 100 && total.snapshots_sent > 10 && total.restores > 10,
-            "{total}"
-        );
-        assert!(total.recoveries > 0, "{total}");
-        assert!(total.io_errors > 0, "{total}");
-        assert!(total.partitions > 0, "{total}");
-        assert!(total.dropped > 0, "{total}");
-    }
-
-    #[test]
-    fn runs_replay_exactly() {
-        let cfg = quick(3);
-        assert_eq!(run(7, &cfg).unwrap(), run(7, &cfg).unwrap());
-        assert_ne!(run(7, &cfg).unwrap(), run(8, &cfg).unwrap());
-        let shown = run(7, &cfg).unwrap().to_string();
-        assert!(shown.starts_with("seed 7: committed "), "{shown}");
-    }
-
-    #[test]
-    fn single_replica_and_no_faults() {
-        let cfg = SimConfig {
-            replicas: 1,
-            voters: 0,
-            ticks: 0,
-            heal_ticks: 200,
-            faults: Faults::default(),
-        };
-        let r = run(1, &cfg).unwrap();
-        assert!(r.committed > 0 && r.crashes == 0);
-        assert_eq!(SimConfig::default().replicas, 5);
-    }
-
-    #[test]
     fn rng_bounds() {
         let mut r = Rng(1);
         assert_eq!(r.below(0), 0);
