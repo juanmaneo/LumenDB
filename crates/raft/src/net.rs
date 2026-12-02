@@ -262,6 +262,8 @@ impl Transport {
             Some(p) => p.queue.try_send(encode(msg)),
             None => Err(TrySendError::Disconnected(Vec::new())),
         };
+        // A full or closed queue drops the message. Raft tolerates lost messages,
+        // so the drop is counted and reported as `false` rather than returned as an error.
         if queued.is_err() {
             Counters::bump(&self.shared.counters.dropped_unqueued);
         }
@@ -421,6 +423,7 @@ fn read_loop(mut input: AuthStream, inbox: &mpsc::Sender<Message>, max: usize, c
             Counters::bump(&counters.bad_frames);
             return;
         };
+        // The inbox is gone only once the transport is shutting down; nothing reads a message then.
         if inbox.send(msg).is_err() {
             return;
         }

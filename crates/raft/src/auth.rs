@@ -49,7 +49,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The shortest secret accepted, in bytes.
 pub const MIN_SECRET: usize = 16;
@@ -266,13 +266,7 @@ fn nonce() -> [u8; NONCE] {
         *bytes = RandomState::new().build_hasher().finish().to_le_bytes();
     }
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    // The time only adds entropy to the seed and counter; a clock set before
-    // 1970 contributes zero and the nonce stays unpredictable.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    hmac_sha256(
-        b"lumendb nonce",
-        &[&seed, &count.to_le_bytes(), &now.as_nanos().to_le_bytes()],
-    )
+    hmac_sha256(b"lumendb nonce", &[&seed, &count.to_le_bytes()])
 }
 
 /// What one side proves, or what one direction is keyed with: the secret,

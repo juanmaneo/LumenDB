@@ -91,10 +91,7 @@ fn any_prefix_of_a_message_is_an_error_not_a_panic() {
         }
         let mut long = p.clone();
         long.push(0);
-        assert!(matches!(
-            decode(&long),
-            Err(Error::BadMessage("truncated or trailing bytes"))
-        ));
+        assert!(matches!(decode(&long), Err(Error::BadMessage("trailing bytes"))));
     }
 }
 

@@ -167,13 +167,14 @@ fn encode_snapshot(s: &Snapshot) -> Vec<u8> {
 
 /// The snapshot in `buf`, if it is one intact record and is the snapshot
 /// `(index, term)` the state file expects.
-fn decode_snapshot(buf: &[u8], index: Index, term: Term) -> Option<Snapshot> {
+fn decode_snapshot(buf: &[u8], index: Index, term: Term) -> std::result::Result<Snapshot, crate::StorageError> {
+    let damaged = || crate::StorageError::DamagedSnapshot { index };
     let (records, end) = parse(buf);
     let [p] = records.as_slice() else {
-        return None;
+        return Err(damaged());
     };
     if end != buf.len() {
-        return None;
+        return Err(damaged());
     }
     let mut d = Decoder::new(p);
     let (i, t) = (d.u64(), d.u64());
@@ -181,16 +182,17 @@ fn decode_snapshot(buf: &[u8], index: Index, term: Term) -> Option<Snapshot> {
     let rest = d.remaining();
     let data = d.bytes(rest);
     let voters = match voter_bytes.is_empty() {
-        true => Some(Vec::new()),
-        false => decode_voters(voter_bytes),
+        true => Vec::new(),
+        false => decode_voters(voter_bytes).ok_or_else(damaged)?,
     };
-    if ((i, t) != (index, term)) | d.finish("snapshot").is_err() {
-        return None;
+    d.finish("snapshot")?;
+    if (i, t) != (index, term) {
+        return Err(damaged());
     }
-    Some(Snapshot {
+    Ok(Snapshot {
         index: i,
         term: t,
-        voters: voters?,
+        voters,
         data: data.to_vec(),
     })
 }
@@ -362,7 +364,12 @@ impl FileStorage {
         let snapshot = match (rec.snap_index, read_opt(&*env, &dir.join(snap_name(rec.snap_index)))?) {
             (0, _) => None,
             (index, None) => return Err(crate::StorageError::MissingSnapshot { index }.into()),
-            (i, Some(buf)) => decode_snapshot(&buf, i, rec.snap_term).map(Arc::new),
+            (i, Some(buf)) => match decode_snapshot(&buf, i, rec.snap_term) {
+                Ok(snapshot) => Some(Arc::new(snapshot)),
+                // Damage is recovered from, not fatal: the log after the snapshot is
+                // dropped below, as a damaged log tail is.
+                Err(_) => None,
+            },
         };
         // A snapshot that fails its checksum takes the log after it along:
         // those entries cannot follow anything. Start empty, as recovering.
@@ -1053,13 +1060,13 @@ mod tests {
             out
         };
         let decoded = |voters: &[u8]| decode_snapshot(&record(voters), 2, 3);
-        assert_eq!(decoded(&encode_voters(&[1, 2])).unwrap().voters, vec![1, 2]);
-        assert_eq!(decoded(&[]).unwrap().voters, Vec::<NodeId>::new());
-        assert_eq!(decoded(&encode_voters(&[1, 2])).unwrap().data, b"data");
-        assert_eq!(decoded(&encode_voters(&[2, 1])), None, "not ascending");
-        assert_eq!(decoded(&[1, 2, 3]), None, "not a list of ids");
+        assert_eq!(decoded(&encode_voters(&[1, 2])).expect("valid").voters, vec![1, 2]);
+        assert_eq!(decoded(&[]).expect("valid").voters, Vec::<NodeId>::new());
+        assert_eq!(decoded(&encode_voters(&[1, 2])).expect("valid").data, b"data");
+        assert!(decoded(&encode_voters(&[2, 1])).is_err(), "not ascending");
+        assert!(decoded(&[1, 2, 3]).is_err(), "not a list of ids");
         // The snapshot the state file names is the one that is read.
-        assert_eq!(decode_snapshot(&record(&[]), 2, 4), None);
-        assert_eq!(decode_snapshot(&record(&[]), 5, 3), None);
+        assert!(decode_snapshot(&record(&[]), 2, 4).is_err());
+        assert!(decode_snapshot(&record(&[]), 5, 3).is_err());
     }
 }

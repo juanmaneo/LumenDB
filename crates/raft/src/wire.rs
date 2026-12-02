@@ -159,8 +159,9 @@ pub fn decode(payload: &[u8]) -> Result<Message> {
         }
         _ => return Err(bad("unknown snapshot flag")),
     };
-    if d.finish("message").is_err() | (d.remaining() != 0) {
-        return Err(bad("truncated or trailing bytes"));
+    d.finish("message").map_err(Error::Decode)?;
+    if d.remaining() != 0 {
+        return Err(bad("trailing bytes"));
     }
     Ok(Message {
         msg_type,

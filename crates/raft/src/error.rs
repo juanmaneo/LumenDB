@@ -83,6 +83,9 @@ pub enum Error {
     /// Bytes that are not a message: the reason (see [`crate::wire`]).
     #[error("malformed message: {0}")]
     BadMessage(&'static str),
+    /// Bytes that are not a message, as the decoder found them.
+    #[error("malformed message")]
+    Decode(#[source] flashkv::Error),
     /// A [`crate::Server`] call that did not finish in time.
     #[error("timed out")]
     Timeout,
@@ -110,6 +113,8 @@ pub enum StorageError {
     MissingLog { generation: u64 },
     #[error("missing snapshot at index {index}")]
     MissingSnapshot { index: Index },
+    #[error("snapshot at index {index} is damaged or is not the one raft.state names")]
+    DamagedSnapshot { index: Index },
     #[error("the log base {base} does not match the snapshot index {snapshot}")]
     SnapshotBaseMismatch { base: Index, snapshot: Index },
 }
