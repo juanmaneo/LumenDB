@@ -21,7 +21,7 @@
 //! Handles of a crashed process must be dropped before it restarts: locks are
 //! released by their guards.
 
-use crate::env::{Env, LockGuard, RandomAccessFile, WritableFile};
+use crate::env::{Env, InjectedFault, LockGuard, RandomAccessFile, WritableFile};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -52,7 +52,7 @@ impl Fs {
         self.ops += 1;
         if n >= self.fail_at {
             self.injected += 1;
-            return Err(io::Error::other(format!("injected fault at op {n}")));
+            return Err(io::Error::new(io::ErrorKind::Other, InjectedFault { op: n }));
         }
         Ok(())
     }

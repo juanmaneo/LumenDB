@@ -150,10 +150,18 @@ impl FaultShared {
     fn tick(&self) -> io::Result<()> {
         let n = self.ops.fetch_add(1, Ordering::SeqCst);
         if n >= self.fail_at.load(Ordering::SeqCst) {
-            return Err(io::Error::other(format!("injected fault at op {n}")));
+            return Err(io::Error::new(io::ErrorKind::Other, InjectedFault { op: n }));
         }
         Ok(())
     }
+}
+
+/// The error a fault-injecting [`Env`] returns at the operation it fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("injected fault at op {op}")]
+pub struct InjectedFault {
+    /// Zero-based index of the failed operation.
+    pub op: u64,
 }
 
 /// Fault-injecting wrapper around another [`Env`] (deterministic simulation).
