@@ -12,12 +12,13 @@ fn main() -> std::io::Result<ExitCode> {
                 .map_err(|invalid| anyhow::anyhow!("invalid UTF-8 argument: {invalid:?}"))
         })
         .collect::<anyhow::Result<Vec<_>>>();
+    // Every command's output ends in a newline, and stdout is line buffered,
+    // so `write_all` has already pushed every byte out and there is no
+    // buffered tail left for a separate flush to fail on.
     let result = args
         .and_then(|arguments| Ok(lumen_bench::run(&arguments)?))
         .and_then(|out| {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(out.as_bytes())?;
-            stdout.flush()?;
+            std::io::stdout().lock().write_all(out.as_bytes())?;
             Ok(())
         });
     match result {
