@@ -259,14 +259,16 @@ fn wal_name(gen: u64) -> String {
     format!("{gen:016x}.tswal")
 }
 
-// Keep the non-log filename case explicit instead of hiding a parse failure with `.ok()`.
-#[allow(clippy::manual_ok_err)]
-fn wal_generation(name: &str) -> Option<u64> {
-    match u64::from_str_radix(name.strip_suffix(".tswal")?, 16) {
-        Ok(generation) => Some(generation),
-        // Directory entries that do not name a generation are not database logs.
-        Err(_) => None,
-    }
+fn wal_generation(name: &str) -> Result<Option<u64>> {
+    let Some(stem) = name.strip_suffix(".tswal") else {
+        return Ok(None);
+    };
+    u64::from_str_radix(stem, 16)
+        .map(Some)
+        .map_err(|source| Error::WalName {
+            name: name.to_owned(),
+            source,
+        })
 }
 
 /// Timestamped values of one column.
@@ -638,7 +640,10 @@ impl Db {
             }
             None => 0,
         };
-        let mut gens: Vec<u64> = env.list(dir)?.iter().filter_map(|n| wal_generation(n)).collect();
+        let mut gens = Vec::new();
+        for name in env.list(dir)? {
+            gens.extend(wal_generation(&name)?);
+        }
         gens.sort_unstable();
         // A failed unlink only leaves an obsolete log; recovery ignores it below `live_from`.
         for gen in gens.iter().filter(|&&g| g < live_from) {

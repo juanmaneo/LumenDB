@@ -44,6 +44,61 @@ fn open_with_record(record: &[u8]) -> tsvdb::Result<Db> {
 }
 
 #[test]
+fn malformed_wal_names_preserve_the_parse_error() {
+    for name in ["not-hex.tswal", ".tswal", "10000000000000000.tswal"] {
+        let env = MemEnv::new();
+        let directory = Path::new("invalid-wal-name");
+        let settings = options(&env);
+        Db::open(directory, settings.clone())
+            .expect("create database")
+            .close()
+            .expect("close before adding invalid filename");
+        env.create(&directory.join(name))
+            .expect("create malformed WAL filename")
+            .sync()
+            .expect("persist malformed filename");
+        let failure = match Db::open(directory, settings) {
+            Ok(_) => panic!("malformed WAL filename {name:?} must prevent recovery"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&failure, Error::WalName { name: actual, .. } if actual == name),
+            "recovery must identify the malformed filename: {failure:?}"
+        );
+        assert!(
+            failure
+                .source()
+                .expect("retain generation parsing cause")
+                .is::<std::num::ParseIntError>(),
+            "the generation error must remain typed"
+        );
+        assert!(failure.to_string().contains(name), "diagnostic must name the file");
+    }
+}
+
+#[test]
+fn unrelated_files_do_not_prevent_wal_recovery() {
+    let env = MemEnv::new();
+    let directory = Path::new("unrelated-wal-file");
+    let settings = options(&env);
+    let original = Db::open(directory, settings.clone()).expect("create database");
+    original.write_lines("m v=1i 1").expect("write durable point");
+    original.close().expect("close before adding unrelated file");
+    env.create(&directory.join("notes.txt"))
+        .expect("create unrelated file")
+        .sync()
+        .expect("sync unrelated file");
+    let recovered = Db::open(directory, settings).expect("ignore non-WAL files");
+    let rows = recovered.query(&Query::new("m", "v")).expect("query recovered point");
+    assert_eq!(
+        rows[0].value,
+        FieldValue::Int(1),
+        "unrelated file must not affect recovery"
+    );
+    recovered.close().expect("close recovered database");
+}
+
+#[test]
 fn incompatible_wal_bodies_preserve_the_typed_schema_cause() {
     // Version 1, followed by two bodies describing column zero with different types.
     let record = [1, 1, 0, 3, 0, 1, 0, 1, 0];
@@ -113,6 +168,20 @@ fn empty_wal_bodies_recover_without_points() {
         );
         recovered.close().expect("close empty recovery");
     }
+}
+
+#[test]
+fn repeated_wal_bodies_recover_in_write_order() {
+    // Two bodies of column zero, each containing a boolean at timestamp one.
+    let recovered =
+        open_with_record(&[1, 1, 0, 3, 1, 2, 1, 1, 0, 3, 1, 2, 0]).expect("recover concatenated WAL bodies");
+    assert_eq!(recovered.stats().buffered_points, 2, "both bodies must be replayed");
+    let rows = recovered
+        .query(&Query::new("m", "v"))
+        .expect("query duplicate timestamp");
+    assert_eq!(rows.len(), 1, "duplicate timestamps must collapse to one point");
+    assert_eq!(rows[0].value, FieldValue::Bool(false), "the later body must win");
+    recovered.close().expect("close multi-body recovery");
 }
 
 #[test]

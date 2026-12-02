@@ -14,7 +14,7 @@
 
 use crate::chunk::{unzigzag, zigzag, Column};
 use crate::error::{Error, Result};
-use crate::hash::FastMap;
+use crate::hash::ColumnMap;
 use crate::lineproto::{FieldType, FieldValue};
 use flashkv::codec::Decoder;
 use flashkv::varint::{put_len_prefixed, put_uvarint64};
@@ -71,7 +71,7 @@ impl ColumnPoints {
 }
 
 /// The points of a write, by column.
-pub(crate) type Batch = FastMap<u64, ColumnPoints>;
+pub(crate) type Batch = ColumnMap<ColumnPoints>;
 
 /// The number of points in `batch`.
 pub(crate) fn points_in(batch: &Batch) -> Result<usize> {

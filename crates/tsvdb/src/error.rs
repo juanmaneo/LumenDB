@@ -18,6 +18,15 @@ pub enum Error {
     /// Stored data failed validation.
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// A file with the WAL suffix has an invalid generation number.
+    #[error("invalid WAL filename {name:?}: {source}")]
+    WalName {
+        /// The directory entry that could not be parsed.
+        name: String,
+        /// The original generation parsing failure.
+        #[source]
+        source: std::num::ParseIntError,
+    },
     /// A WAL record contains incompatible column bodies.
     #[error(transparent)]
     WalRecord(Box<WalRecordError>),
