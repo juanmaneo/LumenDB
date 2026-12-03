@@ -512,12 +512,22 @@ mod tests {
     use super::{derive, server_handshake, Secret, NONCE};
     use std::io::{self, Cursor, Write};
 
-    struct FailOnSecondWrite(usize);
+    /// Fails the write with the number `fail_at` (from 1); 0 never fails.
+    struct FailOnWrite {
+        writes: usize,
+        fail_at: usize,
+    }
 
-    impl Write for FailOnSecondWrite {
+    impl FailOnWrite {
+        fn new(fail_at: usize) -> Self {
+            Self { writes: 0, fail_at }
+        }
+    }
+
+    impl Write for FailOnWrite {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += 1;
-            if self.0 == 2 {
+            self.writes += 1;
+            if self.writes == self.fail_at {
                 Err(io::Error::new(io::ErrorKind::BrokenPipe, "proof write failed"))
             } else {
                 Ok(bytes.len())
@@ -529,21 +539,54 @@ mod tests {
         }
     }
 
+    const NONCE_S: [u8; NONCE] = [1; NONCE];
+    const NONCE_C: [u8; NONCE] = [2; NONCE];
+
+    fn secret() -> Secret {
+        Secret::new(b"a test secret of 16 bytes").expect("secret is long enough")
+    }
+
+    /// What a client with `secret` sends after the server's nonce.
+    fn hello(secret: &Secret) -> Vec<u8> {
+        let mut input = NONCE_C.to_vec();
+        input.extend_from_slice(&derive(secret, "raft", "client proof", &NONCE_S, &NONCE_C));
+        input
+    }
+
+    fn handshake(input: Vec<u8>, fail_at: usize) -> io::Result<()> {
+        let mut writer = FailOnWrite::new(fail_at);
+        let outcome = server_handshake(&mut Cursor::new(input), &mut writer, &secret(), "raft", NONCE_S);
+        writer.flush().expect("the fake writer flushes");
+        outcome.map(|_| ())
+    }
+
     #[test]
     fn server_handshake_propagates_a_failed_final_proof_write() {
-        let secret = Secret::new(b"a test secret of 16 bytes").expect("secret is long enough");
-        let nonce_s = [1; NONCE];
-        let nonce_c = [2; NONCE];
-        let proof = derive(&secret, "raft", "client proof", &nonce_s, &nonce_c);
-        let mut input = nonce_c.to_vec();
-        input.extend_from_slice(&proof);
-
-        let mut writer = FailOnSecondWrite(0);
-        let error = server_handshake(&mut Cursor::new(input), &mut writer, &secret, "raft", nonce_s)
-            .map(|_| ())
-            .expect_err("final proof write must fail");
-
+        let error = handshake(hello(&secret()), 2).expect_err("final proof write must fail");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        writer.flush().expect("the fake writer flushes");
+    }
+
+    #[test]
+    fn server_handshake_propagates_a_failed_nonce_write() {
+        let error = handshake(hello(&secret()), 1).expect_err("nonce write must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn server_handshake_fails_on_a_short_hello() {
+        for cut in [NONCE / 2, NONCE + 1] {
+            let mut input = hello(&secret());
+            input.truncate(cut);
+            let error = handshake(input, 0).expect_err("the hello is cut short");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn server_handshake_denies_a_wrong_proof_and_accepts_a_right_one() {
+        let other = Secret::new(b"another secret of 16 bytes").expect("secret is long enough");
+        let error = handshake(hello(&other), 0).expect_err("the proof is for another secret");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        handshake(hello(&secret()), 0).expect("the right proof is accepted");
     }
 }

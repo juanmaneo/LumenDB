@@ -1280,9 +1280,98 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Node};
+    use super::{Config, Node, NodeState};
     use crate::error::{Error, LogError};
-    use crate::storage::MemoryStorage;
+    use crate::message::{Message, MsgType};
+    use crate::storage::{FileStorage, MemoryStorage};
+    use flashkv::env::{Env, FaultEnv};
+    use flashkv::memenv::MemEnv;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn classic(id: u64, voters: Vec<u64>) -> Config {
+        Config {
+            pre_vote: false,
+            ..Config::cluster(id, voters)
+        }
+    }
+
+    /// A leader of {1, 2, 3} that has compacted its log up to 2, so peer 3,
+    /// which never answered, can only catch up through a snapshot.
+    fn snapshotting_leader() -> (Node, u64) {
+        let cfg = Config {
+            snapshot_chunk: 4,
+            ..classic(1, vec![1, 2, 3])
+        };
+        let node = Node::new(cfg, MemoryStorage::new()).expect("node starts");
+        while node.role() != NodeState::Candidate {
+            node.tick().expect("tick before the election");
+        }
+        let term = node.term();
+        node.step(Message::request_vote_reply(2, 1, term, true)).expect("vote");
+        node.propose(b"x".to_vec()).expect("proposal");
+        node.step(Message::append_entries_reply(2, 1, term, true, 2))
+            .expect("ack");
+        assert_eq!(node.tick().expect("commit tick").committed.len(), 2);
+        node.compact(2, b"0123456789".to_vec()).expect("compaction");
+        (node, term)
+    }
+
+    fn sent_to_3(node: &Node) -> Vec<Message> {
+        let out = node.tick().expect("leader tick");
+        out.messages.into_iter().filter(|m| m.to == 3).collect()
+    }
+
+    #[test]
+    fn tick_holds_back_a_repeated_chunk_but_not_a_read_round() {
+        let (node, term) = snapshotting_leader();
+        assert!(sent_to_3(&node).is_empty() && sent_to_3(&node).is_empty());
+        let first = sent_to_3(&node);
+        assert_eq!((first[0].msg_type, first[0].snap_offset), (MsgType::InstallSnapshot, 0));
+        assert!(sent_to_3(&node).is_empty());
+        let next = node
+            .step(Message::install_snapshot_progress(3, 1, term, 2, (4, 10)))
+            .expect("chunk answer");
+        assert_eq!(next[0].snap_offset, 4);
+        // The second tick is a heartbeat, but that chunk went out a moment ago.
+        assert!(sent_to_3(&node).is_empty() && sent_to_3(&node).is_empty());
+        let id = node.read_index().expect("read");
+        let round = sent_to_3(&node);
+        assert_eq!(round.len(), 1);
+        assert_eq!((round[0].snap_offset, round[0].read_ctx), (4, 1));
+        let mut ack = Message::install_snapshot_progress(3, 1, term, 2, (8, 10));
+        ack.read_ctx = 1;
+        node.step(ack).expect("partial answer");
+        let reads = node.tick().expect("tick").reads;
+        assert_eq!((reads[0].id, reads[0].index), (id, Some(2)));
+    }
+
+    #[test]
+    fn tick_never_campaigns_for_a_node_outside_the_configuration() {
+        let joiner = Node::new(Config::joiner(4), MemoryStorage::new()).expect("node starts");
+        for _ in 0..200 {
+            assert!(joiner.tick().expect("tick").messages.is_empty());
+        }
+        assert_eq!((joiner.role(), joiner.term()), (NodeState::Follower, 0));
+    }
+
+    #[test]
+    fn tick_reports_a_storage_failure_while_campaigning() {
+        let fault = FaultEnv::new(Arc::new(MemEnv::new()));
+        let env: Arc<dyn Env> = Arc::new(fault.clone());
+        let storage = FileStorage::open_with_env(env, Path::new("node")).expect("store opens");
+        let node = Node::new(classic(1, vec![1, 2, 3]), storage).expect("node starts");
+        fault.fail_after(0);
+        let mut outcome = Ok(());
+        for _ in 0..1000 {
+            if let Err(error) = node.tick() {
+                outcome = Err(error);
+                break;
+            }
+        }
+        let error = outcome.expect_err("the election cannot persist its vote");
+        assert!(matches!(error, Error::Storage(_)));
+    }
 
     #[test]
     fn tick_propagates_an_invalid_apply_range() {
