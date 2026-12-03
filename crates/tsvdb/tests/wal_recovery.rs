@@ -126,6 +126,23 @@ fn incompatible_wal_bodies_preserve_the_typed_schema_cause() {
 }
 
 #[test]
+fn replay_rejects_a_wal_column_type_that_conflicts_with_the_catalog() {
+    // The catalog says Bool; this valid record says Int for the same column.
+    let failure = match open_with_record(&[1, 1, 0, 1, 1, 2, 2]) {
+        Ok(_) => panic!("a WAL type that conflicts with the catalog must fail recovery"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &failure,
+            Error::Corrupt(message)
+                if message == "record of the log: a column that is not there or not of that type"
+        ),
+        "recovery must report the conflicting column type: {failure}"
+    );
+}
+
+#[test]
 fn malformed_wal_records_fail_at_the_database_boundary() {
     for record in [
         vec![],
