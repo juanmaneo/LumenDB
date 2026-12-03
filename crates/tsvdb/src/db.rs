@@ -860,27 +860,20 @@ impl Db {
         // Keep the acknowledged buffer until every worker and storage write
         // succeeds. A worker failure must not consume replayable live points.
         let columns: Vec<_> = st.buffer.iter().collect();
-        let build = |(&col, points): (&u64, &ColumnPoints)| -> Result<Vec<_>> {
+        let build = |(&col, points): (&u64, &ColumnPoints)| -> Vec<_> {
             if points.ts.windows(2).all(|pair| pair[0] < pair[1]) {
                 let runs = partition.runs(&points.ts);
                 if let [(bucket, _)] = runs.as_slice() {
-                    let stats = Chunk::column_stats(&points.ts, &points.values)
-                        .ok_or_else(|| corrupt("empty flush partition"))?;
-                    return Ok(vec![(
-                        col,
-                        *bucket,
-                        Chunk::encode_column(&points.ts, &points.values),
-                        stats,
-                    )]);
+                    let stats = Chunk::run_stats(&points.ts, &points.values);
+                    return vec![(col, *bucket, Chunk::encode_column(&points.ts, &points.values), stats)];
                 }
                 return runs
                     .into_iter()
                     .map(|(bucket, range)| {
                         let timestamps = &points.ts[range.clone()];
                         let values = points.values.range(range.start, range.end);
-                        let stats =
-                            Chunk::column_stats(timestamps, &values).ok_or_else(|| corrupt("empty flush partition"))?;
-                        Ok((col, bucket, Chunk::encode_column(timestamps, &values), stats))
+                        let stats = Chunk::run_stats(timestamps, &values);
+                        (col, bucket, Chunk::encode_column(timestamps, &values), stats)
                     })
                     .collect();
             }
@@ -896,23 +889,21 @@ impl Db {
             parts
                 .into_iter()
                 .map(|(bucket, part)| {
-                    let stats = part.stats().ok_or_else(|| corrupt("empty flush partition"))?;
-                    Ok((col, bucket, part.encode(), stats))
+                    let stats = Chunk::run_stats(part.timestamps(), part.column());
+                    (col, bucket, part.encode(), stats)
                 })
                 .collect()
         };
         let threads = par::threads_for(self.opts.threads);
         let mut sequence = st.seq;
-        for outcome in par::map(threads, columns, build)? {
-            for (col, bucket, chunk, stats) in outcome? {
-                sequence = sequence
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("exhausted chunk sequences"))?;
-                let key = data_key(col, bucket, sequence);
-                batch.put(&key, &chunk);
-                batch.put(&stats_key(&key), &stats.encode());
-                written.push((col, (bucket, sequence), stats));
-            }
+        for (col, bucket, chunk, stats) in par::map(threads, columns, build)?.into_iter().flatten() {
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| corrupt("exhausted chunk sequences"))?;
+            let key = data_key(col, bucket, sequence);
+            batch.put(&key, &chunk);
+            batch.put(&stats_key(&key), &stats.encode());
+            written.push((col, (bucket, sequence), stats));
         }
         // From now on, writes go to a new log: the points of the old ones are
         // in these chunks, and the first log to read is the new one.

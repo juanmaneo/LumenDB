@@ -527,15 +527,27 @@ impl Chunk {
         Self::column_stats(&self.ts, &self.col)
     }
 
-    /// Statistics without copying a buffer already sorted by timestamp.
+    /// Statistics without copying a buffer already sorted by timestamp; `None`
+    /// for an empty buffer.
     pub(crate) fn column_stats(ts: &[i64], col: &Column) -> Option<ChunkStats> {
-        let (&min_ts, &max_ts) = ts.first().zip(ts.last())?;
-        Some(ChunkStats {
+        if ts.is_empty() {
+            return None;
+        }
+        Some(Self::run_stats(ts, col))
+    }
+
+    /// Statistics of a run known to be non-empty. Total, so flush paths need no
+    /// error arm for a run that cannot be empty.
+    pub(crate) fn run_stats(ts: &[i64], col: &Column) -> ChunkStats {
+        let (min_ts, max_ts) = ts
+            .iter()
+            .fold((i64::MAX, i64::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+        ChunkStats {
             count: ts.len() as u64,
             min_ts,
             max_ts,
             numbers: Slice::of(col).map(|slice| slice.numbers()),
-        })
+        }
     }
 
     pub fn points(&self) -> Vec<(i64, FieldValue)> {
