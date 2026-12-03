@@ -782,9 +782,9 @@ fn serve_node(a: &Args, announce: &dyn Fn(String) -> Res<()>) -> Res<String> {
 
 fn serve(a: &Args) -> Res<String> {
     serve_node(a, &|line| {
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{line}")?;
-        stdout.flush()?;
+        // stdout is line buffered: the newline that ends `writeln!` writes
+        // the line out, so there is nothing left to flush.
+        writeln!(std::io::stdout().lock(), "{line}")?;
         Ok(())
     })
 }
