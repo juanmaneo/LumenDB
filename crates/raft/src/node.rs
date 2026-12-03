@@ -292,6 +292,17 @@ pub struct Node {
     state: Mutex<Inner>,
 }
 
+/// The xorshift state of one node. `(seed ^ id) | 1` would give nodes 2 and 3
+/// the same stream, because `|1` drops the bit that tells their ids apart, so
+/// they would keep timing out together. The splitmix64 finalizer keeps the
+/// streams of different ids unrelated.
+fn node_rng(seed: u64, id: NodeId) -> u64 {
+    let mut z = seed ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) | 1
+}
+
 /// Randomized election timeout in `[min, max]` (xorshift64*, deterministic).
 fn random_timeout(cfg: &Config, rng: &mut u64) -> u64 {
     let mut x = *rng;
@@ -327,7 +338,7 @@ impl Node {
             .into());
         }
         let initial: BTreeSet<NodeId> = cfg.voters.iter().copied().collect();
-        let mut rng = (cfg.seed ^ cfg.id) | 1;
+        let mut rng = node_rng(cfg.seed, cfg.id);
         let election_timeout = random_timeout(&cfg, &mut rng);
         Ok(Node {
             initial: initial.into_iter().collect(),
