@@ -934,8 +934,9 @@ fn accept_loop(
                     }
                 }
             }
+            // (A non-blocking accept never sleeps in the kernel, so it is
+            // never interrupted by a signal: there is no EINTR to retry.)
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
@@ -1163,6 +1164,34 @@ mod tests {
         let combined = result.expect_err("both failures must be reported");
         assert_eq!(combined.kind(), io::ErrorKind::NotFound);
         assert_eq!(combined.to_string(), "first failure; next failure");
+    }
+
+    #[test]
+    fn record_error_leaves_success_alone_and_keeps_the_first_failure() {
+        let mut result = Ok(());
+        record_error(&mut result, Ok(()));
+        assert!(result.is_ok(), "two successes are a success");
+        record_error(
+            &mut result,
+            Err(io::Error::new(io::ErrorKind::NotFound, "first failure")),
+        );
+        let first = result.expect_err("the failure must be kept");
+        assert_eq!(first.kind(), io::ErrorKind::NotFound);
+        assert_eq!(first.to_string(), "first failure");
+    }
+
+    #[test]
+    fn join_worker_preserves_a_borrowed_panic_message() {
+        let worker = thread::spawn(|| -> io::Result<()> { std::panic::panic_any("borrowed message") });
+        let error = join_worker(worker).expect_err("worker panic must be returned");
+        assert_eq!(error.to_string(), "client worker panicked: borrowed message");
+    }
+
+    #[test]
+    fn join_worker_names_a_panic_whose_payload_is_not_text() {
+        let worker = thread::spawn(|| -> io::Result<()> { std::panic::panic_any(7_u8) });
+        let error = join_worker(worker).expect_err("worker panic must be returned");
+        assert_eq!(error.to_string(), "client worker panicked: non-string panic payload");
     }
 
     #[test]
