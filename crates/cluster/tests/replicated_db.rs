@@ -435,7 +435,15 @@ fn a_snapshot_reports_a_deferred_database_flush_failure() {
         (node.server().node().snapshot_index() > 0).then_some(())
     });
     fault.fail_after(fail_after);
-    assert_eq!(node.write_lines(second, LONG).unwrap(), 1);
+    // Under load the background fault can surface while the write itself is
+    // still being applied: the write then reports the node failure instead of
+    // succeeding. Either outcome is legitimate; the sticky failure checked
+    // below must be the background flush fault in both.
+    let write = node.write_lines(second, LONG);
+    assert!(
+        matches!(write, Ok(1) | Err(Error::Server(raft::server::Error::Failed(_)))),
+        "the second write must commit or report the node failure: {write:?}"
+    );
 
     let failure = wait_until("the deferred snapshot failure", || node.server().failure());
     assert!(
