@@ -1,18 +1,28 @@
-//! A transport that cannot start its threads reports it through the public API.
+//! A transport that cannot start its threads or accept connections reports it
+//! through the public API.
 //!
-//! Each test runs again in a child process, whose thread limit is lowered with
-//! `prlimit`, so the next thread it starts is refused by the operating system
-//! with `EAGAIN`.
+//! Each test runs again in a child process, whose thread or descriptor limit is
+//! lowered with `prlimit`, so the next thread it starts is refused by the
+//! operating system with `EAGAIN`, or the next descriptor with `EMFILE`.
 
-use lumen_raft::{NetOptions, Transport};
-use std::io;
-use std::net::TcpStream;
-use std::process::Command;
-use std::time::Duration;
+use lumen_raft::node::Config;
+use lumen_raft::server::{Server, ServerOptions, StateMachine};
+use lumen_raft::storage::MemoryStorage;
+use lumen_raft::{LogEntry, NetOptions, Node, Snapshot, Transport};
+use std::convert::Infallible;
+use std::io::{self, BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const CHILD: &str = "LUMEN_SPAWN_CHILD";
+/// The line in which a child reports the address it listens on.
+const LISTEN: &str = "LUMEN_LISTEN ";
 /// The Linux error of a thread or process that the user may not start.
 const EAGAIN: i32 = 11;
+/// The Linux error of a process that has no file descriptor left.
+const EMFILE: i32 = 24;
 
 /// Runs the test `name` of this binary in a child process, and checks that it passed.
 fn in_child(name: &str) {
@@ -33,16 +43,50 @@ fn in_child(name: &str) {
 /// Lowers the thread limit of this process to one. Only the threads that
 /// start after this call are refused.
 fn refuse_new_threads() {
-    let status = Command::new("prlimit")
-        .arg(format!("--pid={}", std::process::id()))
-        .arg("--nproc=1")
-        .status()
-        .expect("prlimit (util-linux) runs");
-    assert!(status.success(), "prlimit must lower the thread limit");
+    prlimit("--nproc=1");
 }
 
-fn listen() -> std::net::SocketAddr {
+/// Lowers the descriptor limit of this process to none. From now on every new
+/// descriptor, an accepted connection included, is refused.
+fn refuse_new_descriptors() {
+    prlimit("--nofile=0");
+}
+
+fn prlimit(limit: &str) {
+    let status = Command::new("prlimit")
+        .arg(format!("--pid={}", std::process::id()))
+        .arg(limit)
+        .status()
+        .expect("prlimit (util-linux) runs");
+    assert!(status.success(), "prlimit must lower the limit {limit}");
+}
+
+fn listen() -> SocketAddr {
     "127.0.0.1:0".parse().expect("a socket address")
+}
+
+/// A state machine that keeps nothing: these tests only need a running server.
+#[derive(Clone, Copy)]
+struct Nothing;
+
+impl StateMachine for Nothing {
+    type Error = Infallible;
+    fn apply(&mut self, _: &LogEntry) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn restore(&mut self, _: &Snapshot) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn snapshot(&mut self) -> Result<Vec<u8>, Self::Error> {
+        Ok(Vec::new())
+    }
+}
+
+/// A started single-node server, so that its threads already exist.
+fn started_server() -> Server<Infallible> {
+    let transport = Transport::bind(listen(), NetOptions::default()).expect("the transport binds before the limit");
+    let node = Node::new(Config::cluster(1, vec![1]), MemoryStorage::new()).expect("the node is valid");
+    Server::start(node, transport, Nothing, ServerOptions::default()).expect("the server starts before the limit")
 }
 
 #[test]
@@ -82,4 +126,83 @@ fn a_transport_whose_reader_cannot_start_fails_and_says_why() {
         Some(Some(EAGAIN)),
         "the cause must be the refused thread: {failure}"
     );
+}
+
+#[test]
+fn a_server_whose_peer_writer_cannot_start_refuses_the_peer() {
+    let name = "a_server_whose_peer_writer_cannot_start_refuses_the_peer";
+    if std::env::var_os(CHILD).is_none() {
+        return in_child(name);
+    }
+    let server = started_server();
+    refuse_new_threads();
+    let peer: SocketAddr = "127.0.0.1:9".parse().expect("a socket address");
+    let Err(error) = server.set_peer(2, peer) else {
+        panic!("setting a peer must fail when its writer cannot start");
+    };
+    assert_eq!(
+        error.io_error().and_then(io::Error::raw_os_error),
+        Some(EAGAIN),
+        "the cause must be the refused thread: {error}"
+    );
+}
+
+#[test]
+fn a_server_whose_transport_cannot_accept_stops_and_says_why() {
+    let name = "a_server_whose_transport_cannot_accept_stops_and_says_why";
+    if std::env::var_os(CHILD).is_none() {
+        return connect_once_the_child_refuses_descriptors(name);
+    }
+    let server = started_server();
+    refuse_new_descriptors();
+    // The parent connects only now: the connection must be accepted by a listener that cannot.
+    println!("{LISTEN}{}", server.local_addr());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.failure().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the server must stop when its transport cannot accept"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Err(error) = server.shutdown() else {
+        panic!("shutdown must report the transport failure");
+    };
+    assert_eq!(
+        error.io_error().and_then(io::Error::raw_os_error),
+        Some(EMFILE),
+        "the cause must be the refused descriptor: {error}"
+    );
+}
+
+/// The parent side of the test above: it waits for the child to refuse
+/// descriptors and listen, connects once, and checks the child's verdict.
+fn connect_once_the_child_refuses_descriptors(name: &str) {
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    let mut child = Command::new(exe)
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("the test binary runs");
+    let mut stdout = BufReader::new(child.stdout.take().expect("the child's stdout is piped"));
+    let addr = loop {
+        let mut line = String::new();
+        let read = stdout.read_line(&mut line).expect("the child's output is readable");
+        assert!(read > 0, "the child ended before it listened");
+        if let Some((_, rest)) = line.split_once(LISTEN) {
+            break rest
+                .trim()
+                .parse::<SocketAddr>()
+                .expect("the child reports its address");
+        }
+    };
+    let _connection = TcpStream::connect(addr).expect("the kernel accepts the connection");
+    let mut rest = String::new();
+    stdout
+        .read_to_string(&mut rest)
+        .expect("the child's output is readable");
+    let status = child.wait().expect("the child finishes");
+    assert!(status.success(), "{name} failed in its child process:\n{rest}");
 }
