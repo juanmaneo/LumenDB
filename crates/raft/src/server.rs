@@ -441,3 +441,126 @@ impl<E: std::error::Error + Send + Sync + 'static> Inner<E> {
         failure
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Inner, Server, ServerOptions, State, StateMachine};
+    use crate::error::WorkerPanic;
+    use crate::net::{NetOptions, SendError, Transport};
+    use crate::node::{Config, Node};
+    use crate::storage::{MemoryStorage, Snapshot, Storage};
+    use crate::LogEntry;
+    use parking_lot::{Condvar, Mutex};
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread;
+
+    struct Idle;
+
+    impl StateMachine for Idle {
+        type Error = io::Error;
+        fn apply(&mut self, _: &LogEntry) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn restore(&mut self, _: &Snapshot) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn snapshot(&mut self) -> Result<Vec<u8>, io::Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn inner(node: Node, opts: ServerOptions) -> Arc<Inner<io::Error>> {
+        let transport = Transport::bind("127.0.0.1:0".parse().expect("address parses"), NetOptions::default())
+            .expect("transport binds");
+        Arc::new(Inner {
+            node,
+            transport,
+            app: Mutex::new(Box::new(Idle)),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+            opts,
+        })
+    }
+
+    #[test]
+    fn tick_compacts_after_restoring_and_applying() {
+        let storage = MemoryStorage::new();
+        storage
+            .install_snapshot(Arc::new(Snapshot {
+                index: 1,
+                ..Snapshot::default()
+            }))
+            .expect("the initial snapshot persists");
+        let cfg = Config {
+            election_timeout_min: 1,
+            election_timeout_max: 1,
+            ..Config::single(1)
+        };
+        let node = Node::new(cfg, storage).expect("node starts with a snapshot");
+        let opts = ServerOptions {
+            snapshot_every: 1,
+            ..ServerOptions::default()
+        };
+        let server_inner = inner(node, opts);
+        server_inner
+            .tick()
+            .expect("the first tick restores the snapshot and elects a leader");
+        let index = server_inner
+            .node
+            .propose(vec![1])
+            .expect("the leader accepts application data");
+        server_inner
+            .tick()
+            .expect("the next tick applies and compacts the entry");
+        assert_eq!(
+            server_inner.node.snapshot_index(),
+            index,
+            "compaction must include the applied entry"
+        );
+    }
+
+    #[test]
+    fn shutdown_records_a_panicked_server_thread() {
+        let server = Server {
+            inner: inner(
+                Node::new(Config::single(1), MemoryStorage::new()).expect("node starts"),
+                ServerOptions::default(),
+            ),
+            thread: Mutex::new(Some(thread::spawn(|| {
+                // Not a literal, so that the panic below happens at run time.
+                fn deliberate() -> Result<(), &'static str> {
+                    Err("deliberate")
+                }
+                deliberate().expect("deliberate server panic");
+            }))),
+        };
+        let error = server.shutdown().expect_err("the panic is a failure");
+        assert!(
+            matches!(error, Error::Failed(cause) if matches!(&*cause, Error::WorkerPanic(WorkerPanic { .. }))),
+            "shutdown must report the recorded worker panic"
+        );
+    }
+
+    #[test]
+    fn tick_propagates_a_failed_send() {
+        let mut cfg = Config::cluster(1, vec![1, 2]);
+        cfg.election_timeout_min = 1;
+        cfg.election_timeout_max = 1;
+        let node = Node::new(cfg, MemoryStorage::new()).expect("node starts");
+        let server_inner = inner(node, ServerOptions::default());
+        server_inner.transport.shutdown().expect("transport stops");
+        let error = server_inner.tick().expect_err("the pre-vote cannot be sent");
+        assert!(matches!(error, Error::Send(SendError::Stopped { .. })));
+    }
+
+    #[test]
+    fn idle_state_machine_accepts_everything() {
+        let mut app = Idle;
+        app.apply(&LogEntry::new(1, 1, Vec::new())).expect("apply succeeds");
+        app.restore(&Snapshot::default()).expect("restore succeeds");
+        assert!(app.snapshot().expect("snapshot succeeds").is_empty());
+    }
+}

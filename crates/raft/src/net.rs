@@ -533,3 +533,108 @@ fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters) -> io::Resu
     stream.set_read_timeout(Some(opts.handshake_timeout))?;
     AuthStream::connect(stream, secret, PURPOSE).inspect_err(|_| Counters::bump(&counters.auth_failed))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{spawn_worker, Counters, Error, NetOptions, Peer, SendError, Shared, Transport};
+    use crate::auth::AuthStream;
+    use crate::message::Message;
+    use crate::wire::encode;
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    fn new_shared() -> Arc<Shared> {
+        Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            counters: Counters::default(),
+            inbound: Mutex::new(BTreeMap::new()),
+            next_inbound: Default::default(),
+            readers: Mutex::new(Vec::new()),
+            failure: Mutex::new(None),
+        })
+    }
+
+    fn deliberate_panic() {
+        std::hint::black_box(Err::<(), &str>("deliberate")).expect("deliberate worker panic");
+    }
+
+    #[test]
+    fn join_records_a_panicked_thread() {
+        let shared = new_shared();
+        shared.join(std::thread::spawn(deliberate_panic));
+        assert!(
+            matches!(shared.failure.lock().as_deref(), Some(Error::WorkerPanic(_))),
+            "a panicked joined thread must be recorded as the failure"
+        );
+        assert!(
+            shared.stop.load(Ordering::SeqCst),
+            "the failure must stop the transport"
+        );
+    }
+
+    #[test]
+    fn spawn_worker_records_a_panicking_task() {
+        let shared = new_shared();
+        let worker = spawn_worker(shared.clone(), deliberate_panic).expect("worker spawns");
+        worker.join().expect("the worker catches its own panic");
+        assert!(
+            matches!(shared.failure.lock().as_deref(), Some(Error::WorkerPanic(_))),
+            "a panicking task must be recorded as the failure"
+        );
+    }
+
+    #[test]
+    fn read_loop_stops_when_the_inbox_is_disconnected() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let mut sender =
+            TcpStream::connect(listener.local_addr().expect("listener address is available")).expect("sender connects");
+        let (receiver, _) = listener.accept().expect("listener accepts");
+        sender
+            .write_all(&encode(&Message::request_vote(1, 2, 3, 4, 5)))
+            .expect("sender writes a valid message");
+        sender.shutdown(Shutdown::Write).expect("sender closes its write half");
+        let input = AuthStream::plain(receiver);
+        let (inbox, disconnected) = mpsc::channel();
+        drop(disconnected);
+        let counters = Counters::default();
+
+        super::read_loop(input, &inbox, NetOptions::default().max_frame, &counters);
+
+        assert_eq!(counters.received.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.bad_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn send_reports_a_disconnected_peer_queue() {
+        let (queue, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let (inbox_sender, inbox) = mpsc::channel();
+        drop(inbox_sender);
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            2,
+            Peer {
+                addr: "127.0.0.1:1".parse::<SocketAddr>().expect("peer address parses"),
+                queue,
+            },
+        );
+        let transport = Transport {
+            local: "127.0.0.1:0".parse().expect("local address parses"),
+            opts: NetOptions::default(),
+            shared: new_shared(),
+            inbox: Mutex::new(inbox),
+            peers: Mutex::new(peers),
+            threads: Mutex::new(Vec::new()),
+        };
+
+        let result = transport.send(&Message::request_vote(1, 2, 3, 4, 5));
+
+        assert!(matches!(result, Err(SendError::Stopped { source: None })));
+        assert_eq!(transport.stats().dropped_unqueued, 1);
+    }
+}

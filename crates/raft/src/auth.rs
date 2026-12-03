@@ -506,3 +506,44 @@ impl Write for AuthStream {
         self.inner.flush()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{derive, server_handshake, Secret, NONCE};
+    use std::io::{self, Cursor, Write};
+
+    struct FailOnSecondWrite(usize);
+
+    impl Write for FailOnSecondWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 2 {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "proof write failed"))
+            } else {
+                Ok(bytes.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn server_handshake_propagates_a_failed_final_proof_write() {
+        let secret = Secret::new(b"a test secret of 16 bytes").expect("secret is long enough");
+        let nonce_s = [1; NONCE];
+        let nonce_c = [2; NONCE];
+        let proof = derive(&secret, "raft", "client proof", &nonce_s, &nonce_c);
+        let mut input = nonce_c.to_vec();
+        input.extend_from_slice(&proof);
+
+        let mut writer = FailOnSecondWrite(0);
+        let error = server_handshake(&mut Cursor::new(input), &mut writer, &secret, "raft", nonce_s)
+            .map(|_| ())
+            .expect_err("final proof write must fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        writer.flush().expect("the fake writer flushes");
+    }
+}

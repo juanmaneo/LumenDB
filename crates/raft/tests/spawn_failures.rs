@@ -150,9 +150,12 @@ fn a_transport_whose_acceptor_cannot_start_does_not_bind() {
         return in_child(name);
     }
     refuse_new_threads();
-    let Err(error) = Transport::bind(listen(), NetOptions::default()) else {
-        panic!("binding must fail when the acceptor thread cannot start");
-    };
+    let result = Transport::bind(listen(), NetOptions::default());
+    assert!(
+        result.is_err(),
+        "binding must fail when the acceptor thread cannot start"
+    );
+    let error = result.err().expect("the acceptor thread cannot start");
     assert_eq!(
         error.raw_os_error(),
         Some(EAGAIN),
@@ -170,9 +173,9 @@ fn a_transport_whose_reader_cannot_start_fails_and_says_why() {
     refuse_new_threads();
     // The acceptor takes the connection and then cannot start its reader.
     let _connection = TcpStream::connect(transport.local_addr()).expect("the connection is accepted by the kernel");
-    let Err(stopped) = transport.recv_timeout(Duration::from_secs(10)) else {
-        panic!("the transport must stop when its acceptor fails");
-    };
+    let stopped = transport
+        .recv_timeout(Duration::from_secs(10))
+        .expect_err("the transport must stop when its acceptor fails");
     let failure = stopped.failure().expect("the stop must carry the failure");
     let cause = failure.io_error().map(io::Error::raw_os_error);
     assert_eq!(
@@ -191,9 +194,9 @@ fn a_server_whose_peer_writer_cannot_start_refuses_the_peer() {
     let server = started_server();
     refuse_new_threads();
     let peer: SocketAddr = "127.0.0.1:9".parse().expect("a socket address");
-    let Err(error) = server.set_peer(2, peer) else {
-        panic!("setting a peer must fail when its writer cannot start");
-    };
+    let error = server
+        .set_peer(2, peer)
+        .expect_err("setting a peer must fail when its writer cannot start");
     assert_eq!(
         error.io_error().and_then(io::Error::raw_os_error),
         Some(EAGAIN),
@@ -211,9 +214,9 @@ fn a_transport_that_cannot_duplicate_a_connection_fails_and_says_why() {
     // The accepted connection takes the last descriptor: its duplicate for shutdown is refused.
     let _fillers = leave_descriptors(1);
     println!("{LISTEN}{}", transport.local_addr());
-    let Err(stopped) = transport.recv_timeout(Duration::from_secs(10)) else {
-        panic!("the transport must stop when its acceptor fails");
-    };
+    let stopped = transport
+        .recv_timeout(Duration::from_secs(10))
+        .expect_err("the transport must stop when its acceptor fails");
     let failure = stopped.failure().expect("the stop must carry the failure");
     let cause = failure.io_error().map(io::Error::raw_os_error);
     assert_eq!(
@@ -241,9 +244,9 @@ fn a_server_whose_transport_cannot_accept_stops_and_says_why() {
         );
         thread::sleep(Duration::from_millis(5));
     }
-    let Err(error) = server.shutdown() else {
-        panic!("shutdown must report the transport failure");
-    };
+    let error = server
+        .shutdown()
+        .expect_err("shutdown must report the transport failure");
     assert_eq!(
         error.io_error().and_then(io::Error::raw_os_error),
         Some(EMFILE),
@@ -292,9 +295,9 @@ fn a_server_busy_in_its_state_machine_stops_once_the_transport_has_failed() {
         );
         thread::sleep(Duration::from_millis(5));
     }
-    let Err(error) = server.shutdown() else {
-        panic!("shutdown must report the transport failure");
-    };
+    let error = server
+        .shutdown()
+        .expect_err("shutdown must report the transport failure");
     assert_eq!(
         error.io_error().and_then(io::Error::raw_os_error),
         Some(EMFILE),
@@ -325,7 +328,18 @@ fn connect_once_the_child_refuses_descriptors(name: &str) {
                 .expect("the child reports its address");
         }
     };
-    let _connection = TcpStream::connect(addr).expect("the kernel accepts the connection");
+    // Refused only once the listener has already failed, which is the outcome under test.
+    let _connection = match TcpStream::connect(addr) {
+        Ok(connection) => Some(connection),
+        Err(error) => {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused,
+                "the kernel accepts the connection: {error}"
+            );
+            None
+        }
+    };
     let mut rest = String::new();
     stdout
         .read_to_string(&mut rest)

@@ -1277,3 +1277,25 @@ impl Node {
         more.then(|| self.replicate(s, msg.from))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Node};
+    use crate::error::{Error, LogError};
+    use crate::storage::MemoryStorage;
+
+    #[test]
+    fn tick_propagates_an_invalid_apply_range() {
+        let node = Node::new(Config::single(1), MemoryStorage::new()).expect("node starts");
+        node.state.lock().commit_index = 5;
+        let error = node.tick().map(|_| ()).expect_err("commit index is beyond the log");
+        assert!(matches!(
+            error,
+            Error::LogInconsistency(LogError::InvalidRange {
+                from: 0,
+                to: 5,
+                last: 0
+            })
+        ));
+    }
+}

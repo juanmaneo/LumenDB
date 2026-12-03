@@ -327,3 +327,27 @@ impl Log {
         self.entries.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Log, LogEntry};
+    use crate::error::Error;
+
+    #[test]
+    fn append_with_propagates_a_persistence_failure_and_keeps_the_log() {
+        let mut log = Log::new();
+        let result = log.append_with(&[LogEntry::new(1, 1, vec![1])], || Err(Error::NotConfigured));
+        assert!(matches!(result, Err(Error::NotConfigured)));
+        assert_eq!(log, Log::new());
+    }
+
+    #[test]
+    fn install_snapshot_with_propagates_a_persistence_failure_and_keeps_the_log() {
+        let mut log = Log::new();
+        log.append(&[LogEntry::new(1, 1, vec![1])]).expect("entry appends");
+        let before = log.clone();
+        let result = log.install_snapshot_with(1, 1, vec![1], || Err(Error::NotConfigured));
+        assert!(matches!(result, Err(Error::NotConfigured)));
+        assert_eq!(log, before);
+    }
+}
