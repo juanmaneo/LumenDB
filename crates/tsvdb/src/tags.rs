@@ -82,8 +82,8 @@ type Posting = (String, String, String);
 pub struct SeriesIndex {
     by_key: HashMap<String, u64>,
     series: HashMap<u64, Arc<Series>>,
-    by_measurement: BTreeMap<String, BTreeSet<u64>>,
-    postings: HashMap<Posting, BTreeSet<u64>>,
+    by_measurement: BTreeMap<String, BTreeMap<u64, Arc<Series>>>,
+    postings: HashMap<Posting, BTreeMap<u64, Arc<Series>>>,
     next_id: u64,
 }
 
@@ -128,33 +128,34 @@ impl SeriesIndex {
     pub fn restore(&mut self, s: Series) {
         self.next_id = self.next_id.max(s.id.saturating_add(1));
         self.by_key.insert(s.key().to_string(), s.id);
+        let id = s.id;
+        let s = Arc::new(s);
         self.by_measurement
             .entry(s.measurement.clone())
             .or_default()
-            .insert(s.id);
+            .insert(id, Arc::clone(&s));
         for (k, v) in &*s.tags {
             self.postings
                 .entry((s.measurement.clone(), k.clone(), v.clone()))
                 .or_default()
-                .insert(s.id);
+                .insert(id, Arc::clone(&s));
         }
-        self.series.insert(s.id, Arc::new(s));
+        self.series.insert(id, s);
     }
 
     /// Series of `measurement` matching every `tag = value` filter, by id.
-    pub fn lookup(&self, measurement: &str, filters: &[(String, String)]) -> Vec<u64> {
+    pub fn lookup(&self, measurement: &str, filters: &[(String, String)]) -> Vec<Arc<Series>> {
         let mut acc = self
             .by_measurement
             .get(measurement)
-            .map_or_else(BTreeSet::new, Clone::clone);
+            .map_or_else(BTreeMap::new, Clone::clone);
         for (k, v) in filters {
             let key = (measurement.to_string(), k.clone(), v.clone());
-            acc = self
-                .postings
-                .get(&key)
-                .map_or(BTreeSet::new(), |p| acc.intersection(p).copied().collect());
+            acc = self.postings.get(&key).map_or_else(BTreeMap::new, |p| {
+                acc.into_iter().filter(|(id, _)| p.contains_key(id)).collect()
+            });
         }
-        acc.into_iter().collect()
+        acc.into_values().collect()
     }
 
     pub fn measurements(&self) -> Vec<String> {
@@ -165,7 +166,7 @@ impl SeriesIndex {
     pub fn tag_values(&self, measurement: &str, key: &str) -> BTreeSet<String> {
         self.lookup(measurement, &[])
             .into_iter()
-            .filter_map(|id| self.series[&id].tags.get(key).cloned())
+            .filter_map(|series| series.tags.get(key).cloned())
             .collect()
     }
 }

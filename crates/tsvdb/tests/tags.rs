@@ -12,6 +12,10 @@ fn filter(key: &str, value: &str) -> (String, String) {
     (key.to_string(), value.to_string())
 }
 
+fn ids(index: &SeriesIndex, measurement: &str, filters: &[(String, String)]) -> Vec<u64> {
+    index.lookup(measurement, filters).iter().map(|s| s.id).collect()
+}
+
 #[test]
 fn public_series_index_supports_insert_and_lookup() {
     let mut index = SeriesIndex::new();
@@ -23,30 +27,30 @@ fn public_series_index_supports_insert_and_lookup() {
     assert!(new_a && !new_a2 && a == a2, "canonical tags should reuse a series id");
     assert_eq!(index.len(), 3, "the index should contain three unique series");
     assert_eq!(
-        index.lookup("cpu", &[]),
+        ids(&index, "cpu", &[]),
         vec![a, b],
         "measurement lookup should find its series"
     );
     assert_eq!(
-        index.lookup("cpu", &[filter("dc", "eu")]),
+        ids(&index, "cpu", &[filter("dc", "eu")]),
         vec![a, b],
         "a tag predicate should retain matching series"
     );
     assert_eq!(
-        index.lookup("cpu", &[filter("dc", "eu"), filter("host", "b")]),
+        ids(&index, "cpu", &[filter("dc", "eu"), filter("host", "b")]),
         vec![b],
         "multiple predicates should intersect"
     );
     assert!(
-        index.lookup("cpu", &[filter("host", "zz")]).is_empty(),
+        ids(&index, "cpu", &[filter("host", "zz")]).is_empty(),
         "unknown tag values should match nothing"
     );
     assert!(
-        index.lookup("disk", &[]).is_empty(),
+        ids(&index, "disk", &[]).is_empty(),
         "unknown measurements should match nothing"
     );
     assert_eq!(
-        index.lookup("mem", &[filter("host", "a")]),
+        ids(&index, "mem", &[filter("host", "a")]),
         vec![c],
         "the second measurement should be indexed"
     );

@@ -943,19 +943,14 @@ impl Db {
         let st = &mut *guard;
         st.healthy()?;
         let mut targets = Vec::new();
-        for sid in st.index.lookup(&q.measurement, &q.filters) {
+        for series in st.index.lookup(&q.measurement, &q.filters) {
             let cols = st
                 .cols
-                .get(&sid)
+                .get(&series.id)
                 .ok_or_else(|| corrupt("indexed series has no columns"))?;
             let Some(&col) = cols.get(&q.field) else {
                 continue;
             };
-            let series = st
-                .index
-                .series(sid)
-                .ok_or_else(|| corrupt("missing indexed series"))?
-                .clone();
             let stored = st.stats_of(&self.kv, col)?;
             targets.push(Target {
                 series,
@@ -1165,8 +1160,8 @@ impl Db {
     /// series without one.
     pub(crate) fn columns(&self, measurement: Option<&str>) -> Vec<u64> {
         let st = self.state.lock();
-        let series = match measurement {
-            Some(m) => st.index.lookup(m, &[]),
+        let series: Vec<u64> = match measurement {
+            Some(m) => st.index.lookup(m, &[]).iter().map(|s| s.id).collect(),
             None => st.cols.keys().copied().collect(),
         };
         series

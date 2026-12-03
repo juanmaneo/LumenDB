@@ -32,8 +32,10 @@ fn the_fast_way_makes_what_the_slow_way_makes() {
         "cpu,host=b usage=0.1,cores=1i,up=t,n=1u 900\ncpu,host=b usage=123456789.123456789,cores=1i,up=t,n=1u 901\ncpu,host=b usage=1e3,cores=1i,up=t,n=1u 902\n",
     ];
     let errors = [
-        // The type of a field changes; a value that is nothing; a field twice; no field.
+        // The type of a field changes; a value that is nothing; a field twice; no field;
+        // a number where a string is stored.
         "cpu,host=a usage=1i,cores=4i,up=t,n=7u 1000\n",
+        "cpu,host=a usage=1,cores=1i,up=t,n=1u,note=5 1000\n",
         "cpu,host=a usage=abc,cores=4i,up=t,n=7u 1000\n",
         "cpu,host=a usage=1,usage=2,cores=4i,up=t,n=7u 1000\n",
         "cpu,host=a\n",
