@@ -247,8 +247,10 @@ impl Transport {
         let acceptor = {
             let worker_shared = shared.clone();
             let worker_opts = opts.clone();
+            // `inbox_tx` is dropped only when this closure ends, after the failure is
+            // recorded: a receiver that sees the disconnect then also sees its cause.
             spawn_worker(worker_shared.clone(), move || {
-                if let Err(source) = accept_loop(listener, &worker_shared, inbox_tx, worker_opts) {
+                if let Err(source) = accept_loop(listener, &worker_shared, &inbox_tx, worker_opts) {
                     worker_shared.fail(Error::Io {
                         operation: "accept connection",
                         source,
@@ -396,7 +398,7 @@ impl Drop for Transport {
 fn accept_loop(
     listener: TcpListener,
     shared: &Arc<Shared>,
-    inbox: mpsc::Sender<Message>,
+    inbox: &mpsc::Sender<Message>,
     opts: NetOptions,
 ) -> io::Result<()> {
     while !shared.stop.load(Ordering::SeqCst) {
