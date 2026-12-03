@@ -234,10 +234,10 @@ impl<E: std::error::Error + Send + Sync + 'static> Server<E> {
             if st.applied >= index {
                 return Ok(());
             }
-            if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
-                st.running()?;
+            if Instant::now() >= deadline {
                 return Err(RaftError::Timeout.into());
             }
+            self.inner.changed.wait_until(&mut st, deadline);
         }
     }
 
@@ -257,11 +257,11 @@ impl<E: std::error::Error + Send + Sync + 'static> Server<E> {
                 Some(None) => return Err(RaftError::NotLeader(self.inner.node.leader()).into()),
                 None => {}
             }
-            if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
+            if Instant::now() >= deadline {
                 st.waiting.remove(&id);
-                st.running()?;
                 return Err(RaftError::Timeout.into());
             }
+            self.inner.changed.wait_until(&mut st, deadline);
         }
     }
 
@@ -284,10 +284,10 @@ impl<E: std::error::Error + Send + Sync + 'static> Server<E> {
             if (node.role() == NodeState::Leader) & node.transferring().is_none() {
                 return Err(RaftError::Transfer("the target did not take over in time").into());
             }
-            if self.inner.changed.wait_until(&mut st, deadline).timed_out() {
-                st.running()?;
+            if Instant::now() >= deadline {
                 return Err(RaftError::Timeout.into());
             }
+            self.inner.changed.wait_until(&mut st, deadline);
         }
     }
 
