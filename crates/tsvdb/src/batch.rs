@@ -38,13 +38,6 @@ impl ColumnPoints {
         }
     }
 
-    /// An empty column with room for `n` points.
-    pub fn with_capacity(ty: FieldType, n: usize) -> ColumnPoints {
-        let mut points = ColumnPoints::new(ty);
-        points.reserve(n);
-        points
-    }
-
     /// Makes room for `n` more points.
     pub fn reserve(&mut self, n: usize) {
         self.ts.reserve(n);

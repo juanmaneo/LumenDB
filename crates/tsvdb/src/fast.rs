@@ -24,12 +24,68 @@ use std::str::FromStr;
 pub(crate) const MAX_SERIES: usize = 1 << 20;
 
 /// The fields of the lines of a series, in order, and where they go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FastType {
+    Float,
+    Int,
+    UInt,
+    Bool,
+}
+
+impl FastType {
+    pub(crate) fn from_field_type(field_type: FieldType) -> Option<Self> {
+        match field_type {
+            FieldType::Float => Some(Self::Float),
+            FieldType::Int => Some(Self::Int),
+            FieldType::UInt => Some(Self::UInt),
+            FieldType::Bool => Some(Self::Bool),
+            FieldType::Str => None,
+        }
+    }
+
+    fn column_points(self, capacity: usize) -> FastColumnPoints {
+        FastColumnPoints {
+            ts: Vec::with_capacity(capacity),
+            values: match self {
+                Self::Float => FastValues::Float(Vec::with_capacity(capacity)),
+                Self::Int => FastValues::Int(Vec::with_capacity(capacity)),
+                Self::UInt => FastValues::UInt(Vec::with_capacity(capacity)),
+                Self::Bool => FastValues::Bool(Vec::with_capacity(capacity)),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Fields(pub Vec<(Box<str>, u64, FieldType)>);
+pub(crate) struct Fields(pub Vec<(Box<str>, u64, FastType)>);
 
 /// The series that plain lines can be made of, by the text of the line up to
 /// the first space: measurement and tags, as written.
 pub(crate) type Cache = HashMap<Box<str>, Fields>;
+
+enum FastValues {
+    Float(Vec<f64>),
+    Int(Vec<i64>),
+    UInt(Vec<u64>),
+    Bool(Vec<bool>),
+}
+
+pub(crate) struct FastColumnPoints {
+    ts: Vec<i64>,
+    values: FastValues,
+}
+
+impl FastColumnPoints {
+    fn into_column_points(self) -> ColumnPoints {
+        let values = match self.values {
+            FastValues::Float(values) => Column::Float(values),
+            FastValues::Int(values) => Column::Int(values),
+            FastValues::UInt(values) => Column::UInt(values),
+            FastValues::Bool(values) => Column::Bool(values),
+        };
+        ColumnPoints { ts: self.ts, values }
+    }
+}
 
 /// What a line is made of, if it is plain: the text of the series, the text
 /// of the fields, and the timestamp, if there is one. `None` for what is not
@@ -171,10 +227,10 @@ fn unsigned(text: &str) -> Option<(u64, usize)> {
 /// is of the type of the column and a plain one; returns the length of the
 /// value. What is not made with the quick forms is left to `str::parse`, which
 /// does what the line protocol parser does.
-fn push(column: &mut ColumnPoints, ts: i64, text: &str) -> Option<usize> {
+fn push(column: &mut FastColumnPoints, ts: i64, text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let len = match &mut column.values {
-        Column::Float(v) => {
+        FastValues::Float(v) => {
             let (value, len) = match float_prefix(bytes).filter(|&(_, used)| ends_value(bytes, used)) {
                 Some(found) => found,
                 None => {
@@ -185,22 +241,21 @@ fn push(column: &mut ColumnPoints, ts: i64, text: &str) -> Option<usize> {
             v.push(value);
             len
         }
-        Column::Int(v) => {
+        FastValues::Int(v) => {
             let (value, len) = suffixed::<i64>(text, b'i', true)?;
             v.push(value);
             len
         }
-        Column::UInt(v) => {
+        FastValues::UInt(v) => {
             let (value, len) = unsigned(text)?;
             v.push(value);
             len
         }
-        Column::Bool(v) => {
+        FastValues::Bool(v) => {
             let len = value_len(bytes);
             v.push(parse_bool(&text[..len])?);
             len
         }
-        Column::Str(_) => return None,
     };
     column.ts.push(ts);
     Some(len)
@@ -211,8 +266,8 @@ fn push(column: &mut ColumnPoints, ts: i64, text: &str) -> Option<usize> {
 /// the fields in the order that it says, and values of the types it says. A
 /// line that has no timestamp gets `now`. `None` if there is a line that is
 /// not like that.
-pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize)> {
-    let mut batch = Batch::default();
+pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(HashMap<u64, FastColumnPoints>, usize)> {
+    let mut batch = HashMap::new();
     let mut lines = 0;
     // A column gets about as many points as there are lines for a series.
     let per_series = text.bytes().filter(|&b| b == b'\n').count() / cache.len().max(1);
@@ -238,9 +293,7 @@ pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize
         let mut remaining_fields = fields;
         for (i, (name, col, ty)) in slots.iter().enumerate() {
             remaining_fields = remaining_fields.strip_prefix(&**name)?.strip_prefix('=')?;
-            let column = batch
-                .entry(*col)
-                .or_insert_with(|| ColumnPoints::with_capacity(*ty, per_series + 1));
+            let column = batch.entry(*col).or_insert_with(|| ty.column_points(per_series + 1));
             // (A value ends at a comma or a space, so the cut is at a character.)
             remaining_fields = &remaining_fields[push(column, ts, remaining_fields)?..];
             remaining_fields = match (remaining_fields.as_bytes().first(), i + 1 == slots.len()) {
@@ -252,6 +305,13 @@ pub(crate) fn parse(text: &str, cache: &Cache, now: i64) -> Option<(Batch, usize
         lines += 1;
     }
     Some((batch, lines))
+}
+
+pub(crate) fn into_batch(batch: HashMap<u64, FastColumnPoints>) -> Batch {
+    batch
+        .into_iter()
+        .map(|(column, points)| (column, points.into_column_points()))
+        .collect()
 }
 
 /// `text` in pieces of about `size` bytes that are made of whole lines.

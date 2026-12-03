@@ -771,6 +771,7 @@ impl Db {
             let pieces = fast::segments(text, SEGMENT_BYTES);
             let parse = |piece: &str| {
                 let (staged, lines) = fast::parse(piece, &cache, now)?;
+                let staged = fast::into_batch(staged);
                 Some((batch::encode_body(&staged), staged, lines))
             };
             let threads = par::threads_for(self.opts.threads);
@@ -817,19 +818,24 @@ impl Db {
             else {
                 continue;
             };
-            let slots: Vec<(Box<str>, u64, FieldType)> = names
+            let Some(slots) = names
                 .iter()
-                .filter_map(|field_name| {
+                .map(|field_name| {
                     let owned_name: Box<str> = (*field_name).into();
-                    cols.get(&*owned_name)
-                        .and_then(|&col| st.col_types.get(&col).map(|&ty| (owned_name, col, ty)))
+                    let &col = cols.get(&*owned_name)?;
+                    let &column_type = st.col_types.get(&col)?;
+                    let fast_type = fast::FastType::from_field_type(column_type)?;
+                    Some((owned_name, col, fast_type))
                 })
-                .collect();
-            // A name that is twice is not for the fast way. String values may be
-            // cached: the fast path leaves them to the parser.
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            // Duplicate fields and string columns stay on the validating parser path.
             let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
-            let fine = (slots.len() == names.len()) & distinct;
-            cache.extend(fine.then(|| (series.into(), fast::Fields(slots))));
+            if distinct {
+                cache.insert(series.into(), fast::Fields(slots));
+            }
         }
     }
 
