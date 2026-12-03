@@ -1,6 +1,6 @@
 //! Points as the columns they go to: the timestamps and the values of a
 //! column, as typed vectors, in the order they were written. That is what a
-//! write is turned into, what the write buffer holds, and what a record of
+//! write is turned into, what the write buffer takes in, and what a record of
 //! the write-ahead log is made of; no point has a value of its own that is
 //! boxed or tagged.
 //!
@@ -36,12 +36,6 @@ impl ColumnPoints {
             ts: Vec::new(),
             values: Column::new(ty),
         }
-    }
-
-    /// Makes room for `n` more points.
-    pub fn reserve(&mut self, n: usize) {
-        self.ts.reserve(n);
-        self.values.reserve(n);
     }
 
     pub fn len(&self) -> usize {

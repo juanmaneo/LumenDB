@@ -21,6 +21,7 @@
 
 pub(crate) mod agg;
 pub(crate) mod batch;
+pub(crate) mod buffer;
 pub mod chunk;
 pub mod compact;
 pub mod db;

@@ -9,7 +9,7 @@
 //! [`crate::chunk::normalize`] and [`crate::query::evaluate_within`], which
 //! this has to agree with.
 
-use crate::chunk::{Chunk, ChunkStats, Column, Num, Numbers};
+use crate::chunk::{Chunk, ChunkStats, ColumnRef, Num, Numbers};
 use crate::error::{Error, Result};
 use crate::lineproto::FieldValue;
 use crate::query::{Agg, Geometry, Query, Window};
@@ -24,12 +24,12 @@ pub(crate) enum Slice<'a> {
 
 impl<'a> Slice<'a> {
     /// `None` for a column of booleans or strings.
-    pub(crate) fn of(column: &'a Column) -> Option<Slice<'a>> {
+    pub(crate) fn of(column: ColumnRef<'a>) -> Option<Slice<'a>> {
         match column {
-            Column::Float(v) => Some(Slice::Float(v)),
-            Column::Int(v) => Some(Slice::Int(v)),
-            Column::UInt(v) => Some(Slice::UInt(v)),
-            Column::Bool(_) | Column::Str(_) => None,
+            ColumnRef::Float(v) => Some(Slice::Float(v)),
+            ColumnRef::Int(v) => Some(Slice::Int(v)),
+            ColumnRef::UInt(v) => Some(Slice::UInt(v)),
+            ColumnRef::Bool(_) | ColumnRef::Str(_) => None,
         }
     }
 
@@ -232,7 +232,7 @@ impl Aggregator {
     /// Adds the points of a numeric chunk. Those outside the range of the
     /// query are skipped; all of them are after the ones added before.
     pub(crate) fn push(&mut self, chunk: &Chunk) -> Result<()> {
-        let values = Slice::of(chunk.column())
+        let values = Slice::of(chunk.column().view())
             .ok_or_else(|| Error::Corrupt("numeric statistics for a non-numeric chunk".into()))?;
         let ts = chunk.timestamps();
         let lo = ts.partition_point(|&t| t < self.start);

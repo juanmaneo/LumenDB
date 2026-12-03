@@ -32,7 +32,8 @@
 
 use crate::agg::{self, Aggregator};
 use crate::batch::{self, Batch, ColumnPoints};
-use crate::chunk::{normalize, Chunk, ChunkStats, Numbers};
+use crate::buffer::Buffer;
+use crate::chunk::{normalize, Chunk, ChunkStats, ColumnRef, Numbers};
 use crate::error::{BackgroundError, Error, Result};
 use crate::fast;
 use crate::lineproto::{self, FieldType, FieldValue, Point};
@@ -140,7 +141,7 @@ pub(crate) struct State {
     cols: HashMap<u64, HashMap<String, u64>>,
     col_types: HashMap<u64, FieldType>,
     next_col: u64,
-    buffer: Batch,
+    buffer: Buffer,
     buffered: usize,
     /// The log that writes go to until the next flush, which is a file of the
     /// directory of the database (not a key of the store: the store would
@@ -345,7 +346,7 @@ impl State {
             cols: HashMap::new(),
             col_types: HashMap::new(),
             next_col: 0,
-            buffer: Batch::default(),
+            buffer: Buffer::default(),
             buffered: 0,
             wal,
             wal_gen,
@@ -503,8 +504,8 @@ impl State {
     }
 
     /// Appends without copying existing values. The checkpoint rolls back
-    /// every appended column if either preparation or durable publication fails.
-    fn apply(&mut self, staged: Vec<Batch>, room: usize) -> Result<BufferCheckpoint> {
+    /// every appended column if durable publication fails.
+    fn apply(&mut self, staged: Vec<Batch>, room: usize) -> BufferCheckpoint {
         let mut checkpoint = BufferCheckpoint {
             lengths: HashMap::new(),
             buffered: self.buffered,
@@ -516,39 +517,20 @@ impl State {
                 checkpoint
                     .lengths
                     .entry(col)
-                    .or_insert_with(|| self.buffer.get(&col).map(ColumnPoints::len));
+                    .or_insert_with(|| self.buffer.points_of(col));
             }
         }
         for batch in staged {
-            for (col, mut points) in batch {
-                match self.buffer.entry(col) {
-                    Entry::Occupied(mut held) => {
-                        if let Err(error) = held.get_mut().append(points) {
-                            self.restore_buffer(checkpoint);
-                            return Err(error);
-                        }
-                    }
-                    Entry::Vacant(free) => {
-                        points.reserve(room.saturating_sub(points.len()));
-                        free.insert(points);
-                    }
-                }
+            for (col, points) in batch {
+                self.buffer.append(col, points, room);
             }
         }
         self.buffered = buffered;
-        Ok(checkpoint)
+        checkpoint
     }
 
     fn restore_buffer(&mut self, checkpoint: BufferCheckpoint) {
-        self.buffer.retain(|col, points| match checkpoint.lengths.get(col) {
-            Some(Some(len)) => {
-                points.ts.truncate(*len);
-                points.values.truncate(*len);
-                true
-            }
-            Some(None) => false,
-            None => true,
-        });
+        self.buffer.rollback(&checkpoint.lengths);
         self.buffered = checkpoint.buffered;
     }
 
@@ -561,7 +543,7 @@ impl State {
                 "record of the log: a column that is not there or not of that type".into(),
             ));
         }
-        self.apply(vec![staged], 0)?;
+        self.apply(vec![staged], 0);
         Ok(())
     }
 }
@@ -732,7 +714,7 @@ impl Db {
         batch: WriteBatch,
         registration: Option<Registration>,
     ) -> Result<()> {
-        let checkpoint = st.apply(staged, self.opts.chunk_points)?;
+        let checkpoint = st.apply(staged, self.opts.chunk_points);
         let publish = (|| {
             // Metadata precedes the WAL, so replay can resolve every column.
             if !batch.is_empty() {
@@ -866,25 +848,25 @@ impl Db {
         let partition = self.opts.partition;
         // Keep the acknowledged buffer until every worker and storage write
         // succeeds. A worker failure must not consume replayable live points.
-        let columns: Vec<_> = st.buffer.iter().collect();
-        let build = |(&col, points): (&u64, &ColumnPoints)| -> Vec<_> {
-            if points.ts.windows(2).all(|pair| pair[0] < pair[1]) {
-                let runs = partition.runs(&points.ts);
+        let columns = st.buffer.columns();
+        let build = |(col, ts, values): (u64, &[i64], ColumnRef<'_>)| -> Vec<_> {
+            if ts.windows(2).all(|pair| pair[0] < pair[1]) {
+                let runs = partition.runs(ts);
                 if let [(bucket, _)] = runs.as_slice() {
-                    let stats = Chunk::run_stats(&points.ts, &points.values);
-                    return vec![(col, *bucket, Chunk::encode_column(&points.ts, &points.values), stats)];
+                    let stats = Chunk::run_stats(ts, values);
+                    return vec![(col, *bucket, Chunk::encode_column(ts, values), stats)];
                 }
                 return runs
                     .into_iter()
                     .map(|(bucket, range)| {
-                        let timestamps = &points.ts[range.clone()];
-                        let values = points.values.range(range.start, range.end);
-                        let stats = Chunk::run_stats(timestamps, &values);
-                        (col, bucket, Chunk::encode_column(timestamps, &values), stats)
+                        let timestamps = &ts[range.clone()];
+                        let part = values.range(range.start, range.end);
+                        let stats = Chunk::run_stats(timestamps, part);
+                        (col, bucket, Chunk::encode_column(timestamps, part), stats)
                     })
                     .collect();
             }
-            let chunk = Chunk::from_columns(points.ts.clone(), points.values.clone());
+            let chunk = Chunk::from_columns(ts.to_vec(), values.to_column());
             let runs = partition.runs(chunk.timestamps());
             let parts: Vec<(i64, Chunk)> = match runs.as_slice() {
                 [(bucket, _)] => vec![(*bucket, chunk)],
@@ -896,7 +878,7 @@ impl Db {
             parts
                 .into_iter()
                 .map(|(bucket, part)| {
-                    let stats = Chunk::run_stats(part.timestamps(), part.column());
+                    let stats = Chunk::run_stats(part.timestamps(), part.column().view());
                     (col, bucket, part.encode(), stats)
                 })
                 .collect()
@@ -962,7 +944,7 @@ impl Db {
             targets.push(Target {
                 series,
                 col,
-                buffered: st.buffer.get(&col).cloned(),
+                buffered: st.buffer.get(col),
                 stored,
             });
         }

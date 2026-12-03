@@ -39,12 +39,17 @@ impl Column {
     }
 
     pub fn field_type(&self) -> FieldType {
+        self.view().field_type()
+    }
+
+    /// The values, borrowed.
+    pub(crate) fn view(&self) -> ColumnRef<'_> {
         match self {
-            Column::Float(_) => FieldType::Float,
-            Column::Int(_) => FieldType::Int,
-            Column::UInt(_) => FieldType::UInt,
-            Column::Bool(_) => FieldType::Bool,
-            Column::Str(_) => FieldType::Str,
+            Column::Float(v) => ColumnRef::Float(v),
+            Column::Int(v) => ColumnRef::Int(v),
+            Column::UInt(v) => ColumnRef::UInt(v),
+            Column::Bool(v) => ColumnRef::Bool(v),
+            Column::Str(v) => ColumnRef::Str(v),
         }
     }
 
@@ -81,17 +86,6 @@ impl Column {
         Ok(())
     }
 
-    /// Makes room for `n` more values.
-    pub fn reserve(&mut self, n: usize) {
-        match self {
-            Column::Float(v) => v.reserve(n),
-            Column::Int(v) => v.reserve(n),
-            Column::UInt(v) => v.reserve(n),
-            Column::Bool(v) => v.reserve(n),
-            Column::Str(v) => v.reserve(n),
-        }
-    }
-
     /// Appends the values of `later`, which must have the column's type.
     pub fn append(&mut self, later: Column) -> Result<()> {
         match (self, later) {
@@ -111,25 +105,9 @@ impl Column {
         Ok(())
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
-        match self {
-            Column::Float(values) => values.truncate(len),
-            Column::Int(values) => values.truncate(len),
-            Column::UInt(values) => values.truncate(len),
-            Column::Bool(values) => values.truncate(len),
-            Column::Str(values) => values.truncate(len),
-        }
-    }
-
     /// The values `from..to`.
     pub fn range(&self, from: usize, to: usize) -> Column {
-        match self {
-            Column::Float(v) => Column::Float(v[from..to].to_vec()),
-            Column::Int(v) => Column::Int(v[from..to].to_vec()),
-            Column::UInt(v) => Column::UInt(v[from..to].to_vec()),
-            Column::Bool(v) => Column::Bool(v[from..to].to_vec()),
-            Column::Str(v) => Column::Str(v[from..to].to_vec()),
-        }
+        self.view().range(from, to).to_column()
     }
 
     /// The values at `indexes`, in that order.
@@ -151,6 +129,49 @@ impl Column {
             Column::UInt(v) => FieldValue::UInt(v[i]),
             Column::Bool(v) => FieldValue::Bool(v[i]),
             Column::Str(v) => FieldValue::Str(v[i].clone()),
+        }
+    }
+}
+
+/// Borrowed values of a column, which a flush encodes without copying them.
+#[derive(Clone, Copy)]
+pub(crate) enum ColumnRef<'a> {
+    Float(&'a [f64]),
+    Int(&'a [i64]),
+    UInt(&'a [u64]),
+    Bool(&'a [bool]),
+    Str(&'a [String]),
+}
+
+impl ColumnRef<'_> {
+    pub(crate) fn field_type(self) -> FieldType {
+        match self {
+            ColumnRef::Float(_) => FieldType::Float,
+            ColumnRef::Int(_) => FieldType::Int,
+            ColumnRef::UInt(_) => FieldType::UInt,
+            ColumnRef::Bool(_) => FieldType::Bool,
+            ColumnRef::Str(_) => FieldType::Str,
+        }
+    }
+
+    /// The values `from..to`, borrowed.
+    pub(crate) fn range(self, from: usize, to: usize) -> Self {
+        match self {
+            ColumnRef::Float(v) => ColumnRef::Float(&v[from..to]),
+            ColumnRef::Int(v) => ColumnRef::Int(&v[from..to]),
+            ColumnRef::UInt(v) => ColumnRef::UInt(&v[from..to]),
+            ColumnRef::Bool(v) => ColumnRef::Bool(&v[from..to]),
+            ColumnRef::Str(v) => ColumnRef::Str(&v[from..to]),
+        }
+    }
+
+    pub(crate) fn to_column(self) -> Column {
+        match self {
+            ColumnRef::Float(v) => Column::Float(v.to_vec()),
+            ColumnRef::Int(v) => Column::Int(v.to_vec()),
+            ColumnRef::UInt(v) => Column::UInt(v.to_vec()),
+            ColumnRef::Bool(v) => Column::Bool(v.to_vec()),
+            ColumnRef::Str(v) => Column::Str(v.to_vec()),
         }
     }
 }
@@ -524,12 +545,12 @@ impl Chunk {
     /// What a query can know of the chunk without decoding it; `None` for
     /// an empty chunk.
     pub fn stats(&self) -> Option<ChunkStats> {
-        Self::column_stats(&self.ts, &self.col)
+        Self::column_stats(&self.ts, self.col.view())
     }
 
     /// Statistics without copying a buffer already sorted by timestamp; `None`
     /// for an empty buffer.
-    pub(crate) fn column_stats(ts: &[i64], col: &Column) -> Option<ChunkStats> {
+    pub(crate) fn column_stats(ts: &[i64], col: ColumnRef<'_>) -> Option<ChunkStats> {
         if ts.is_empty() {
             return None;
         }
@@ -538,7 +559,7 @@ impl Chunk {
 
     /// Statistics of a run known to be non-empty. Total, so flush paths need no
     /// error arm for a run that cannot be empty.
-    pub(crate) fn run_stats(ts: &[i64], col: &Column) -> ChunkStats {
+    pub(crate) fn run_stats(ts: &[i64], col: ColumnRef<'_>) -> ChunkStats {
         let (min_ts, max_ts) = ts
             .iter()
             .fold((i64::MAX, i64::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)));
@@ -555,12 +576,12 @@ impl Chunk {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        Self::encode_column(&self.ts, &self.col)
+        Self::encode_column(&self.ts, self.col.view())
     }
 
     /// Encodes a sorted buffer directly; it stays owned by the write buffer
     /// until the flush commits, without an extra copy on the common path.
-    pub(crate) fn encode_column(ts: &[i64], col: &Column) -> Vec<u8> {
+    pub(crate) fn encode_column(ts: &[i64], col: ColumnRef<'_>) -> Vec<u8> {
         let mut out = vec![col.field_type() as u8];
         put_uvarint64(&mut out, ts.len() as u64);
         let t0 = ts.first().copied().unwrap_or(0);
@@ -572,15 +593,15 @@ impl Chunk {
             (prev, prev_delta) = (t, delta);
         }
         match col {
-            Column::Float(v) => put_len_prefixed(&mut out, &encode_floats(v)),
-            Column::Int(v) => put_deltas(&mut out, v.iter().copied()),
-            Column::UInt(v) => put_deltas(&mut out, v.iter().map(|&x| x as i64)),
-            Column::Bool(v) => {
+            ColumnRef::Float(v) => put_len_prefixed(&mut out, &encode_floats(v)),
+            ColumnRef::Int(v) => put_deltas(&mut out, v.iter().copied()),
+            ColumnRef::UInt(v) => put_deltas(&mut out, v.iter().map(|&x| x as i64)),
+            ColumnRef::Bool(v) => {
                 let mut w = BitWriter::default();
                 v.iter().for_each(|&b| w.put(u64::from(b), 1));
                 put_len_prefixed(&mut out, &w.finish());
             }
-            Column::Str(v) => v.iter().for_each(|s| put_len_prefixed(&mut out, s.as_bytes())),
+            ColumnRef::Str(v) => v.iter().for_each(|s| put_len_prefixed(&mut out, s.as_bytes())),
         }
         out
     }
