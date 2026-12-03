@@ -495,10 +495,10 @@ impl Node {
         if index > s.last_applied {
             return Err(Error::BadSnapshot("index is not applied yet"));
         }
-        if index <= s.log.base_index() {
+        // An applied index is in the log unless the snapshot already covers it.
+        let Some(term) = s.log.get(index).map(|entry| entry.term) else {
             return Err(Error::BadSnapshot("index is not above the snapshot"));
-        }
-        let term = s.log.term(index)?;
+        };
         let voters = self.voters_at(&s, index).to_vec();
         let snapshot = Arc::new(Snapshot {
             index,
