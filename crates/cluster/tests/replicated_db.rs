@@ -385,6 +385,71 @@ fn a_database_that_fails_stops_the_node() {
 }
 
 #[test]
+fn a_snapshot_reports_a_deferred_database_flush_failure() {
+    let first = "cpu,host=a usage=1 10";
+    let second = "cpu,host=a usage=2 20";
+    let calibration_dir = tmpdir("snapshot-dump-calibration");
+    let calibration_env = Arc::new(FaultEnv::new(Arc::new(OsEnv)));
+    let mut calibration_opts = fast(1).db;
+    calibration_opts.flush_points = 2;
+    calibration_opts.chunk_points = 0;
+    calibration_opts.kv.env = calibration_env.clone();
+    let calibration = tsvdb::Db::open(&calibration_dir, calibration_opts.clone()).unwrap();
+    calibration.write_lines(first).unwrap();
+    calibration.dump().unwrap();
+    let before_second_write = calibration_env.ops();
+    calibration.write_lines(second).unwrap();
+    let write_operations = calibration_env.ops() - before_second_write;
+    drop(calibration);
+    fs::remove_dir_all(&calibration_dir).unwrap();
+    assert!(write_operations > 0);
+    let fail_after = (0..write_operations)
+        .find(|&offset| {
+            let candidate_dir = tmpdir(&format!("snapshot-dump-candidate-{offset}"));
+            let candidate_env = Arc::new(FaultEnv::new(Arc::new(OsEnv)));
+            calibration_opts.kv.env = candidate_env.clone();
+            let candidate = tsvdb::Db::open(&candidate_dir, calibration_opts.clone()).unwrap();
+            candidate.write_lines(first).unwrap();
+            candidate.dump().unwrap();
+            candidate_env.fail_after(offset);
+            let write_result = candidate.write_lines(second);
+            let dump_result = candidate.dump();
+
+            let deferred = write_result.is_ok() && dump_result.is_err();
+            drop(candidate);
+            fs::remove_dir_all(&candidate_dir).unwrap();
+            deferred
+        })
+        .expect("a flush operation must fail after the durable WAL append");
+
+    let dir = tmpdir("snapshot-dump-fault");
+    let fault = Arc::new(FaultEnv::new(Arc::new(OsEnv)));
+    let mut opts = fast(1);
+    opts.db.flush_points = 2;
+    opts.db.chunk_points = 0;
+    opts.db.kv.env = fault.clone();
+    let node = ReplicatedDb::open(&dir, 1, free_addr(), &[1], &[], opts).unwrap();
+    wait_until("leadership", || node.is_leader().then_some(()));
+    assert_eq!(node.write_lines(first, LONG).unwrap(), 1);
+    wait_until("the first snapshot", || {
+        (node.server().node().snapshot_index() > 0).then_some(())
+    });
+    fault.fail_after(fail_after);
+    assert_eq!(node.write_lines(second, LONG).unwrap(), 1);
+
+    let failure = wait_until("the deferred snapshot failure", || node.server().failure());
+    assert!(
+        matches!(
+            failure.as_ref(),
+            raft::server::Error::App(tsvdb::Error::Kv(flashkv::Error::Background(_)))
+        ),
+        "{failure}"
+    );
+    drop(node);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn opening_reports_what_is_wrong() {
     let dir = tmpdir("open-errors");
     fs::create_dir_all(&dir).unwrap();
