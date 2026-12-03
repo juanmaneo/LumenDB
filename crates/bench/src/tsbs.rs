@@ -226,6 +226,48 @@ fn writer_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .to_string()
 }
 
+fn write_batches<F>(batches: &[String], writers: usize, write_batch: F) -> Res<()>
+where
+    F: Fn(&str) -> tsvdb::Result<()> + Sync,
+{
+    let next = AtomicUsize::new(0);
+    let write_batch_ref = &write_batch;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut result: Res<()> = Ok(());
+        for writer in 0..writers {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, || -> tsvdb::Result<()> {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(text) = batches.get(i) else { break };
+                    write_batch_ref(text)?;
+                }
+                Ok(())
+            });
+            match spawned {
+                Ok(handle) => handles.push((writer, handle)),
+                Err(source) => {
+                    result = Err(Error::WriterSpawn { writer, source });
+                    break;
+                }
+            }
+        }
+        // Join every worker even after a failure, so scope exit cannot rethrow
+        // a panic from a worker whose handle was skipped.
+        for (writer, handle) in handles {
+            let outcome = match handle.join() {
+                Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
+                Err(payload) => Err(Error::WriterPanic {
+                    writer,
+                    message: writer_panic_message(&*payload),
+                }),
+            };
+            result = combine_results(result, outcome);
+        }
+        result
+    })
+}
+
 fn disk_bytes(dir: &str) -> std::io::Result<u64> {
     std::fs::read_dir(Path::new(dir))?
         .map(|entry| entry.and_then(|entry| entry.metadata().map(|metadata| metadata.len())))
@@ -263,41 +305,7 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         batches.push(text);
     }
     let t = Instant::now();
-    let next = AtomicUsize::new(0);
-    let write_result = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut result: Res<()> = Ok(());
-        for writer in 0..writers {
-            let spawned = std::thread::Builder::new().spawn_scoped(scope, || -> tsvdb::Result<()> {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(text) = batches.get(i) else { break };
-                    db.write_lines(text)?;
-                }
-                Ok(())
-            });
-            match spawned {
-                Ok(handle) => handles.push((writer, handle)),
-                Err(source) => {
-                    result = Err(Error::WriterSpawn { writer, source });
-                    break;
-                }
-            }
-        }
-        // Join every worker even after a failure, so scope exit cannot rethrow
-        // a panic from a worker whose handle was skipped.
-        for (writer, handle) in handles {
-            let outcome = match handle.join() {
-                Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
-                Err(payload) => Err(Error::WriterPanic {
-                    writer,
-                    message: writer_panic_message(&*payload),
-                }),
-            };
-            result = combine_results(result, outcome);
-        }
-        result
-    });
+    let write_result = write_batches(&batches, writers, |text| db.write_lines(text).map(|_| ()));
     if let Err(error) = write_result {
         return combine_results(Err(error), db.close().map_err(Into::into));
     }
@@ -353,6 +361,10 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn writer_failure() -> Result<(), &'static str> {
+        Err("writer failed")
+    }
 
     fn workload(hosts: u64, steps: u64, interval: i64, seed: u64) -> Workload {
         Workload {
@@ -558,6 +570,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("test directory is removed");
         let error = disk_bytes("/nonexistent-lumen-dir").expect_err("the directory is missing");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn writer_worker_panic_is_reported_without_rethrowing_at_scope_exit() {
+        let batches = vec!["batch".to_string()];
+        let error = write_batches(&batches, 1, |_| {
+            writer_failure().expect("test writer deliberately panics");
+            Ok(())
+        })
+        .expect_err("writer panic is returned as a benchmark error");
+
+        assert!(
+            matches!(&error, Error::WriterPanic { writer: 0, message } if message == "test writer deliberately panics: \"writer failed\""),
+            "expected a writer panic error, got {error}"
+        );
     }
 
     #[test]
