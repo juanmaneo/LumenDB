@@ -1180,6 +1180,48 @@ mod tests {
     }
 
     #[test]
+    fn accept_loop_propagates_an_error_from_a_reaped_handler() {
+        let dir = std::env::temp_dir().join(format!("lumen-client-accept-reap-{}", std::process::id()));
+        let mut options = crate::ClusterOptions::default();
+        options.db.kv.background = false;
+        let db = std::sync::Arc::new(
+            crate::ReplicatedDb::open(
+                &dir,
+                1,
+                "127.0.0.1:0".parse().expect("listener address parses"),
+                &[1],
+                &[],
+                options,
+            )
+            .expect("database opens for the accept loop"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        listener.set_nonblocking(true).expect("listener becomes nonblocking");
+        let _client = std::net::TcpStream::connect(listener.local_addr().expect("listener has an address"))
+            .expect("client connects before the accept loop runs");
+        let worker = thread::spawn(|| Err(io::Error::other("handler failed")));
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        let handlers = super::Mutex::new(vec![worker]);
+        let shared = std::sync::Arc::new(Shared {
+            stop: std::sync::atomic::AtomicBool::new(false),
+            next_conn: std::sync::atomic::AtomicU64::new(0),
+            conns: super::Mutex::new(super::BTreeMap::new()),
+            down: super::Mutex::new(false),
+            down_changed: super::Condvar::new(),
+        });
+
+        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None)
+            .expect_err("a reaped handler error stops accepting");
+
+        assert_eq!(error.to_string(), "handler failed");
+        db.shutdown().expect("database shuts down");
+        drop(db);
+        std::fs::remove_dir_all(dir).expect("test database directory is removed");
+    }
+
+    #[test]
     fn reaping_propagates_an_error_returned_by_a_finished_handler() {
         let worker = thread::spawn(|| Err(io::Error::other("handler failed")));
         while !worker.is_finished() {
