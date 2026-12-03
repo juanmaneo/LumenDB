@@ -274,6 +274,14 @@ fn disk_bytes(dir: &str) -> std::io::Result<u64> {
         .sum()
 }
 
+fn finish_report(out: &str, query_report: &str, dir: &str) -> Res<String> {
+    Ok(format!(
+        "{out}{}\ndisk: {} bytes\n",
+        query_report.trim_end(),
+        disk_bytes(dir)?
+    ))
+}
+
 pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
     a.check(
         &[
@@ -349,11 +357,7 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         .map(|c| run_case(&db, c, runs))
         .collect::<Res<String>>();
     let query_report = combine_results(queries, db.close().map_err(Into::into))?;
-    Ok(format!(
-        "{out}{}\ndisk: {} bytes\n",
-        query_report.trim_end(),
-        disk_bytes(dir)?
-    ))
+    finish_report(&out, &query_report, dir)
 }
 
 #[cfg(test)]
@@ -567,19 +571,26 @@ mod tests {
             5
         );
 
+        assert!(finish_report("out", "query\n", dir.to_str().expect("path is UTF-8"))
+            .expect("a readable directory finishes the report")
+            .ends_with("disk: 5 bytes\n"));
+
         std::fs::remove_dir_all(&dir).expect("test directory is removed");
         let error = disk_bytes("/nonexistent-lumen-dir").expect_err("the directory is missing");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        finish_report("out", "query\n", "/nonexistent-lumen-dir")
+            .expect_err("the benchmark report propagates disk-accounting failures");
     }
 
     #[test]
     fn writer_worker_panic_is_reported_without_rethrowing_at_scope_exit() {
         let batches = vec!["batch".to_string()];
-        let error = write_batches(&batches, 1, |_| {
+        let writer = |_: &str| {
             writer_failure().expect("test writer deliberately panics");
             Ok(())
-        })
-        .expect_err("writer panic is returned as a benchmark error");
+        };
+        write_batches(&[], 1, &writer).expect("an empty batch list finishes normally");
+        let error = write_batches(&batches, 1, &writer).expect_err("writer panic is returned as a benchmark error");
 
         assert!(
             matches!(&error, Error::WriterPanic { writer: 0, message } if message == "test writer deliberately panics: \"writer failed\""),
