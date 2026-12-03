@@ -934,8 +934,7 @@ fn accept_loop(
                     }
                 }
             }
-            // (A non-blocking accept never sleeps in the kernel, so it is
-            // never interrupted by a signal: there is no EINTR to retry.)
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
             Err(error) => return Err(error),
         }

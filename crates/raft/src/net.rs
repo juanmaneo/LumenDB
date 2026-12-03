@@ -438,8 +438,7 @@ fn accept_loop(
                     }
                 }
             }
-            // (A non-blocking accept never sleeps in the kernel, so it is
-            // never interrupted by a signal: there is no EINTR to retry.)
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
             Err(error) => return Err(error),
         }
@@ -549,6 +548,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     fn new_shared() -> Arc<Shared> {
         Arc::new(Shared {
@@ -573,6 +574,22 @@ mod tests {
                 deliberate_panic();
             }
         }
+    }
+
+    #[test]
+    fn shared_failure_preserves_only_the_first_error_and_stops() {
+        let shared = new_shared();
+        shared.fail(Error::WorkerPanic(crate::error::WorkerPanic {
+            message: String::from("first"),
+        }));
+        shared.fail(Error::WorkerPanic(crate::error::WorkerPanic {
+            message: String::from("next"),
+        }));
+        assert!(shared.stop.load(Ordering::SeqCst), "a failure stops the transport");
+        assert!(
+            matches!(shared.failure.lock().as_deref(), Some(Error::WorkerPanic(panic)) if panic.message == "first"),
+            "the first transport failure must remain authoritative"
+        );
     }
 
     #[test]
@@ -679,6 +696,28 @@ mod tests {
         let (counters, messages) = read_all(&encode(&Message::request_vote(1, 2, 3, 4, 5)), false);
         assert_eq!(counts(&counters), (0, 0));
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn zero_write_timeout_is_counted_as_an_outbound_connection_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let mut options = NetOptions::default();
+        options.write_timeout = Duration::ZERO;
+        let transport =
+            Transport::bind("127.0.0.1:0".parse().expect("local address parses"), options).expect("transport binds");
+        transport
+            .set_peer(2, listener.local_addr().expect("listener address is available"))
+            .expect("peer worker starts");
+        transport
+            .send(&Message::request_vote(1, 2, 3, 4, 5))
+            .expect("message enters the peer queue");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while transport.stats().connect_errors == 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(transport.stats().connect_errors, 1);
+        transport.shutdown().expect("transport shuts down cleanly");
     }
 
     #[test]

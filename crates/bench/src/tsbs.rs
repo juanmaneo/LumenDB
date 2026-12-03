@@ -96,7 +96,8 @@ impl<'a> Gen<'a> {
 
     /// Appends up to `rows` lines to `out`.
     fn batch(&mut self, rows: usize, out: &mut String) {
-        let end = self.w.rows().min(self.next + rows as u64);
+        // Saturating: a batch size near the integer limit means "everything".
+        let end = self.w.rows().min(self.next.saturating_add(rows as u64));
         while self.next < end {
             let (host, step) = (self.next % self.w.hosts, self.next / self.w.hosts);
             out.push_str(&format!(
@@ -216,9 +217,18 @@ fn run_case(db: &Db, case: &Case, runs: usize) -> Res<String> {
     ))
 }
 
+fn writer_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+        .to_string()
+}
+
 fn disk_bytes(dir: &str) -> std::io::Result<u64> {
     std::fs::read_dir(Path::new(dir))?
-        .map(|entry| Ok(entry?.metadata()?.len()))
+        .map(|entry| entry.and_then(|entry| entry.metadata().map(|metadata| metadata.len())))
         .sum()
 }
 
@@ -279,17 +289,10 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         for (writer, handle) in handles {
             let outcome = match handle.join() {
                 Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
-                Err(payload) => {
-                    let message = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("non-string panic payload");
-                    Err(Error::WriterPanic {
-                        writer,
-                        message: message.to_string(),
-                    })
-                }
+                Err(payload) => Err(Error::WriterPanic {
+                    writer,
+                    message: writer_panic_message(&*payload),
+                }),
             };
             result = combine_results(result, outcome);
         }
@@ -351,6 +354,175 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn workload(hosts: u64, steps: u64, interval: i64, seed: u64) -> Workload {
+        Workload {
+            hosts,
+            steps,
+            interval,
+            seed,
+        }
+    }
+
+    #[test]
+    fn workload_uses_defaults_and_calculates_readings() {
+        let args = Args::parse(&[]).expect("empty arguments parse");
+        let default = Workload::from_args(&args).expect("defaults form a valid workload");
+        assert_eq!(default.hosts, 100);
+        assert_eq!(default.steps, 8_640);
+        assert_eq!(default.interval, 10_000_000_000);
+        assert_eq!(default.seed, 42);
+        assert_eq!(default.rows(), 864_000);
+
+        let args = Args::parse(&[
+            "--hosts".into(),
+            "3".into(),
+            "--hours".into(),
+            "1".into(),
+            "--interval".into(),
+            "90m".into(),
+            "--seed".into(),
+            "7".into(),
+        ])
+        .expect("arguments parse");
+        let short = Workload::from_args(&args).expect("valid workload");
+        assert_eq!(short.hosts, 3);
+        assert_eq!(short.steps, 1, "a short workload still has one reading");
+        assert_eq!(short.interval, 90 * MINUTE_NS);
+        assert_eq!(short.seed, 7);
+        assert_eq!(short.rows(), 3);
+    }
+
+    #[test]
+    fn workload_rejects_each_nonpositive_dimension() {
+        for args in [
+            vec!["--hosts".into(), "0".into()],
+            vec!["--hours".into(), "0".into()],
+            vec!["--interval".into(), "0s".into()],
+        ] {
+            assert!(matches!(
+                Workload::from_args(&Args::parse(&args).expect("arguments parse")),
+                Err(Error::NonPositiveWorkload { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn generator_batches_are_bounded_ordered_and_deterministic() {
+        let workload = workload(2, 2, MINUTE_NS, 7);
+        let mut generator = Gen::new(&workload);
+        let mut text = String::new();
+        generator.batch(3, &mut text);
+        assert_eq!(text.lines().count(), 3);
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines[0].contains("hostname=host_0,"));
+        assert!(lines[1].contains("hostname=host_1,"));
+        assert!(lines[2].contains("hostname=host_0,"));
+        assert!(lines[0].ends_with(&format!(" {START_NS}")));
+        assert!(lines[1].ends_with(&format!(" {START_NS}")));
+        assert!(lines[2].ends_with(&format!(" {}", START_NS + MINUTE_NS)));
+        assert_eq!(
+            lines[0]
+                .split_once(' ')
+                .expect("fields present")
+                .1
+                .split_once(' ')
+                .expect("timestamp present")
+                .0
+                .split(',')
+                .count(),
+            FIELDS.len()
+        );
+
+        let mut repeated = Gen::new(&workload);
+        let mut expected = String::new();
+        repeated.batch(3, &mut expected);
+        assert_eq!(text, expected);
+
+        generator.batch(usize::MAX, &mut text);
+        assert_eq!(
+            text.lines().count(),
+            4,
+            "excess batch capacity writes only remaining rows"
+        );
+        assert!(generator.done());
+        generator.batch(1, &mut text);
+        assert_eq!(text.lines().count(), 4, "completed generators write nothing");
+    }
+
+    #[test]
+    fn generator_seed_and_zero_seed_are_reproducible() {
+        let workload = workload(1, 2, MINUTE_NS, 0);
+        let mut a = Gen::new(&workload);
+        let mut b = Gen::new(&workload);
+        let (mut first, mut second) = (String::new(), String::new());
+        a.batch(2, &mut first);
+        b.batch(2, &mut second);
+        assert_eq!(first, second);
+        assert!(first.lines().all(|line| line.contains("usage_guest_nice=")));
+    }
+
+    #[test]
+    fn query_cases_have_expected_shapes_and_filters() {
+        let cases = cases(&workload(4, 10, MINUTE_NS, 1));
+        assert_eq!(
+            cases.iter().map(|case| case.name).collect::<Vec<_>>(),
+            [
+                "single-groupby-1-1-1",
+                "single-groupby-1-1-12",
+                "cpu-max-all-1",
+                "double-groupby-1",
+                "double-groupby-all",
+                "lastpoint",
+                "sum-everything-1",
+                "sum-everything-all",
+            ]
+        );
+        assert_eq!(
+            cases.iter().map(|case| case.queries.len()).collect::<Vec<_>>(),
+            [1, 1, 10, 1, 10, 10, 1, 10]
+        );
+
+        let one_host = &cases[0].queries[0];
+        assert_eq!(one_host.measurement, "cpu");
+        assert_eq!(one_host.field, FIELDS[0]);
+        assert!(one_host
+            .filters
+            .iter()
+            .any(|(key, value)| key == "hostname" && value == "host_2"));
+
+        let latest = &cases[5].queries;
+        assert!(latest.iter().all(|query| query.latest));
+        assert!(latest.iter().map(|query| query.field.as_str()).eq(FIELDS));
+    }
+
+    #[test]
+    fn run_case_reports_zero_runs_and_successful_queries() {
+        let opts = tsvdb::DbOptions {
+            kv: flashkv::DbOptions {
+                env: Arc::new(flashkv::memenv::MemEnv::new()),
+                background: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Db::open(Path::new("run-case-zero"), opts).expect("the database opens in memory");
+        let empty = Case {
+            name: "empty",
+            queries: Vec::new(),
+        };
+        assert!(run_case(&db, &empty, 0)
+            .expect("zero runs are valid")
+            .contains("0 rows"));
+
+        db.write_lines("cpu,host=a usage=1i 1\n")
+            .expect("the numeric point is written");
+        let populated = Case {
+            name: "populated",
+            queries: vec![Query::new("cpu", "usage")],
+        };
+        assert!(run_case(&db, &populated, 1).expect("query succeeds").contains("1 rows"));
+    }
+
     #[test]
     fn run_case_returns_the_first_query_error() {
         let opts = tsvdb::DbOptions {
@@ -373,8 +545,31 @@ mod tests {
     }
 
     #[test]
-    fn disk_bytes_reports_a_missing_directory() {
+    fn disk_bytes_counts_files_and_reports_a_missing_directory() {
+        let dir = std::env::temp_dir().join(format!("lumen-disk-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory is created");
+        let file = dir.join("payload");
+        std::fs::write(&file, b"bytes").expect("test file is written");
+        assert_eq!(
+            disk_bytes(dir.to_str().expect("path is UTF-8")).expect("directory is readable"),
+            5
+        );
+
+        std::fs::remove_dir_all(&dir).expect("test directory is removed");
         let error = disk_bytes("/nonexistent-lumen-dir").expect_err("the directory is missing");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn writer_panic_payloads_are_converted_to_errors() {
+        let borrowed = std::panic::catch_unwind(|| std::panic::panic_any("borrowed panic"))
+            .expect_err("the borrowed panic payload is captured");
+        let owned = std::panic::catch_unwind(|| std::panic::panic_any(String::from("owned panic")))
+            .expect_err("the owned panic payload is captured");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8))
+            .expect_err("the non-text panic payload is captured");
+        assert_eq!(writer_panic_message(&*borrowed), "borrowed panic");
+        assert_eq!(writer_panic_message(&*owned), "owned panic");
+        assert_eq!(writer_panic_message(&*other), "non-string panic payload");
     }
 }

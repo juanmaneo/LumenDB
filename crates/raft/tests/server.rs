@@ -754,6 +754,30 @@ fn shutdown_is_idempotent_and_drop_stops_the_threads() {
 }
 
 #[test]
+fn setting_a_peer_after_shutdown_returns_stopped() {
+    let server = cluster(1, 0, 0).pop().expect("single server").server;
+    server.shutdown().expect("shutdown succeeds");
+    let addr = "127.0.0.1:1".parse::<SocketAddr>().expect("address parses");
+    assert!(matches!(server.set_peer(2, addr), Err(Error::Raft(RaftError::Stopped))));
+}
+
+#[test]
+fn zero_snapshot_interval_keeps_the_log_uncompacted() {
+    let server = cluster(1, 0, 0).pop().expect("single server").server;
+    wait_until("the single-node leader", || {
+        (server.node().role() == NodeState::Leader).then_some(())
+    });
+    let index = server.propose(number(1)).expect("leader accepts proposal");
+    server.wait_applied(index, LONG).expect("proposal is applied");
+    assert_eq!(server.node().snapshot_index(), 0, "zero disables snapshots");
+    assert_eq!(
+        server.node().log_snapshot().1.last().map(|entry| entry.index),
+        Some(index)
+    );
+    assert!(server.shutdown().is_ok(), "server shutdown should succeed");
+}
+
+#[test]
 fn stopping_the_transport_from_outside_stops_the_server() {
     let node = Node::new(Config::single(1), MemoryStorage::new()).unwrap();
     let counter = Counter::default();
