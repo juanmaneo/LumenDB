@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use parking_lot::Mutex;
+use std::any::Any;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ pub(crate) fn map<T: Send, R: Send>(threads: usize, input: Vec<T>, f: impl Fn(T)
             // implicitly re-panic for an unjoined, failed worker.
             let joined: Vec<_> = handles
                 .into_iter()
-                .map(|handle| handle.join().map_err(|_| Error::WorkerPanic("parallel")))
+                .map(|handle| handle.join().map_err(worker_panicked))
                 .collect();
             let mut results = joined.into_iter().collect::<Result<Vec<_>>>()?;
             if let Some(error) = spawn_error {
@@ -86,6 +87,12 @@ pub(crate) fn map<T: Send, R: Send>(threads: usize, input: Vec<T>, f: impl Fn(T)
     }
     done.sort_unstable_by_key(|d| d.0);
     Ok(done.into_iter().map(|d| d.1).collect())
+}
+
+/// Not generic, so that its one region is covered by any query that panics on
+/// a worker, whatever the item and result types of `map`.
+fn worker_panicked(_payload: Box<dyn Any + Send>) -> Error {
+    Error::WorkerPanic("parallel")
 }
 
 /// How many threads (this one included) should share `left` items that are
