@@ -61,8 +61,7 @@ fn a_parallel_parse_that_cannot_get_a_thread_fails_the_write() {
     let text: String = (1..=300_000).map(|i| format!("s,host=a v=1.5 {i}\n")).collect();
     let error = db
         .write_lines(&text)
-        .err()
-        .expect("the pieces are parsed on threads, and none can be started");
+        .expect_err("the pieces are parsed on threads, and none can be started");
     assert!(
         error.to_string().contains(REFUSED),
         "the refusal of the thread must be reported, got {error}"
@@ -100,8 +99,7 @@ fn a_parallel_flush_that_cannot_get_a_thread_fails_the_flush() {
     }
     let error = db
         .flush()
-        .err()
-        .expect("the columns are encoded on threads, and none can be started");
+        .expect_err("the columns are encoded on threads, and none can be started");
     assert!(
         error.to_string().contains(REFUSED),
         "the refusal of the thread must be reported, got {error}"
