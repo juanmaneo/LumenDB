@@ -1158,12 +1158,39 @@ mod tests {
         ignore_disconnected, join_worker, reap_finished_handlers, record_error, signal_on_connection_error, Shared,
     };
     use std::io;
-
+    use std::net::TcpListener;
     use std::thread;
+    use std::time::Duration;
 
     /// Not a literal, so that the panic below happens at run time.
     fn worker_failure() -> Result<(), &'static str> {
         Err("worker failed")
+    }
+
+    #[test]
+    fn client_connect_configures_a_connected_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener has an address");
+        let acceptor = thread::spawn(move || listener.accept().expect("client connects"));
+
+        let client = super::Client::connect(address, Duration::from_secs(1)).expect("client options are set");
+
+        acceptor.join().expect("acceptor thread does not panic");
+        drop(client);
+    }
+
+    #[test]
+    fn reaping_propagates_an_error_returned_by_a_finished_handler() {
+        let worker = thread::spawn(|| Err(io::Error::other("handler failed")));
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        let mut handlers = vec![worker];
+
+        let error = reap_finished_handlers(&mut handlers).expect_err("handler error is propagated");
+
+        assert_eq!(error.to_string(), "handler failed");
+        assert!(handlers.is_empty());
     }
 
     #[test]
