@@ -246,6 +246,19 @@ fn reply_server(request: &'static str, reply: Option<Reply>) -> (SocketAddr, std
 }
 
 #[test]
+fn ping_rejects_an_unexpected_rows_reply() {
+    let (address, server) = reply_server("PING\n", Some(Reply::Rows(Vec::new())));
+    let result = run(&["client", "--nodes", &address.to_string(), "ping"]);
+    server.join().expect("reply server completed");
+
+    let error = result.expect_err("ping must reject a rows reply");
+    assert!(
+        error.to_string().contains(&format!("{address}: 0 rows")),
+        "ping must report the rejected rows reply: {error}"
+    );
+}
+
+#[test]
 fn strict_node_reports_retain_remote_and_transport_failures() {
     let (remote, remote_server) = reply_server(
         "PING\n",

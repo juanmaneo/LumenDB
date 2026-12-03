@@ -344,3 +344,37 @@ pub(crate) fn tsdb_bench(a: &Args) -> Res<String> {
         disk_bytes(dir)?
     ))
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // Test failures are assertions.
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn run_case_returns_the_first_query_error() {
+        let opts = tsvdb::DbOptions {
+            kv: flashkv::DbOptions {
+                env: Arc::new(flashkv::memenv::MemEnv::new()),
+                background: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let db = Db::open(Path::new("run-case"), opts).expect("the database opens in memory");
+        let case = Case {
+            name: "empty-range",
+            queries: vec![Query::new("cpu", FIELDS[0]).range(1, 1)],
+        };
+        assert!(matches!(
+            run_case(&db, &case, 1),
+            Err(Error::Tsdb(tsvdb::Error::Query(_)))
+        ));
+    }
+
+    #[test]
+    fn disk_bytes_reports_a_missing_directory() {
+        let error = disk_bytes("/nonexistent-lumen-dir").expect_err("the directory is missing");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+}
