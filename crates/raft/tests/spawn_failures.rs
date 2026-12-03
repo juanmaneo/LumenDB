@@ -19,6 +19,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -104,6 +105,27 @@ struct Nothing;
 impl StateMachine for Nothing {
     type Error = Infallible;
     fn apply(&mut self, _: &LogEntry) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn restore(&mut self, _: &Snapshot) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn snapshot(&mut self) -> Result<Vec<u8>, Self::Error> {
+        Ok(Vec::new())
+    }
+}
+
+/// A state machine that holds the server inside `apply` until the test lets go.
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl StateMachine for Gate {
+    type Error = Infallible;
+    fn apply(&mut self, _: &LogEntry) -> Result<(), Self::Error> {
+        self.entered.send(()).expect("the test listens");
+        self.release.recv().expect("the test lets go");
         Ok(())
     }
     fn restore(&mut self, _: &Snapshot) -> Result<(), Self::Error> {
@@ -216,6 +238,57 @@ fn a_server_whose_transport_cannot_accept_stops_and_says_why() {
         assert!(
             Instant::now() < deadline,
             "the server must stop when its transport cannot accept"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let Err(error) = server.shutdown() else {
+        panic!("shutdown must report the transport failure");
+    };
+    assert_eq!(
+        error.io_error().and_then(io::Error::raw_os_error),
+        Some(EMFILE),
+        "the cause must be the refused descriptor: {error}"
+    );
+}
+
+#[test]
+fn a_server_busy_in_its_state_machine_stops_once_the_transport_has_failed() {
+    let name = "a_server_busy_in_its_state_machine_stops_once_the_transport_has_failed";
+    if std::env::var_os(CHILD).is_none() {
+        return connect_once_the_child_refuses_descriptors(name);
+    }
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let transport = Transport::bind(listen(), NetOptions::default()).expect("the transport binds before the limit");
+    let node = Node::new(Config::cluster(1, vec![1]), MemoryStorage::new()).expect("the node is valid");
+    let gate = Gate {
+        entered: entered_tx,
+        release: release_rx,
+    };
+    let server = Server::start(node, transport, gate, ServerOptions::default()).expect("the server starts");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.propose(vec![1]).is_err() {
+        assert!(Instant::now() < deadline, "the node must become the leader");
+        thread::sleep(Duration::from_millis(5));
+    }
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the entry reaches the state machine");
+    let _fillers = leave_descriptors(0);
+    println!("{LISTEN}{}", server.local_addr());
+    // The server is held in the state machine, so it cannot learn of the failure by its inbox.
+    while server.transport().failure().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the transport must fail when it cannot accept"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    release.send(()).expect("the state machine waits");
+    while server.failure().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the server must stop on the transport failure"
         );
         thread::sleep(Duration::from_millis(5));
     }

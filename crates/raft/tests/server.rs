@@ -1,14 +1,14 @@
 use lumen_raft::node::Config;
 use lumen_raft::server::{Error, Server, ServerOptions, StateMachine};
 use lumen_raft::storage::{DurableState, MemoryStorage, Storage};
-use lumen_raft::{Error as RaftError, Index, LogEntry, NetOptions, Node, NodeId, Snapshot, Transport};
+use lumen_raft::{Error as RaftError, Index, LogEntry, NetOptions, Node, NodeId, SendError, Snapshot, Transport};
 use lumen_raft::{Message, NodeState};
 use parking_lot::Mutex;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -630,6 +630,70 @@ fn a_state_machine_that_fails_stops_the_server() {
     let restarted = Node::new(Config::single(1), storage).unwrap();
     let s = Server::start(restarted, transport(), restore, opts(0)).unwrap();
     assert!(matches!(&*stopped_by(&s), Error::App(AppFailure::Restore)));
+}
+
+/// A state machine that holds the server inside `apply` until the test lets go.
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl StateMachine for Gate {
+    type Error = std::convert::Infallible;
+    fn apply(&mut self, _: &LogEntry) -> std::result::Result<(), Self::Error> {
+        self.entered.send(()).expect("the test listens");
+        self.release.recv().expect("the test lets go");
+        Ok(())
+    }
+    fn restore(&mut self, _: &Snapshot) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+    fn snapshot(&mut self) -> std::result::Result<Vec<u8>, Self::Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_reply_that_a_stopped_transport_cannot_send_stops_the_server() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let patient = Config {
+        election_timeout_min: 1_000_000,
+        election_timeout_max: 1_000_000,
+        ..Config::cluster(1, vec![1, 2])
+    };
+    let node = Node::new(patient, MemoryStorage::new()).unwrap();
+    let gate = Gate {
+        entered: entered_tx,
+        release: release_rx,
+    };
+    let s = Server::start(node, transport(), gate, opts(0)).unwrap();
+    let peer = transport();
+    peer.set_peer(1, s.local_addr()).unwrap();
+    peer.send(&Message::append_entries(
+        2,
+        1,
+        1,
+        0,
+        0,
+        vec![LogEntry::new(1, 1, number(7))],
+        1,
+    ))
+    .expect("queue append");
+    // The server is held in the state machine while the next message arrives.
+    entered.recv_timeout(LONG).expect("the entry reaches the state machine");
+    peer.send(&Message::request_vote(2, 1, 9, 0, 0))
+        .expect("queue vote request");
+    wait_until("both messages to arrive", || {
+        (s.transport().stats().received >= 2).then_some(())
+    });
+    s.transport().shutdown().expect("the transport stops cleanly");
+    release.send(()).expect("the state machine waits");
+    // The vote request is still in the inbox, and its reply has nowhere to go.
+    assert!(matches!(
+        &*stopped_by(&s),
+        Error::Send(SendError::Stopped { source: None })
+    ));
 }
 
 /// Ticks `node` until it leads.
