@@ -132,6 +132,31 @@ fn a_client_listener_whose_acceptor_cannot_start_fails() {
 }
 
 #[test]
+fn a_client_connection_whose_handler_cannot_start_fails_the_listener() {
+    let name = "a_client_connection_whose_handler_cannot_start_fails_the_listener";
+    if std::env::var_os(CHILD).is_none() {
+        return in_child(name);
+    }
+    let dir = scratch_dir(name);
+    let listen: SocketAddr = "127.0.0.1:0".parse().expect("a socket address");
+    let db = Arc::new(ReplicatedDb::open(&dir, 1, listen, &[1], &[], options()).expect("the node opens"));
+    let server = ClientServer::start(db.clone(), listen, Duration::from_secs(1)).expect("the client listener starts");
+    refuse_new_threads();
+
+    let _client = std::net::TcpStream::connect(server.local_addr()).expect("the client connects");
+    server.wait_shutdown();
+    let error = server.stop().expect_err("the handler thread cannot start");
+    assert_eq!(
+        os_error(&error),
+        Some(EAGAIN),
+        "the cause must be the refused handler thread: {error}"
+    );
+    db.shutdown().expect("the node shuts down");
+    // Best-effort: the directory is in the temp dir and a leftover is harmless.
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_server_that_cannot_start_fails_the_open() {
     let name = "a_server_that_cannot_start_fails_the_open";
     if std::env::var_os(CHILD).is_none() {
