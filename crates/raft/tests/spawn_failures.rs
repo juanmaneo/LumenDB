@@ -4,14 +4,20 @@
 //! Each test runs again in a child process, whose thread or descriptor limit is
 //! lowered with `prlimit`, so the next thread it starts is refused by the
 //! operating system with `EAGAIN`, or the next descriptor with `EMFILE`.
+//!
+//! The descriptor limit is never lowered to none: the child has to open one
+//! more file when it exits. Instead every unused descriptor below the limit is
+//! taken by a filler that the test drops before it ends.
 
 use lumen_raft::node::Config;
 use lumen_raft::server::{Server, ServerOptions, StateMachine};
 use lumen_raft::storage::MemoryStorage;
 use lumen_raft::{LogEntry, NetOptions, Node, Snapshot, Transport};
 use std::convert::Infallible;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,10 +52,36 @@ fn refuse_new_threads() {
     prlimit("--nproc=1");
 }
 
-/// Lowers the descriptor limit of this process to none. From now on every new
-/// descriptor, an accepted connection included, is refused.
-fn refuse_new_descriptors() {
-    prlimit("--nofile=0");
+/// Leaves this process exactly `spare` free descriptors: every hole below the
+/// highest descriptor in use is filled, and the limit is set just above it.
+/// The fillers must stay alive while the shortage is needed.
+fn leave_descriptors(spare: i32) -> Vec<File> {
+    let highest = highest_descriptor();
+    let mut fillers = Vec::new();
+    loop {
+        let filler = File::open("/dev/null").expect("/dev/null opens");
+        if filler.as_raw_fd() > highest {
+            break;
+        }
+        fillers.push(filler);
+    }
+    prlimit(&format!("--nofile={}", highest + 1 + spare));
+    fillers
+}
+
+fn highest_descriptor() -> i32 {
+    fs::read_dir("/proc/self/fd")
+        .expect("the descriptor table is listed")
+        .map(|entry| {
+            entry
+                .expect("the descriptor table is readable")
+                .file_name()
+                .to_string_lossy()
+                .parse::<i32>()
+                .expect("a descriptor is a number")
+        })
+        .max()
+        .expect("a process has descriptors")
 }
 
 fn prlimit(limit: &str) {
@@ -148,13 +180,35 @@ fn a_server_whose_peer_writer_cannot_start_refuses_the_peer() {
 }
 
 #[test]
+fn a_transport_that_cannot_duplicate_a_connection_fails_and_says_why() {
+    let name = "a_transport_that_cannot_duplicate_a_connection_fails_and_says_why";
+    if std::env::var_os(CHILD).is_none() {
+        return connect_once_the_child_refuses_descriptors(name);
+    }
+    let transport = Transport::bind(listen(), NetOptions::default()).expect("the transport binds before the limit");
+    // The accepted connection takes the last descriptor: its duplicate for shutdown is refused.
+    let _fillers = leave_descriptors(1);
+    println!("{LISTEN}{}", transport.local_addr());
+    let Err(stopped) = transport.recv_timeout(Duration::from_secs(10)) else {
+        panic!("the transport must stop when its acceptor fails");
+    };
+    let failure = stopped.failure().expect("the stop must carry the failure");
+    let cause = failure.io_error().map(io::Error::raw_os_error);
+    assert_eq!(
+        cause,
+        Some(Some(EMFILE)),
+        "the cause must be the refused descriptor: {failure}"
+    );
+}
+
+#[test]
 fn a_server_whose_transport_cannot_accept_stops_and_says_why() {
     let name = "a_server_whose_transport_cannot_accept_stops_and_says_why";
     if std::env::var_os(CHILD).is_none() {
         return connect_once_the_child_refuses_descriptors(name);
     }
     let server = started_server();
-    refuse_new_descriptors();
+    let _fillers = leave_descriptors(0);
     // The parent connects only now: the connection must be accepted by a listener that cannot.
     println!("{LISTEN}{}", server.local_addr());
     let deadline = Instant::now() + Duration::from_secs(10);
