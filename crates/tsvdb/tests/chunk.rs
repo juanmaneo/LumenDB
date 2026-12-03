@@ -108,6 +108,22 @@ fn public_column_and_chunk_operations_keep_typed_order() {
 }
 
 #[test]
+fn append_preserves_value_order_for_every_column_type() {
+    for values in samples() {
+        let field_type = values[0].field_type();
+        let mut first = Column::new(field_type);
+        let mut later = Column::new(field_type);
+        first.push(values[0].clone()).expect("first value matches column type");
+        for value in &values[1..] {
+            later.push(value.clone()).expect("later value matches column type");
+        }
+        first.append(later).expect("matching column types should append");
+        let actual: Vec<_> = (0..first.len()).map(|index| first.get(index)).collect();
+        assert_eq!(actual, values, "appending {field_type:?} must preserve value order");
+    }
+}
+
+#[test]
 fn corrupt_chunks_are_errors_at_the_public_decoder() {
     assert!(Chunk::decode(&[]).is_err());
     assert!(Chunk::decode(&[9, 0, 0]).is_err());

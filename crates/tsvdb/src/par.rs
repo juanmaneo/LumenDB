@@ -105,3 +105,100 @@ fn workers(per_item: Duration, left: usize, threads: usize) -> usize {
     let worthwhile = usize::try_from(estimate.as_micros() / WORTH.as_micros()).unwrap_or(usize::MAX);
     worthwhile.min(threads).min(left)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::mpsc;
+
+    /// The Linux error of a thread that the operating system refuses to start.
+    const EAGAIN: i32 = 11;
+    /// Marks the child process that runs a test with its thread limit lowered.
+    const CHILD: &str = "LUMEN_PAR_CHILD";
+    /// Bounds the wait for a worker, so that a worker which never starts fails the test rather than hanging it.
+    const WORKER_START: Duration = Duration::from_secs(30);
+
+    /// Not a literal, so that the panic below happens at run time.
+    fn deliberate_failure() -> std::result::Result<(), &'static str> {
+        Err("the worker panics on purpose")
+    }
+
+    /// Work that outlasts `WORTH`, so that the rest of the items are worth a second thread.
+    /// A sleep lasts at least its duration, so the decision does not depend on the machine.
+    fn first_item_is_slow(item: u8) {
+        if item == 0 {
+            thread::sleep(WORTH);
+        }
+    }
+
+    #[test]
+    fn a_panic_on_a_worker_is_an_error() {
+        let main = thread::current().id();
+        let (signal, worker_started) = mpsc::channel::<()>();
+        let worker_started = Mutex::new(worker_started);
+        let caller_waited = OnceLock::new();
+        let result = map(2, vec![0_u8, 1, 2], |item| {
+            first_item_is_slow(item);
+            if item != 0 && thread::current().id() == main {
+                // The caller takes an item only once a worker has started on one, so the worker is the one that panics.
+                caller_waited.get_or_init(|| {
+                    worker_started
+                        .lock()
+                        .recv_timeout(WORKER_START)
+                        .expect("a worker starts on an item")
+                });
+            } else if item != 0 {
+                signal.send(()).expect("the caller is waiting for the worker");
+                deliberate_failure().expect("a deliberate worker panic");
+            }
+            item
+        });
+        assert!(
+            matches!(result, Err(Error::WorkerPanic("parallel"))),
+            "a panic on a worker must be reported as an error: {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_worker_the_system_refuses_to_start_is_an_error() {
+        if std::env::var_os(CHILD).is_none() {
+            return in_child("par::tests::a_worker_the_system_refuses_to_start_is_an_error");
+        }
+        // Lowered in this child only, so the next thread it starts is refused with EAGAIN.
+        prlimit("--nproc=1");
+        let result = map(2, vec![0_u8, 1, 2], |item| {
+            first_item_is_slow(item);
+            item
+        });
+        assert!(
+            matches!(&result, Err(Error::Kv(flashkv::Error::Io(io))) if io.raw_os_error() == Some(EAGAIN)),
+            "a worker that cannot start must be reported: {result:?}"
+        );
+    }
+
+    /// Runs the test `name` of this binary in a child process, and checks that it passed.
+    fn in_child(name: &str) {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let output = Command::new(exe)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the test binary runs");
+        assert!(
+            output.status.success(),
+            "{name} failed in its child process:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn prlimit(limit: &str) {
+        let status = Command::new("prlimit")
+            .arg(format!("--pid={}", std::process::id()))
+            .arg(limit)
+            .status()
+            .expect("prlimit (util-linux) runs");
+        assert!(status.success(), "prlimit must lower the limit {limit}");
+    }
+}

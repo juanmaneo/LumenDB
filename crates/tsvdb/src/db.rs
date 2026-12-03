@@ -1231,3 +1231,30 @@ impl Db {
         Ok(self.kv.close()?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learn_skips_a_line_with_a_field_that_has_no_column() {
+        let opts = DbOptions {
+            kv: flashkv::DbOptions {
+                env: Arc::new(flashkv::memenv::MemEnv::new()),
+                background: false,
+                ..Default::default()
+            },
+            flush_points: 1_000_000,
+            chunk_points: 0,
+            ..Default::default()
+        };
+        let db = Db::open(Path::new("learn"), opts).expect("the database opens in memory");
+        db.write_points(&[Point::new("cpu")
+            .tag("host", "b")
+            .field("usage", FieldValue::Float(1.0))
+            .at(1)])
+            .expect("the point is written");
+        db.learn("cpu,host=b missing=2 5");
+        assert!(!db.fast.read().contains_key("cpu,host=b"));
+    }
+}
