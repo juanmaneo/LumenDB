@@ -802,7 +802,7 @@ impl Db {
         let st = self.state.lock();
         let mut cache = self.fast.write();
         for line in text.lines() {
-            let Some((series, names)) = fast::plain_fields(line) else {
+            let Some((series, fields)) = fast::plain_fields(line) else {
                 continue;
             };
             if (cache.len() >= fast::MAX_SERIES) | cache.contains_key(series) {
@@ -818,24 +818,25 @@ impl Db {
             else {
                 continue;
             };
-            let Some(slots) = names
+            let slots = fields
                 .iter()
-                .map(|field_name| {
+                .map(|(field_name, value)| {
                     let owned_name: Box<str> = (*field_name).into();
                     let &col = cols.get(&*owned_name)?;
-                    let &column_type = st.col_types.get(&col)?;
-                    let fast_type = fast::FastType::from_field_type(column_type)?;
-                    Some((owned_name, col, fast_type))
+                    Some((owned_name, col, fast::FastType::from_plain_value(value)))
                 })
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            // Duplicate fields and string columns stay on the validating parser path.
-            let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
-            if distinct {
-                cache.insert(series.into(), fast::Fields(slots));
-            }
+                .collect::<Option<Vec<_>>>();
+            let distinct = fields
+                .iter()
+                .map(|(name, _)| name)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == fields.len();
+            cache.extend(
+                slots
+                    .filter(|_| distinct)
+                    .map(|slots| (series.into(), fast::Fields(slots))),
+            );
         }
     }
 

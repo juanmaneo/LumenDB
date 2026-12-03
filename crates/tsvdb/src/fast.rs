@@ -16,7 +16,7 @@
 
 use crate::batch::{Batch, ColumnPoints};
 use crate::chunk::Column;
-use crate::lineproto::FieldType;
+
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -33,13 +33,12 @@ pub(crate) enum FastType {
 }
 
 impl FastType {
-    pub(crate) fn from_field_type(field_type: FieldType) -> Option<Self> {
-        match field_type {
-            FieldType::Float => Some(Self::Float),
-            FieldType::Int => Some(Self::Int),
-            FieldType::UInt => Some(Self::UInt),
-            FieldType::Bool => Some(Self::Bool),
-            FieldType::Str => None,
+    pub(crate) fn from_plain_value(value: &str) -> Self {
+        match value {
+            "t" | "T" | "true" | "True" | "TRUE" | "f" | "F" | "false" | "False" | "FALSE" => Self::Bool,
+            _ if value.ends_with('i') => Self::Int,
+            _ if value.ends_with('u') => Self::UInt,
+            _ => Self::Float,
         }
     }
 
@@ -332,13 +331,12 @@ pub(crate) fn segments(text: &str, size: usize) -> Vec<&str> {
     pieces
 }
 
-/// What `line`, if plain, says about its series: its text, and the names of
-/// its fields in the order they are in.
-pub(crate) fn plain_fields(line: &str) -> Option<(&str, Vec<&str>)> {
+/// What `line`, if plain, says about its series: its text, and its fields in order.
+pub(crate) fn plain_fields(line: &str) -> Option<(&str, Vec<(&str, &str)>)> {
     let (series, fields, _) = split(line)?;
-    let names = fields
+    let fields = fields
         .split(',')
-        .map(|f| f.split_once('=').map(|(name, _)| name))
+        .map(|field| field.split_once('='))
         .collect::<Option<Vec<_>>>()?;
-    Some((series, names))
+    Some((series, fields))
 }
