@@ -837,11 +837,7 @@ impl ClientServer {
         }
         let connections = std::mem::take(&mut *self.shared.conns.lock());
         for conn in connections.into_values() {
-            let closed = match conn.shutdown(Shutdown::Both) {
-                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
-                outcome => outcome,
-            };
-            record_error(&mut result, closed);
+            record_error(&mut result, ignore_disconnected(conn.shutdown(Shutdown::Both)));
         }
         let handlers: Vec<JoinHandle<io::Result<()>>> = self.handlers.lock().drain(..).collect();
         for handler in handlers {
@@ -858,6 +854,31 @@ impl Drop for ClientServer {
             // Drop cannot return the error; even stderr may be unavailable.
             let _ = writeln!(io::stderr(), "client server shutdown failed: {error}");
         }
+    }
+}
+
+fn reap_finished_handlers(handlers: &mut Vec<JoinHandle<io::Result<()>>>) -> io::Result<()> {
+    let mut index = 0;
+    while index < handlers.len() {
+        if handlers[index].is_finished() {
+            join_worker(handlers.swap_remove(index))??;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+fn signal_on_connection_error(shared: &Shared, result: &io::Result<()>) {
+    if result.is_err() {
+        shared.signal();
+    }
+}
+
+fn ignore_disconnected(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+        outcome => outcome,
     }
 }
 
@@ -900,14 +921,7 @@ fn accept_loop(
                 stream.set_nodelay(true)?;
                 let copy = stream.try_clone()?;
                 let mut active_handlers = handlers.lock();
-                let mut index = 0;
-                while index < active_handlers.len() {
-                    if active_handlers[index].is_finished() {
-                        join_worker(active_handlers.swap_remove(index))??;
-                    } else {
-                        index += 1;
-                    }
-                }
+                reap_finished_handlers(&mut active_handlers)?;
                 let id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
                 shared.conns.lock().insert(id, copy);
                 let connection_db = db.clone();
@@ -922,9 +936,7 @@ fn accept_loop(
                         connection_secret.as_ref(),
                     );
                     connection_shared.conns.lock().remove(&id);
-                    if result.is_err() {
-                        connection_shared.signal();
-                    }
+                    signal_on_connection_error(&connection_shared, &result);
                     result
                 }) {
                     Ok(handler) => active_handlers.push(handler),
@@ -1142,7 +1154,9 @@ impl ClusterClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_worker, record_error};
+    use super::{
+        ignore_disconnected, join_worker, reap_finished_handlers, record_error, signal_on_connection_error, Shared,
+    };
     use std::io;
 
     use std::thread;
@@ -1177,6 +1191,49 @@ mod tests {
         let first = result.expect_err("the failure must be kept");
         assert_eq!(first.kind(), io::ErrorKind::NotFound);
         assert_eq!(first.to_string(), "first failure");
+    }
+
+    #[test]
+    fn a_finished_panicked_handler_is_reported_while_reaping() {
+        let worker = thread::spawn(|| {
+            worker_failure().expect("test handler deliberately panics");
+            Ok::<(), io::Error>(())
+        });
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        let mut handlers = vec![worker];
+
+        let error = reap_finished_handlers(&mut handlers).expect_err("handler panic is reported");
+
+        assert_eq!(
+            error.to_string(),
+            "client worker panicked: test handler deliberately panics: \"worker failed\""
+        );
+        assert!(handlers.is_empty());
+    }
+
+    #[test]
+    fn connection_failure_signals_the_server_owner() {
+        let shared = Shared {
+            stop: std::sync::atomic::AtomicBool::new(false),
+            next_conn: std::sync::atomic::AtomicU64::new(0),
+            conns: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            down: parking_lot::Mutex::new(false),
+            down_changed: parking_lot::Condvar::new(),
+        };
+
+        signal_on_connection_error(&shared, &Err(io::Error::other("local connection failure")));
+
+        assert!(*shared.down.lock());
+    }
+
+    #[test]
+    fn shutdown_ignores_an_already_disconnected_connection() {
+        assert!(ignore_disconnected(Err(io::Error::from(io::ErrorKind::NotConnected))).is_ok());
+        let error = ignore_disconnected(Err(io::Error::other("local shutdown failure")))
+            .expect_err("a different shutdown error must propagate");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 
     #[test]
