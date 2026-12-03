@@ -1,6 +1,6 @@
 use lumen_cluster::client::{decode_token, encode_token, read_reply, read_request, ParseError, RuntimeError};
 use lumen_cluster::{Client, ClientServer, ClusterClient, ClusterOptions, Code, ReplicatedDb, Reply, Request};
-use raft::Secret;
+use raft::{AuthStream, Secret};
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -153,6 +153,16 @@ fn server_setup_errors_and_shutdown_are_public_results() -> Result<(), Box<dyn E
     assert!(Client::connect_with(authenticated.local_addr(), TIMEOUT, Some(&wrong)).is_err());
     let mut secure_client = Client::connect_with(authenticated.local_addr(), TIMEOUT, Some(&secret))?;
     assert_eq!(secure_client.call(&Request::Ping)?, Reply::Ok("PONG".to_string()));
+
+    let mut malformed_record = TcpStream::connect(authenticated.local_addr())?;
+    malformed_record.set_read_timeout(Some(TIMEOUT))?;
+    malformed_record.set_write_timeout(Some(TIMEOUT))?;
+    let authenticated_stream = AuthStream::connect(malformed_record.try_clone()?, &secret, "client")?;
+    assert!(authenticated_stream.is_authenticated());
+    drop(authenticated_stream);
+    malformed_record.write_all(&u32::MAX.to_le_bytes())?;
+    assert_eq!(malformed_record.read(&mut [0; 1])?, 0);
+
     authenticated.stop()?;
     authenticated.wait_shutdown();
     drop(secure_client);
