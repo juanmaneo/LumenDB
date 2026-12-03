@@ -1139,3 +1139,56 @@ impl ClusterClient {
         self.nodes.iter().map(|&addr| (addr, ask(addr))).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{join_worker, record_error};
+    use std::io;
+
+    use std::thread;
+
+    /// Not a literal, so that the panic below happens at run time.
+    fn worker_failure() -> Result<(), &'static str> {
+        Err("worker failed")
+    }
+
+    #[test]
+    fn record_error_keeps_the_first_and_chains_later_errors() {
+        let first = io::Error::new(io::ErrorKind::NotFound, "first failure");
+        let next = io::Error::new(io::ErrorKind::PermissionDenied, "next failure");
+        let mut result = Err(first);
+
+        record_error(&mut result, Err(next));
+
+        let combined = result.expect_err("both failures must be reported");
+        assert_eq!(combined.kind(), io::ErrorKind::NotFound);
+        assert_eq!(combined.to_string(), "first failure; next failure");
+    }
+
+    #[test]
+    fn join_worker_turns_an_expect_panic_into_an_io_error() {
+        let worker = thread::spawn(|| {
+            worker_failure().expect("the test worker deliberately fails");
+        });
+
+        let error = join_worker(worker).expect_err("worker panic must be returned");
+        assert_eq!(
+            error.to_string(),
+            "client worker panicked: the test worker deliberately fails: \"worker failed\""
+        );
+    }
+
+    #[test]
+    fn join_io_worker_reports_a_panic() {
+        let worker = thread::spawn(|| -> io::Result<()> {
+            worker_failure().expect("the test worker deliberately fails");
+            Ok(())
+        });
+
+        let error = join_worker(worker).expect_err("worker panic must be returned");
+        assert_eq!(
+            error.to_string(),
+            "client worker panicked: the test worker deliberately fails: \"worker failed\""
+        );
+    }
+}

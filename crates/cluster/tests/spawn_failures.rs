@@ -127,7 +127,18 @@ fn connect_once_the_child_is_short_of_descriptors(name: &str) {
                 .expect("the child reports its address");
         }
     };
-    let _connection = TcpStream::connect(addr).expect("the kernel accepts the connection");
+    // Refused only once the listener has already failed, which is the outcome under test.
+    let _connection = match TcpStream::connect(addr) {
+        Ok(connection) => Some(connection),
+        Err(error) => {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused,
+                "the kernel accepts the connection: {error}"
+            );
+            None
+        }
+    };
     let mut rest = String::new();
     stdout
         .read_to_string(&mut rest)
@@ -213,9 +224,12 @@ fn a_peer_whose_writer_cannot_start_fails_the_open() {
     let dir = scratch_dir(name);
     let transport = bind_then_refuse_threads();
     let peer: SocketAddr = "127.0.0.1:9".parse().expect("a socket address");
-    let Err(error) = ReplicatedDb::open_on(&dir, 1, transport, &[], &[(2, peer)], options()) else {
-        panic!("opening must fail when the writer of a peer cannot start");
-    };
+    let result = ReplicatedDb::open_on(&dir, 1, transport, &[], &[(2, peer)], options());
+    assert!(
+        result.is_err(),
+        "opening must fail when the writer of a peer cannot start"
+    );
+    let error = result.err().expect("the peer writer cannot start");
     assert_eq!(
         os_error(&error),
         Some(EAGAIN),
@@ -236,9 +250,12 @@ fn a_client_listener_whose_acceptor_cannot_start_fails() {
     // The node starts all its threads before the limit is lowered.
     let db = ReplicatedDb::open(&dir, 1, listen, &[1], &[], options()).expect("the node opens before the limit");
     refuse_new_threads();
-    let Err(error) = ClientServer::start_with(Arc::new(db), listen, Duration::from_secs(1), None) else {
-        panic!("starting the client server must fail when its acceptor thread cannot start");
-    };
+    let result = ClientServer::start_with(Arc::new(db), listen, Duration::from_secs(1), None);
+    assert!(
+        result.is_err(),
+        "starting the client server must fail when its acceptor thread cannot start"
+    );
+    let error = result.err().expect("the acceptor thread cannot start");
     assert_eq!(
         os_error(&error),
         Some(EAGAIN),
@@ -327,9 +344,12 @@ fn a_server_that_cannot_start_fails_the_open() {
     }
     let dir = scratch_dir(name);
     let transport = bind_then_refuse_threads();
-    let Err(error) = ReplicatedDb::open_on(&dir, 1, transport, &[], &[], options()) else {
-        panic!("opening must fail when the Raft server thread cannot start");
-    };
+    let result = ReplicatedDb::open_on(&dir, 1, transport, &[], &[], options());
+    assert!(
+        result.is_err(),
+        "opening must fail when the Raft server thread cannot start"
+    );
+    let error = result.err().expect("the Raft server thread cannot start");
     assert_eq!(
         os_error(&error),
         Some(EAGAIN),
