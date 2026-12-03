@@ -386,6 +386,19 @@ fn the_server_answers_connections() {
 }
 
 #[test]
+fn a_client_that_resets_its_connection_does_not_stop_the_server() {
+    let nodes = start("reset", 1);
+    let n = leader(&nodes);
+    let mut raw = TcpStream::connect(n.addr()).unwrap();
+    raw.write_all(b"PING\n").unwrap();
+    // Closing with the reply unread makes the kernel reset the connection.
+    assert_eq!(raw.peek(&mut [0u8; 1]).unwrap(), 1);
+    drop(raw);
+    assert_eq!(n.call(&Request::Ping), Reply::Ok("PONG".to_string()));
+    n.gate.stop().unwrap();
+}
+
+#[test]
 fn shutdown_wakes_the_owner() {
     let nodes = start("shutdown", 1);
     let n = leader(&nodes);
