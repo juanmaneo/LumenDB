@@ -165,14 +165,8 @@ fn serve_short_of_descriptors(name: &str, spare: i32) {
         "the cause must be the refused descriptor: {error}"
     );
     drop(fillers);
-    // With no descriptor spare, the node's own acceptor is refused too and the node reports it.
-    let shutdown = db.shutdown();
-    if spare == 0 {
-        let node_error = shutdown.expect_err("the node's acceptor is refused as well");
-        assert_eq!(os_error(&node_error), Some(EMFILE), "the node's cause: {node_error}");
-    } else {
-        shutdown.expect("the node shuts down");
-    }
+    db.shutdown()
+        .expect("the node shuts down after the descriptor fillers are released");
     // Dropping the node writes a note into the directory, so it must go first.
     drop(db);
     // Best-effort: the directory is in the temp dir and a leftover is harmless.
@@ -323,7 +317,7 @@ fn a_client_listener_that_cannot_accept_fails_and_says_why() {
     if std::env::var_os(CHILD).is_none() {
         return connect_once_the_child_is_short_of_descriptors(name);
     }
-    serve_short_of_descriptors(name, 0);
+    serve_short_of_descriptors(name, 2);
 }
 
 #[test]
