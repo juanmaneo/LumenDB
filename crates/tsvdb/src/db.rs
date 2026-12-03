@@ -1256,5 +1256,9 @@ mod tests {
             .expect("the point is written");
         db.learn("cpu,host=b missing=2 5");
         assert!(!db.fast.read().contains_key("cpu,host=b"));
+        // A line whose every field has its column is learnt in the same build:
+        // `learn` closes over the columns, and a path only another build takes is missed.
+        db.write_lines("cpu,host=b usage=2 6\n").expect("the line is written");
+        assert!(db.fast.read().contains_key("cpu,host=b"));
     }
 }

@@ -132,28 +132,67 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_panic_on_a_worker_is_an_error() {
+    /// What the work of a test does, so that every test goes through the one
+    /// closure below: `map` is generic over its closure, and a path that only
+    /// one closure takes is missed by the others.
+    #[derive(Clone, Copy)]
+    enum Policy {
+        /// Every item is quick, so no thread is worth starting.
+        Quick,
+        /// The first item is slow, the rest is shared with a worker.
+        Shared,
+        /// As `Shared`, and the worker panics on its item.
+        WorkerPanics,
+    }
+
+    fn run(threads: usize, policy: Policy) -> Result<Vec<u8>> {
         let main = thread::current().id();
         let (signal, worker_started) = mpsc::channel::<()>();
         let worker_started = Mutex::new(worker_started);
         let caller_waited = OnceLock::new();
-        let result = map(2, vec![0_u8, 1, 2], |item| {
-            first_item_is_slow(item);
-            if item != 0 && thread::current().id() == main {
-                // The caller takes an item only once a worker has started on one, so the worker is the one that panics.
-                caller_waited.get_or_init(|| {
-                    worker_started
-                        .lock()
-                        .recv_timeout(WORKER_START)
-                        .expect("a worker starts on an item")
-                });
-            } else if item != 0 {
-                signal.send(()).expect("the caller is waiting for the worker");
-                deliberate_failure().expect("a deliberate worker panic");
+        map(threads, vec![0_u8, 1, 2], |item| {
+            if !matches!(policy, Policy::Quick) {
+                first_item_is_slow(item);
+            }
+            if matches!(policy, Policy::WorkerPanics) && item != 0 {
+                if thread::current().id() == main {
+                    // The caller takes an item only once a worker has started on one, so the worker is the one that panics.
+                    caller_waited.get_or_init(|| {
+                        worker_started
+                            .lock()
+                            .recv_timeout(WORKER_START)
+                            .expect("a worker starts on an item")
+                    });
+                } else {
+                    signal.send(()).expect("the caller is waiting for the worker");
+                    deliberate_failure().expect("a deliberate worker panic");
+                }
             }
             item
-        });
+        })
+    }
+
+    #[test]
+    fn quick_items_are_done_on_the_calling_thread() {
+        let result = run(2, Policy::Quick);
+        assert!(matches!(&result, Ok(items) if items == &[0, 1, 2]), "{result:?}");
+    }
+
+    #[test]
+    fn the_rest_is_done_here_when_no_thread_is_allowed() {
+        let result = run(1, Policy::Shared);
+        assert!(matches!(&result, Ok(items) if items == &[0, 1, 2]), "{result:?}");
+    }
+
+    #[test]
+    fn the_rest_is_shared_with_a_worker_in_order() {
+        let result = run(2, Policy::Shared);
+        assert!(matches!(&result, Ok(items) if items == &[0, 1, 2]), "{result:?}");
+    }
+
+    #[test]
+    fn a_panic_on_a_worker_is_an_error() {
+        let result = run(2, Policy::WorkerPanics);
         assert!(
             matches!(result, Err(Error::WorkerPanic("parallel"))),
             "a panic on a worker must be reported as an error: {result:?}"
@@ -167,10 +206,7 @@ mod tests {
         }
         // Lowered in this child only, so the next thread it starts is refused with EAGAIN.
         prlimit("--nproc=1");
-        let result = map(2, vec![0_u8, 1, 2], |item| {
-            first_item_is_slow(item);
-            item
-        });
+        let result = run(2, Policy::Shared);
         assert!(
             matches!(&result, Err(Error::Kv(flashkv::Error::Io(io))) if io.raw_os_error() == Some(EAGAIN)),
             "a worker that cannot start must be reported: {result:?}"
