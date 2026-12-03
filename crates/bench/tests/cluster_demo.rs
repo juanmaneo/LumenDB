@@ -12,6 +12,19 @@ use failure::err;
 use scratch::tmp;
 
 #[test]
+fn the_cluster_demo_reports_preexisting_data_mismatch() {
+    let dir = tmp("demo-data-mismatch");
+    let db = tsvdb::Db::open(&dir.join("1").join("db"), tsvdb::DbOptions::default()).expect("open node data");
+    db.write_lines("cpu,host=seed usage=1 10")
+        .expect("seed divergent node data");
+    db.close().expect("close seeded node data");
+
+    let error = err(&format!("cluster-demo --packets 200 --flows 2 --dir {}", dir.display()));
+    assert_eq!(error, "replicated nodes do not hold the same data");
+    std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
+}
+
+#[test]
 fn the_cluster_demo_replicates_fails_over_and_reports_problems() {
     let dir = tmp("demo");
     let kept = dir.join("kept");
