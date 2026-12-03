@@ -509,8 +509,11 @@ impl Write for AuthStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive, server_handshake, Secret, NONCE};
+    use super::{derive, server_handshake, AuthStream, Secret, NONCE};
     use std::io::{self, Cursor, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
 
     /// Fails the write with the number `fail_at` (from 1); 0 never fails.
     struct FailOnWrite {
@@ -558,6 +561,25 @@ mod tests {
         let outcome = server_handshake(&mut Cursor::new(input), &mut writer, &secret(), "raft", NONCE_S);
         writer.flush().expect("the fake writer flushes");
         outcome.map(|_| ())
+    }
+
+    #[test]
+    fn accept_completes_an_authenticated_handshake() {
+        let secret = secret();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener has an address");
+        let server_secret = secret.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client connects");
+            AuthStream::accept(stream, &server_secret, "raft", Duration::from_secs(2))
+                .expect("server authenticates the client")
+        });
+
+        let stream = TcpStream::connect(address).expect("client connects");
+        let client = AuthStream::connect(stream, &secret, "raft").expect("client authenticates the server");
+
+        assert!(client.is_authenticated());
+        assert!(server.join().expect("server thread does not panic").is_authenticated());
     }
 
     #[test]
