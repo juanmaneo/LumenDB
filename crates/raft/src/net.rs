@@ -438,8 +438,9 @@ fn accept_loop(
                     }
                 }
             }
+            // (A non-blocking accept never sleeps in the kernel, so it is
+            // never interrupted by a signal: there is no EINTR to retry.)
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
@@ -540,6 +541,7 @@ mod tests {
     use crate::auth::AuthStream;
     use crate::message::Message;
     use crate::wire::encode;
+    use flashkv::log::frame;
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
     use std::io::Write;
@@ -563,10 +565,22 @@ mod tests {
         std::hint::black_box(Err::<(), &str>("deliberate")).expect("deliberate worker panic");
     }
 
+    /// One task type whether it panics or not: `spawn_worker` is generic over
+    /// the task, and a path that only one task type takes is missed by the others.
+    fn task(panics: bool) -> impl FnOnce() + Send + 'static {
+        move || {
+            if panics {
+                deliberate_panic();
+            }
+        }
+    }
+
     #[test]
     fn join_records_a_panicked_thread() {
         let shared = new_shared();
-        shared.join(std::thread::spawn(deliberate_panic));
+        shared.join(std::thread::spawn(task(false)));
+        assert!(shared.failure.lock().is_none(), "a quiet thread is no failure");
+        shared.join(std::thread::spawn(task(true)));
         assert!(
             matches!(shared.failure.lock().as_deref(), Some(Error::WorkerPanic(_))),
             "a panicked joined thread must be recorded as the failure"
@@ -580,7 +594,10 @@ mod tests {
     #[test]
     fn spawn_worker_records_a_panicking_task() {
         let shared = new_shared();
-        let worker = spawn_worker(shared.clone(), deliberate_panic).expect("worker spawns");
+        let quiet = spawn_worker(shared.clone(), task(false)).expect("worker spawns");
+        quiet.join().expect("the worker ends quietly");
+        assert!(shared.failure.lock().is_none(), "a quiet task is no failure");
+        let worker = spawn_worker(shared.clone(), task(true)).expect("worker spawns");
         worker.join().expect("the worker catches its own panic");
         assert!(
             matches!(shared.failure.lock().as_deref(), Some(Error::WorkerPanic(_))),
@@ -588,31 +605,85 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_loop_stops_when_the_inbox_is_disconnected() {
+    fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
-        let mut sender =
+        let sender =
             TcpStream::connect(listener.local_addr().expect("listener address is available")).expect("sender connects");
         let (receiver, _) = listener.accept().expect("listener accepts");
-        sender
-            .write_all(&encode(&Message::request_vote(1, 2, 3, 4, 5)))
-            .expect("sender writes a valid message");
+        (sender, receiver)
+    }
+
+    /// Runs `read_loop` over `bytes` and then the end of the stream, into an
+    /// inbox that is kept or already gone; the counters and what arrived.
+    fn read_all(bytes: &[u8], inbox_kept: bool) -> (Counters, Vec<Message>) {
+        let (mut sender, receiver) = connected_pair();
+        sender.write_all(bytes).expect("sender writes");
         sender.shutdown(Shutdown::Write).expect("sender closes its write half");
-        let input = AuthStream::plain(receiver);
-        let (inbox, disconnected) = mpsc::channel();
-        drop(disconnected);
+        let (inbox, received) = mpsc::channel();
+        let kept = inbox_kept.then_some(received);
         let counters = Counters::default();
+        super::read_loop(
+            AuthStream::plain(receiver),
+            &inbox,
+            NetOptions::default().max_frame,
+            &counters,
+        );
+        let messages = kept.map(|received| received.try_iter().collect()).unwrap_or_default();
+        (counters, messages)
+    }
 
-        super::read_loop(input, &inbox, NetOptions::default().max_frame, &counters);
-
-        assert_eq!(counters.received.load(Ordering::Relaxed), 0);
-        assert_eq!(counters.bad_frames.load(Ordering::Relaxed), 0);
+    fn counts(counters: &Counters) -> (u64, u64) {
+        (
+            counters.received.load(Ordering::Relaxed),
+            counters.bad_frames.load(Ordering::Relaxed),
+        )
     }
 
     #[test]
-    fn send_reports_a_disconnected_peer_queue() {
+    fn read_loop_delivers_frames_until_the_stream_ends() {
+        let message = Message::request_vote(1, 2, 3, 4, 5);
+        let (counters, messages) = read_all(&encode(&message), true);
+        assert_eq!(counts(&counters), (1, 0));
+        assert_eq!(messages, vec![message]);
+    }
+
+    #[test]
+    fn read_loop_stops_at_a_damaged_frame() {
+        let mut bytes = encode(&Message::request_vote(1, 2, 3, 4, 5));
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        let (counters, messages) = read_all(&bytes, true);
+        assert_eq!(counts(&counters), (0, 1));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn read_loop_stops_at_a_truncated_frame() {
+        let bytes = encode(&Message::request_vote(1, 2, 3, 4, 5));
+        let (counters, messages) = read_all(&bytes[..bytes.len() - 1], true);
+        assert_eq!(counts(&counters), (0, 0));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn read_loop_stops_at_a_message_it_cannot_decode() {
+        let mut bytes = Vec::new();
+        frame(&mut bytes, &[0xff]);
+        let (counters, messages) = read_all(&bytes, true);
+        assert_eq!(counts(&counters), (0, 1));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn read_loop_stops_when_the_inbox_is_disconnected() {
+        let (counters, messages) = read_all(&encode(&Message::request_vote(1, 2, 3, 4, 5)), false);
+        assert_eq!(counts(&counters), (0, 0));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn send_reports_a_full_then_a_disconnected_peer_queue() {
         let (queue, receiver) = mpsc::sync_channel(1);
-        drop(receiver);
         let (inbox_sender, inbox) = mpsc::channel();
         drop(inbox_sender);
         let mut peers = BTreeMap::new();
@@ -632,9 +703,13 @@ mod tests {
             threads: Mutex::new(Vec::new()),
         };
 
-        let result = transport.send(&Message::request_vote(1, 2, 3, 4, 5));
-
-        assert!(matches!(result, Err(SendError::Stopped { source: None })));
-        assert_eq!(transport.stats().dropped_unqueued, 1);
+        let message = Message::request_vote(1, 2, 3, 4, 5);
+        transport.send(&message).expect("the queue has room for one message");
+        let full = transport.send(&message);
+        assert!(matches!(full, Err(SendError::QueueFull { peer: 2 })), "{full:?}");
+        drop(receiver);
+        let gone = transport.send(&message);
+        assert!(matches!(gone, Err(SendError::Stopped { source: None })), "{gone:?}");
+        assert_eq!(transport.stats().dropped_unqueued, 2);
     }
 }

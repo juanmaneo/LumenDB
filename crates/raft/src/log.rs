@@ -331,23 +331,56 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::{Log, LogEntry};
-    use crate::error::Error;
+    use crate::error::{Error, LogError, Result};
 
-    #[test]
-    fn append_with_propagates_a_persistence_failure_and_keeps_the_log() {
-        let mut log = Log::new();
-        let result = log.append_with(&[LogEntry::new(1, 1, vec![1])], || Err(Error::NotConfigured));
-        assert!(matches!(result, Err(Error::NotConfigured)));
-        assert_eq!(log, Log::new());
+    /// One closure type for every persistence outcome: `append_with` and
+    /// `install_snapshot_with` are generic over it, and a path that only one
+    /// closure type takes is missed by the others.
+    fn persist(fails: bool) -> impl FnOnce() -> Result<()> {
+        move || match fails {
+            true => Err(Error::NotConfigured),
+            false => Ok(()),
+        }
     }
 
     #[test]
-    fn install_snapshot_with_propagates_a_persistence_failure_and_keeps_the_log() {
+    fn append_with_validates_persists_then_applies() {
         let mut log = Log::new();
-        log.append(&[LogEntry::new(1, 1, vec![1])]).expect("entry appends");
+        let gap = log.append_with(&[LogEntry::new(5, 1, vec![1])], persist(false));
+        assert!(matches!(gap, Err(Error::LogInconsistency(_))), "{gap:?}");
+        let failed = log.append_with(&[LogEntry::new(1, 1, vec![1])], persist(true));
+        assert!(matches!(failed, Err(Error::NotConfigured)), "{failed:?}");
+        assert_eq!(log, Log::new());
+        log.append_with(&[LogEntry::new(1, 1, vec![1])], persist(false))
+            .expect("the entry appends");
+        assert_eq!(log.last_index(), 1);
+    }
+
+    #[test]
+    fn install_snapshot_with_validates_persists_then_applies() {
+        let mut log = Log::new();
+        log.append(&[LogEntry::new(1, 1, vec![1]), LogEntry::new(2, 1, vec![2])])
+            .expect("entries append");
         let before = log.clone();
-        let result = log.install_snapshot_with(1, 1, vec![1], || Err(Error::NotConfigured));
-        assert!(matches!(result, Err(Error::NotConfigured)));
+        let below = log.install_snapshot_with(0, 1, vec![1], persist(false));
+        assert!(
+            matches!(
+                below,
+                Err(Error::LogInconsistency(LogError::NotAboveBase { index: 0, base: 0 }))
+            ),
+            "{below:?}"
+        );
+        let failed = log.install_snapshot_with(1, 1, vec![1], persist(true));
+        assert!(matches!(failed, Err(Error::NotConfigured)), "{failed:?}");
         assert_eq!(log, before);
+        // The snapshot agrees with entry 1, so entry 2 stays.
+        log.install_snapshot_with(1, 1, vec![1], persist(false))
+            .expect("the snapshot installs");
+        assert_eq!((log.base_index, log.last_index()), (1, 2));
+        // The snapshot disagrees with entry 2, so the log is emptied.
+        log.install_snapshot_with(2, 3, vec![1], persist(false))
+            .expect("the snapshot installs");
+        assert_eq!((log.base_index, log.last_index()), (2, 2));
+        assert!(log.is_empty());
     }
 }
