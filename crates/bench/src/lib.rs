@@ -11,13 +11,13 @@ use cluster::{ClientServer, ClusterClient, ClusterOptions, ReplicatedDb, Reply, 
 use flashkv::env::{FaultEnv, OsEnv};
 use flashkv::WriteBatch;
 use pcapfast::synth::{self, SynthOptions};
-use pcapfast::{parse_bytes, parse_file, Format, ParseOptions};
-use raft::{NetOptions, NodeId, Secret, ServerOptions, Transport};
+use pcapfast::{parse_file, Format, ParseOptions};
+use raft::{NodeId, Secret, ServerOptions};
 
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -123,14 +123,6 @@ commands:
       the replicas are voters at the start, default: the seed picks), with
       the safety properties checked after every event. A failing seed
       replays exactly with `--start SEED --seeds 1`
-  cluster-demo [--nodes N] [--packets N] [--flows N] [--dir DIR] [--timeout-ms N]
-      a tsvdb replicated by Raft, in this process: N nodes (default 3) on
-      loopback ports ingest a synthetic capture through the leader, and every
-      node must end up with the same data; then the leader is stopped, and the
-      others elect a new one and carry on. `--dir` keeps the nodes' files
-      (default: a temporary directory, removed afterwards); `--timeout-ms` is
-      how long to wait for an election, a write to be applied or the nodes to
-      catch up (default 10000)
   serve --id N --dir DIR --raft ADDR --client ADDR [--voters 1,2,3] [--peer ID=ADDR]...
         [--snapshot-every N] [--snapshot-chunk BYTES] [--timeout-ms N] [--secret-file FILE]
       run one node of a replicated tsvdb cluster, in this process, until a
@@ -700,178 +692,6 @@ fn vopr(a: &Args) -> Res<String> {
     })
 }
 
-/// Polls `f` for up to `limit`.
-fn wait_for<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
-    let start = Instant::now();
-    loop {
-        match f() {
-            Some(v) => return Some(v),
-            None if start.elapsed() >= limit => return None,
-            None => std::thread::sleep(Duration::from_millis(2)),
-        }
-    }
-}
-
-/// The only leader among `nodes`, once there is one.
-fn sole_leader(nodes: &[ReplicatedDb], limit: Duration) -> Option<&ReplicatedDb> {
-    wait_for(limit, || {
-        let mut leaders = nodes.iter().filter(|n| n.is_leader());
-        let first = leaders.next()?;
-        leaders.next().is_none().then_some(first)
-    })
-}
-
-fn cluster_demo(a: &Args) -> Res<String> {
-    a.check(&["nodes", "packets", "flows", "dir", "timeout-ms"])?;
-    let n = a.num::<u64>("nodes", 3)?;
-    if !(1..=7).contains(&n) {
-        return Err(Error::InvalidNodeCount { nodes: n });
-    }
-    let o = SynthOptions {
-        packets: a.num("packets", 20_000)?,
-        flows: a.num::<u32>("flows", 64)?,
-        ..SynthOptions::default()
-    };
-    let limit = Duration::from_millis(a.num("timeout-ms", 10_000)?);
-    let dir = match a.get("dir") {
-        Some(d) => PathBuf::from(d),
-        None => std::env::temp_dir().join(format!("lumendb-cluster-demo-{}", std::process::id())),
-    };
-    let mut capture = Vec::new();
-    synth::generate(&o, &mut capture)?;
-    let stats = parse_bytes(&capture, &ParseOptions::default())?;
-    let points = tsvdb::capture_points(&stats);
-
-    let ids: Vec<NodeId> = (1..=n).collect();
-    let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
-    let transports = ids
-        .iter()
-        .map(|_| Transport::bind(loopback, NetOptions::default()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let addrs: Vec<(NodeId, SocketAddr)> = ids
-        .iter()
-        .zip(&transports)
-        .map(|(&id, t)| (id, t.local_addr()))
-        .collect();
-    let opts = ClusterOptions {
-        raft: ServerOptions {
-            tick: Duration::from_millis(5),
-            snapshot_every: 0,
-            ..ServerOptions::default()
-        },
-        election_timeout: (20, 40),
-        ..ClusterOptions::default()
-    };
-    let mut nodes = Vec::new();
-    let opened = ids
-        .iter()
-        .zip(transports)
-        .try_for_each(|(&id, transport)| -> cluster::Result<()> {
-            nodes.push(ReplicatedDb::open_on(
-                &dir.join(id.to_string()),
-                id,
-                transport,
-                &ids,
-                &addrs,
-                opts.clone(),
-            )?);
-            Ok(())
-        });
-    let mut result = opened
-        .map_err(Error::from)
-        .and_then(|()| demo_run(&nodes, &points, limit));
-    for node in &nodes {
-        result = combine_results(result, node.shutdown().map_err(Into::into));
-    }
-    drop(nodes);
-    let cleanup = if a.get("dir").is_none() {
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(Error::DemoCleanup { path: dir, source }),
-        }
-    } else {
-        Ok(())
-    };
-    let report = combine_results(result, cleanup)?;
-    Ok(format!(
-        "{n} nodes on loopback, {} packets in {} flows: {} points to replicate\n{report}",
-        stats.packets,
-        stats.flows.len(),
-        points.len()
-    ))
-}
-
-/// The demo proper, on nodes that are up; nothing waits longer than `limit`.
-fn demo_run(nodes: &[ReplicatedDb], points: &[tsvdb::Point], limit: Duration) -> Res<String> {
-    let mut out = String::new();
-    let leader = sole_leader(nodes, limit).ok_or(Error::LeaderElectionTimeout)?;
-    out.push_str(&format!("node {} is the leader\n", leader.id()));
-    let t = Instant::now();
-    let batches: Vec<&[tsvdb::Point]> = points.chunks(2_000).collect();
-    let written = batches
-        .iter()
-        .map(|batch| leader.write_points(batch, limit))
-        .sum::<cluster::Result<usize>>()?;
-    out.push_str(&format!(
-        "wrote {written} of {} points in {} batches through node {} in {:.0} ms\n",
-        points.len(),
-        batches.len(),
-        leader.id(),
-        secs(t.elapsed()) * 1e3
-    ));
-    let applied = leader.stats().applied_index;
-    wait_for(limit, || {
-        nodes.iter().all(|n| n.stats().applied_index >= applied).then_some(())
-    })
-    .ok_or(Error::ReplicationTimeout)?;
-    if !same_data(nodes.iter())? {
-        return Err(Error::ReplicatedDataMismatch);
-    }
-    out.push_str(&format!(
-        "every node applied the log up to entry {applied}: true; same data on all: true\n"
-    ));
-    for node in nodes {
-        let top = query::top_flows(node.db(), i64::MIN, i64::MAX, 1)?;
-        let heaviest = top.first().map(|row| (&row.series, &row.value));
-        out.push_str(&format!("node {}: heaviest flow Ok({heaviest:?})\n", node.id()));
-    }
-    if nodes.len() < 3 {
-        out.push_str("(a failover needs at least 3 nodes)\n");
-        return Ok(out);
-    }
-    let old = leader.id();
-    leader.shutdown()?;
-    let survivors: Vec<&ReplicatedDb> = nodes.iter().filter(|n| n.id() != old).collect();
-    let next =
-        wait_for(limit, || survivors.iter().copied().find(|n| n.is_leader())).ok_or(Error::FailoverElectionTimeout)?;
-    out.push_str(&format!("stopped node {old}; the new leader is Some({})\n", next.id()));
-    let marker = tsvdb::Point::new("demo").field("failover", tsvdb::FieldValue::UInt(1));
-    let failover_written = next.write_points(&[marker], limit)?;
-    out.push_str(&format!(
-        "points written after the failover: Some(Some({failover_written}))\n"
-    ));
-    let target = next.stats().applied_index;
-    wait_for(limit, || {
-        survivors
-            .iter()
-            .all(|n| n.stats().applied_index >= target)
-            .then_some(())
-    })
-    .ok_or(Error::FailoverReplicationTimeout)?;
-    if !same_data(survivors.iter().copied())? {
-        return Err(Error::FailoverDataMismatch);
-    }
-    out.push_str(&format!("the {} survivors hold the same data: true\n", survivors.len()));
-    Ok(out)
-}
-
-/// Whether the databases of `nodes` hold exactly the same points.
-fn same_data<'a>(nodes: impl Iterator<Item = &'a ReplicatedDb>) -> Res<bool> {
-    let dumps = nodes.map(|node| node.db().dump()).collect::<tsvdb::Result<Vec<_>>>()?;
-    Ok(dumps.windows(2).all(|pair| pair[0] == pair[1]))
-}
-
 fn socket_addr(flag: &str, s: &str) -> Res<SocketAddr> {
     s.parse().map_err(|source| Error::InvalidAddress {
         flag: flag.to_string(),
@@ -1116,7 +936,6 @@ pub fn run(args: &[String]) -> Res<String> {
         Some("parse-bench") => parse_bench(&a),
         Some("crc-bench") => crc_bench(&a),
         Some("vopr") => vopr(&a),
-        Some("cluster-demo") => cluster_demo(&a),
         Some("serve") => serve(&a),
         Some("client") => client(&a),
         Some(other) => Err(Error::UnknownCommand {

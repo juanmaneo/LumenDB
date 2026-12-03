@@ -264,7 +264,6 @@ $B kv-bench --db /tmp/kv --ops 1000000 --sync 0                   # flashkv thro
 $B crc-bench                                                      # every CRC32C implementation
 $B gen-cpu /tmp/cpu.lp && $B tsdb-bench --db /tmp/tsdb --sync 0   # TSBS-like benchmark
 $B parse-bench /tmp/cap.pcapng                                    # pcapfast throughput
-$B cluster-demo                                                   # 3 replicated nodes, then a failover
 $B vopr --seeds 200                                               # Raft simulation
 ```
 

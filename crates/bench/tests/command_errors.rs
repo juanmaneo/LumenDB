@@ -111,15 +111,7 @@ fn cluster_and_simulator_flags_are_checked() {
         ("vopr --heal-ticks z", "--heal-ticks: invalid number \"z\""),
         ("vopr --replicas 0", "--replicas must be between 1 and 64"),
         ("vopr --replicas 65", "--replicas must be between 1 and 64"),
-        ("cluster-demo --nodes 0", "--nodes must be between 1 and 7"),
-        ("cluster-demo --nodes 8", "--nodes must be between 1 and 7"),
-        (
-            "cluster-demo --flows 99999999999",
-            "--flows: invalid number \"99999999999\"",
-        ),
-        ("cluster-demo --x 1", "unknown flag --x"),
     ] {
         assert_eq!(err(args), want, "{args}");
     }
-    assert!(err("cluster-demo --nodes x").contains("--nodes: invalid number"));
 }

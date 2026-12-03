@@ -1,4 +1,4 @@
-//! The replicated database: writes, reads, failover and the demo, through the public API.
+//! The replicated database: writes, reads and failover, through the public API.
 
 use flashkv::env::{FaultEnv, OsEnv};
 use lumen_cluster::*;

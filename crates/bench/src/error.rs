@@ -3,7 +3,6 @@
 use cluster::client::Code;
 use std::net::{AddrParseError, SocketAddr};
 use std::num::{ParseFloatError, ParseIntError};
-use std::path::PathBuf;
 
 /// The concrete parser used for a numeric command-line option.
 #[derive(Debug, thiserror::Error)]
@@ -86,8 +85,6 @@ pub enum Error {
     NonPositiveWorkload { hosts: u32, hours: u16, interval: i64 },
     #[error("--replicas must be between 1 and 64")]
     InvalidReplicaCount { replicas: u64 },
-    #[error("--nodes must be between 1 and 7")]
-    InvalidNodeCount { nodes: u64 },
     #[error("unknown client command {command:?}")]
     UnknownClientCommand { command: String },
     #[error("unknown command {command:?}\n\n{}", crate::USAGE)]
@@ -103,25 +100,6 @@ pub enum Error {
         #[source]
         primary: raft::sim::Error,
         additional: Box<[raft::sim::Error]>,
-    },
-
-    #[error("no leader was elected in time")]
-    LeaderElectionTimeout,
-    #[error("nodes did not apply the replicated log in time")]
-    ReplicationTimeout,
-    #[error("replicated nodes do not hold the same data")]
-    ReplicatedDataMismatch,
-    #[error("no leader was elected after the failover in time")]
-    FailoverElectionTimeout,
-    #[error("surviving nodes did not apply the failover write in time")]
-    FailoverReplicationTimeout,
-    #[error("surviving nodes do not hold the same data")]
-    FailoverDataMismatch,
-    #[error("removing demo directory {}: {source}", .path.display())]
-    DemoCleanup {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
     },
     #[error("announcing node: {source}")]
     AnnounceNode {
