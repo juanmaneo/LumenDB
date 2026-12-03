@@ -226,6 +226,16 @@ fn writer_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .to_string()
 }
 
+fn writer_outcome(writer: usize, outcome: std::thread::Result<tsvdb::Result<()>>) -> Res<()> {
+    match outcome {
+        Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
+        Err(payload) => Err(Error::WriterPanic {
+            writer,
+            message: writer_panic_message(&*payload),
+        }),
+    }
+}
+
 fn write_batches<F>(batches: &[String], writers: usize, write_batch: F) -> Res<()>
 where
     F: Fn(&str) -> tsvdb::Result<()> + Sync,
@@ -255,14 +265,7 @@ where
         // Join every worker even after a failure, so scope exit cannot rethrow
         // a panic from a worker whose handle was skipped.
         for (writer, handle) in handles {
-            let outcome = match handle.join() {
-                Ok(written) => written.map_err(|source| Error::WriterWrite { writer, source }),
-                Err(payload) => Err(Error::WriterPanic {
-                    writer,
-                    message: writer_panic_message(&*payload),
-                }),
-            };
-            result = combine_results(result, outcome);
+            result = combine_results(result, writer_outcome(writer, handle.join()));
         }
         result
     })
