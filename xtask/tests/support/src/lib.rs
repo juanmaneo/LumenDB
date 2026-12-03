@@ -37,6 +37,10 @@ impl Sandbox {
         };
         sandbox.script("git", "exec git --no-pager -c user.name=xtask -c user.email=xtask@example.invalid -c commit.gpgSign=false -c tag.gpgSign=false -c tag.forceSignAnnotated=false \"$@\"");
         sandbox.cargo("exit 0");
+        sandbox.script(
+            "hyperfine",
+            "printf 'hyperfine %s\\n' \"$*\" >> \"$XTASK_TEST_CALLS\"\n[ -z \"$XTASK_TEST_HYPERFINE_EXIT\" ] || exit \"$XTASK_TEST_HYPERFINE_EXIT\"",
+        );
         sandbox.write_base("calls", "");
         sandbox.write("Cargo.toml", "[workspace.package]\nversion = \"0.1.0\"\n\n[workspace.dependencies]\ncpu = { path = \"crates/cpu\", version = \"0.1.0\" }\nother = \"0.1.0\"\n");
         sandbox.write(
@@ -89,6 +93,7 @@ impl Sandbox {
             .env("CARGO_MANIFEST_DIR", self.repo.join("xtask"))
             .env("XTASK_CARGO", self.base.join("bin/cargo"))
             .env("XTASK_GIT", self.base.join("bin/git"))
+            .env("XTASK_HYPERFINE", self.base.join("bin/hyperfine"))
             .env("XTASK_TEST_CALLS", self.base.join("calls"))
             .env("XTASK_TEST_BASE", &self.base)
             .env("XTASK_PUBLISH_PAUSE_MS", "0")

@@ -77,6 +77,11 @@ pub enum Error {
         source: Box<ProcessFailure>,
         memory_kib: Option<u64>,
     },
+    #[error("`hyperfine {}` failed ({})", .source.args.join(" "), .source.status)]
+    HyperfineFailed {
+        #[source]
+        source: Box<ProcessFailure>,
+    },
     #[error("{instructions}")]
     MissingCargoTool {
         tool: &'static str,

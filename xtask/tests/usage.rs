@@ -6,7 +6,15 @@ fn usage_lists_the_available_commands() {
     for args in [&[][..], &["help"][..]] {
         let output = sandbox.xtask(args);
         success(&output);
-        for task in ["dev-check", "kani", "bench", "vopr", "release VERSION", "publish"] {
+        for task in [
+            "dev-check",
+            "kani",
+            "bench",
+            "perf",
+            "vopr",
+            "release VERSION",
+            "publish",
+        ] {
             assert!(stdout(&output).contains(task), "help must name {task}");
         }
     }

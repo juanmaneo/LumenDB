@@ -20,7 +20,7 @@ fn configuration_is_scoped_to_the_child_process() {
         &["dev-check", "--no-coverage"],
         &[("XTASK_CARGO", None), ("CARGO", Some(cargo_path.as_os_str()))],
     ));
-    for name in ["XTASK_CARGO", "XTASK_GIT", "XTASK_PUBLISH_PAUSE_MS"] {
+    for name in ["XTASK_CARGO", "XTASK_GIT", "XTASK_HYPERFINE", "XTASK_PUBLISH_PAUSE_MS"] {
         failure(
             &sandbox.xtask_with(&["help"], &[(name, Some(OsStr::from_bytes(b"\xff")))]),
             "not valid UTF-8",

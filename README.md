@@ -308,6 +308,7 @@ db.ingest_capture(&stats)?;
 | `cargo xtask dev-check --no-coverage` | the same with plain `cargo test` |
 | `cargo xtask kani` | the proofs, with virtual memory capped at 8 GiB |
 | `cargo xtask vopr [--seeds N]` | the Raft simulation in release mode |
+| `cargo xtask perf [--runs N]` | builds `bench` in release mode and times `crc-bench` with hyperfine |
 | `cargo xtask bench` | writes a 3.6 GB synthetic capture and runs `parse-bench` on it |
 | `cargo xtask release VERSION` | bumps every crate, releases the `Unreleased` section of [`CHANGELOG.md`](CHANGELOG.md) (the commit subjects since the last tag if it is empty), runs `dev-check` and a publish dry run, then commits and tags `vVERSION` |
 | `cargo xtask publish` | `cargo publish` of every crate of the tagged HEAD in dependency order, one a minute, waiting out crates.io's rate limit (published versions are skipped, so it can be rerun) |

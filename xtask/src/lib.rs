@@ -13,6 +13,8 @@
 //! - `bench`: generates a synthetic capture under `target/bench` and runs
 //!   `bench parse-bench` on it in release mode; `--min-mpps` turns it into a
 //!   regression gate.
+//! - `perf`: builds `bench` in release mode and times `bench crc-bench` with
+//!   hyperfine (`--runs N`, default [`PERF_RUNS`]).
 //! - `vopr`: runs `bench vopr` in release mode: the deterministic Raft
 //!   cluster simulation over many seeds, with crashes, torn writes, log bit
 //!   flips, partitions and message faults, checking the safety properties
@@ -32,7 +34,7 @@
 //! xtask never installs or touches git hooks, and never pushes: `release`
 //! and `publish` say what to push.
 //!
-//! Environment: `XTASK_CARGO` and `XTASK_GIT` replace cargo and git (the tests
+//! Environment: `XTASK_CARGO`, `XTASK_GIT` and `XTASK_HYPERFINE` replace cargo, git and hyperfine (the tests
 //! point them at fakes), `XTASK_PUBLISH_PAUSE_MS` replaces the pause of
 //! `publish`, and `SOURCE_DATE_EPOCH` fixes the release date (reproducible notes).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -55,6 +57,8 @@ tasks:
   bench [--packets N] [--min-mpps X]
                              generate a synthetic capture (default 4800000 packets, about
                              3.6 GB) in target/bench and benchmark parsing it (release build)
+  perf [--runs N]            build bench in release mode and time `bench crc-bench` with
+                             hyperfine (default 10 runs)
   vopr [--seeds N] [--start N] [--replicas N]
                              simulate Raft clusters under faults for N seeds (default 200,
                              release build); a failing seed prints how to replay it
@@ -89,6 +93,9 @@ const PUBLISH_PAUSE: Duration = Duration::from_secs(60);
 /// crates after the first five, which this covers with room to spare.
 const PUBLISH_RETRIES: u32 = 15;
 
+/// Default number of timed runs of `cargo xtask perf`.
+const PERF_RUNS: u64 = 10;
+
 /// Default number of seeds of `cargo xtask vopr`.
 const VOPR_SEEDS: u64 = 200;
 
@@ -113,6 +120,7 @@ const NO_KANI: &str = "cargo-kani is not installed: run `cargo install --locked 
 pub struct Ctx {
     cargo: String,
     git: String,
+    hyperfine: String,
     root: PathBuf,
     /// How long `publish` waits between crates, and before a retry.
     pause: Duration,
@@ -140,6 +148,7 @@ impl Ctx {
         Ok(Ctx {
             cargo,
             git: env_var("XTASK_GIT")?.unwrap_or_else(|| String::from("git")),
+            hyperfine: env_var("XTASK_HYPERFINE")?.unwrap_or_else(|| String::from("hyperfine")),
             root: manifest_dir
                 .parent()
                 .ok_or_else(|| Error::NoWorkspaceRoot {
@@ -220,6 +229,28 @@ impl Ctx {
             .map_err(|source| self.command_io(&self.cargo, args, source))?;
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
         Ok(output)
+    }
+
+    fn hyperfine(&self, args: &[&str]) -> Result<(), Error> {
+        println!("xtask: hyperfine {}", args.join(" "));
+        let status = Command::new(&self.hyperfine)
+            .args(args)
+            .current_dir(&self.root)
+            .status()
+            .map_err(|source| self.command_io(&self.hyperfine, args, source))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::HyperfineFailed {
+                source: Box::new(ProcessFailure::new(
+                    &self.hyperfine,
+                    &self.root,
+                    args,
+                    status,
+                    Vec::new(),
+                )),
+            })
+        }
     }
 
     /// Runs git with `args` in the root: its standard output.
@@ -364,6 +395,32 @@ fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
     parse.extend(min_mpps.iter().flat_map(|m| ["--min-mpps", m]));
     ctx.step(&[&run[..], &parse].concat())?;
     Ok("bench: done\n".into())
+}
+
+fn perf(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
+    let mut runs = PERF_RUNS.to_string();
+    let mut it = args.iter();
+    while let Some(&flag) = it.next() {
+        let value = it
+            .next()
+            .ok_or_else(|| Error::MissingFlagValue { flag: flag.to_owned() })?;
+        if flag != "--runs" {
+            return Err(Error::UnknownFlag {
+                task: "perf",
+                flag: flag.to_owned(),
+            });
+        }
+        value.parse::<u64>().map_err(|source| Error::InvalidInteger {
+            flag: flag.to_owned(),
+            value: value.to_string(),
+            source,
+        })?;
+        runs = value.to_string();
+    }
+    ctx.step(&["build", "--release", "-q", "-p", "lumen-bench"])?;
+    let command = format!("{} crc-bench", ctx.root.join("target/release/bench").display());
+    ctx.hyperfine(&["--runs", &runs, &command])?;
+    Ok("perf: done\n".into())
 }
 
 fn vopr(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
@@ -602,6 +659,7 @@ pub fn run(args: &[String], ctx: &Ctx) -> Result<String, Error> {
         ["dev-check", "--no-coverage"] => dev_check(ctx, true),
         ["kani"] => kani(ctx),
         ["bench", rest @ ..] => bench(ctx, rest),
+        ["perf", rest @ ..] => perf(ctx, rest),
         ["vopr", rest @ ..] => vopr(ctx, rest),
         ["release", rest @ ..] => release(ctx, rest),
         ["publish"] => publish(ctx),
