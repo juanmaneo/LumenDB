@@ -8,10 +8,14 @@
 //! The descriptor limit is never lowered to none: the child has to open one
 //! more file when it exits. Instead every unused descriptor below the limit is
 //! taken by a filler that the test drops before it ends.
+//!
+//! These tests live in the server test binary, so that the server code they
+//! reach is measured together with the rest of its tests.
 
 use lumen_raft::node::Config;
-use lumen_raft::server::{Server, ServerOptions, StateMachine};
+use lumen_raft::server::{Error, Server, ServerOptions, StateMachine};
 use lumen_raft::storage::MemoryStorage;
+use lumen_raft::Error as RaftError;
 use lumen_raft::{LogEntry, NetOptions, Node, Snapshot, Transport};
 use std::convert::Infallible;
 use std::fs::{self, File};
@@ -24,6 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "LUMEN_SPAWN_CHILD";
+/// The path of these tests in the test binary, which `--exact` needs.
+const MODULE: &str = "spawn_failures::";
 /// The line in which a child reports the address it listens on.
 const LISTEN: &str = "LUMEN_LISTEN ";
 /// The Linux error of a thread or process that the user may not start.
@@ -35,7 +41,7 @@ const EMFILE: i32 = 24;
 fn in_child(name: &str) {
     let exe = std::env::current_exe().expect("the test binary has a path");
     let output = Command::new(exe)
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("{MODULE}{name}"), "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .output()
         .expect("the test binary runs");
@@ -137,10 +143,10 @@ impl StateMachine for Gate {
 }
 
 /// A started single-node server, so that its threads already exist.
-fn started_server() -> Server<Infallible> {
+fn started_server(opts: ServerOptions) -> Server<Infallible> {
     let transport = Transport::bind(listen(), NetOptions::default()).expect("the transport binds before the limit");
     let node = Node::new(Config::cluster(1, vec![1]), MemoryStorage::new()).expect("the node is valid");
-    Server::start(node, transport, Nothing, ServerOptions::default()).expect("the server starts before the limit")
+    Server::start(node, transport, Nothing, opts).expect("the server starts before the limit")
 }
 
 #[test]
@@ -191,9 +197,12 @@ fn a_server_whose_peer_writer_cannot_start_refuses_the_peer() {
     if std::env::var_os(CHILD).is_none() {
         return in_child(name);
     }
-    let server = started_server();
-    refuse_new_threads();
+    let server = started_server(ServerOptions::default());
     let peer: SocketAddr = "127.0.0.1:9".parse().expect("a socket address");
+    server
+        .set_peer(3, peer)
+        .expect("a peer is set while its writer can start");
+    refuse_new_threads();
     let error = server
         .set_peer(2, peer)
         .expect_err("setting a peer must fail when its writer cannot start");
@@ -201,6 +210,11 @@ fn a_server_whose_peer_writer_cannot_start_refuses_the_peer() {
         error.io_error().and_then(io::Error::raw_os_error),
         Some(EAGAIN),
         "the cause must be the refused thread: {error}"
+    );
+    server.shutdown().expect("a refused writer does not fail the transport");
+    assert!(
+        matches!(server.set_peer(2, peer), Err(Error::Raft(RaftError::Stopped))),
+        "a stopped server refuses peers"
     );
 }
 
@@ -232,7 +246,12 @@ fn a_server_whose_transport_cannot_accept_stops_and_says_why() {
     if std::env::var_os(CHILD).is_none() {
         return connect_once_the_child_refuses_descriptors(name);
     }
-    let server = started_server();
+    // A tick longer than the test keeps the loop waiting on its inbox, so that it
+    // learns of the failure from the inbox disconnecting.
+    let server = started_server(ServerOptions {
+        tick: Duration::from_secs(3600),
+        ..ServerOptions::default()
+    });
     let _fillers = leave_descriptors(0);
     // The parent connects only now: the connection must be accepted by a listener that cannot.
     println!("{LISTEN}{}", server.local_addr());
@@ -310,7 +329,7 @@ fn a_server_busy_in_its_state_machine_stops_once_the_transport_has_failed() {
 fn connect_once_the_child_refuses_descriptors(name: &str) {
     let exe = std::env::current_exe().expect("the test binary has a path");
     let mut child = Command::new(exe)
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("{MODULE}{name}"), "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

@@ -445,39 +445,68 @@ impl<E: std::error::Error + Send + Sync + 'static> Inner<E> {
 #[cfg(test)]
 mod tests {
     use super::{Error, Inner, Server, ServerOptions, State, StateMachine};
-    use crate::error::WorkerPanic;
+    use crate::error::{Error as RaftError, WorkerPanic};
     use crate::net::{NetOptions, SendError, Transport};
     use crate::node::{Config, Node};
-    use crate::storage::{MemoryStorage, Snapshot, Storage};
+    use crate::storage::{FileStorage, MemoryStorage, Snapshot, Storage};
     use crate::LogEntry;
+    use flashkv::memenv::MemEnv;
     use parking_lot::{Condvar, Mutex};
     use std::io;
+    use std::net::TcpStream;
+    use std::path::Path;
+    use std::process::Command;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::thread;
+    use std::time::{Duration, Instant};
 
-    struct Idle;
+    /// Marks the child process in which a test runs under a lowered thread limit.
+    const CHILD: &str = "LUMEN_SERVER_UNIT_CHILD";
+    /// The Linux error of a thread that the user may not start.
+    const EAGAIN: i32 = 11;
 
-    impl StateMachine for Idle {
-        type Error = io::Error;
-        fn apply(&mut self, _: &LogEntry) -> Result<(), io::Error> {
-            Ok(())
-        }
-        fn restore(&mut self, _: &Snapshot) -> Result<(), io::Error> {
-            Ok(())
-        }
-        fn snapshot(&mut self) -> Result<Vec<u8>, io::Error> {
-            Ok(Vec::new())
+    /// The state machine call that fails, if any.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fails {
+        Nothing,
+        Apply,
+        Restore,
+        Snapshot,
+    }
+
+    struct App(Fails);
+
+    impl App {
+        fn outcome(&self, call: Fails) -> Result<(), io::Error> {
+            if self.0 == call {
+                Err(io::Error::other(format!("{call:?} fails")))
+            } else {
+                Ok(())
+            }
         }
     }
 
-    fn inner(node: Node, opts: ServerOptions) -> Arc<Inner<io::Error>> {
+    impl StateMachine for App {
+        type Error = io::Error;
+        fn apply(&mut self, _: &LogEntry) -> Result<(), io::Error> {
+            self.outcome(Fails::Apply)
+        }
+        fn restore(&mut self, _: &Snapshot) -> Result<(), io::Error> {
+            self.outcome(Fails::Restore)
+        }
+        fn snapshot(&mut self) -> Result<Vec<u8>, io::Error> {
+            self.outcome(Fails::Snapshot).map(|()| Vec::new())
+        }
+    }
+
+    fn inner(node: Node, app: Fails, opts: ServerOptions) -> Arc<Inner<io::Error>> {
         let transport = Transport::bind("127.0.0.1:0".parse().expect("address parses"), NetOptions::default())
             .expect("transport binds");
         Arc::new(Inner {
             node,
             transport,
-            app: Mutex::new(Box::new(Idle)),
+            app: Mutex::new(Box::new(App(app))),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -485,8 +514,17 @@ mod tests {
         })
     }
 
-    #[test]
-    fn tick_compacts_after_restoring_and_applying() {
+    /// A single node that becomes the leader on its first tick.
+    fn eager(id: u64) -> Config {
+        Config {
+            election_timeout_min: 1,
+            election_timeout_max: 1,
+            ..Config::single(id)
+        }
+    }
+
+    /// A single node whose storage starts with a snapshot at index 1.
+    fn node_after_a_snapshot() -> Node {
         let storage = MemoryStorage::new();
         storage
             .install_snapshot(Arc::new(Snapshot {
@@ -494,17 +532,11 @@ mod tests {
                 ..Snapshot::default()
             }))
             .expect("the initial snapshot persists");
-        let cfg = Config {
-            election_timeout_min: 1,
-            election_timeout_max: 1,
-            ..Config::single(1)
-        };
-        let node = Node::new(cfg, storage).expect("node starts with a snapshot");
-        let opts = ServerOptions {
-            snapshot_every: 1,
-            ..ServerOptions::default()
-        };
-        let server_inner = inner(node, opts);
+        Node::new(eager(1), storage).expect("node starts with a snapshot")
+    }
+
+    /// Elects the node on a first tick, then proposes one entry and ticks again.
+    fn tick_with_one_proposal(server_inner: &Inner<io::Error>) -> (u64, Result<(), Error<io::Error>>) {
         server_inner
             .tick()
             .expect("the first tick restores the snapshot and elects a leader");
@@ -512,9 +544,21 @@ mod tests {
             .node
             .propose(vec![1])
             .expect("the leader accepts application data");
-        server_inner
-            .tick()
-            .expect("the next tick applies and compacts the entry");
+        (index, server_inner.tick())
+    }
+
+    fn every(entries: u64) -> ServerOptions {
+        ServerOptions {
+            snapshot_every: entries,
+            ..ServerOptions::default()
+        }
+    }
+
+    #[test]
+    fn tick_compacts_after_restoring_and_applying() {
+        let server_inner = inner(node_after_a_snapshot(), Fails::Nothing, every(1));
+        let (index, ticked) = tick_with_one_proposal(&server_inner);
+        ticked.expect("the next tick applies and compacts the entry");
         assert_eq!(
             server_inner.node.snapshot_index(),
             index,
@@ -523,10 +567,140 @@ mod tests {
     }
 
     #[test]
+    fn tick_stops_on_a_failed_restore() {
+        let server_inner = inner(node_after_a_snapshot(), Fails::Restore, every(0));
+        let error = server_inner.tick().expect_err("the stored snapshot cannot be restored");
+        assert!(matches!(error, Error::App(_)), "got {error}");
+    }
+
+    #[test]
+    fn tick_stops_on_a_failed_apply() {
+        let server_inner = inner(node_after_a_snapshot(), Fails::Apply, every(0));
+        let (_, ticked) = tick_with_one_proposal(&server_inner);
+        let error = ticked.expect_err("the committed entry cannot be applied");
+        assert!(matches!(error, Error::App(_)), "got {error}");
+    }
+
+    #[test]
+    fn tick_stops_on_a_failed_snapshot_and_keeps_the_log() {
+        let server_inner = inner(node_after_a_snapshot(), Fails::Snapshot, every(1));
+        let (_, ticked) = tick_with_one_proposal(&server_inner);
+        let error = ticked.expect_err("the state machine cannot serialize its state");
+        assert!(matches!(error, Error::App(_)), "got {error}");
+        assert_eq!(
+            server_inner.node.snapshot_index(),
+            1,
+            "nothing is compacted without the state"
+        );
+    }
+
+    #[test]
+    fn tick_stops_on_a_storage_failure_of_the_node() {
+        let env = MemEnv::new();
+        let storage =
+            FileStorage::open_with_env(Arc::new(env.clone()), Path::new("/node")).expect("a fresh store opens");
+        let node = Node::new(eager(1), storage).expect("node starts");
+        let server_inner = inner(node, Fails::Nothing, every(0));
+        env.fail_after(0);
+        let error = server_inner.tick().expect_err("the election cannot be made durable");
+        assert!(matches!(error, Error::Raft(RaftError::Storage(_))), "got {error}");
+    }
+
+    #[test]
+    fn tick_stops_on_a_failed_compaction_after_applying() {
+        let env = MemEnv::new();
+        let storage =
+            FileStorage::open_with_env(Arc::new(env.clone()), Path::new("/node")).expect("a fresh store opens");
+        let node = Node::new(eager(1), storage).expect("node starts");
+        let server_inner = inner(node, Fails::Nothing, every(2));
+        server_inner.tick().expect("the first tick elects a leader");
+        let index = server_inner
+            .node
+            .propose(vec![1])
+            .expect("the leader accepts application data");
+        env.fail_after(0);
+        let error = server_inner.tick().expect_err("the snapshot cannot be stored");
+        assert!(matches!(error, Error::Raft(RaftError::Storage(_))), "got {error}");
+        assert_eq!(
+            server_inner.state.lock().applied,
+            index,
+            "the entry was applied before the compaction failed"
+        );
+    }
+
+    #[test]
+    fn shutdown_of_a_quiet_server_succeeds() {
+        let server = Server {
+            inner: inner(
+                Node::new(Config::single(1), MemoryStorage::new()).expect("node starts"),
+                Fails::Nothing,
+                ServerOptions::default(),
+            ),
+            thread: Mutex::new(Some(thread::spawn(|| {}))),
+        };
+        server.shutdown().expect("nothing failed");
+    }
+
+    #[test]
+    fn shutdown_reports_a_failed_transport() {
+        let name = "server::tests::shutdown_reports_a_failed_transport";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("the test binary has a path");
+            let output = Command::new(exe)
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary runs");
+            assert!(
+                output.status.success(),
+                "{name} failed in its child process:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let server = Server {
+            inner: inner(
+                Node::new(Config::single(1), MemoryStorage::new()).expect("node starts"),
+                Fails::Nothing,
+                ServerOptions::default(),
+            ),
+            thread: Mutex::new(None),
+        };
+        // From now on this process may start no thread: the acceptor cannot
+        // start a reader for the connection below, which fails the transport.
+        let status = Command::new("prlimit")
+            .arg(format!("--pid={}", std::process::id()))
+            .arg("--nproc=1")
+            .status()
+            .expect("prlimit (util-linux) runs");
+        assert!(status.success(), "prlimit must lower the thread limit");
+        let _connection = TcpStream::connect(server.local_addr()).expect("the kernel accepts the connection");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.transport().failure().is_none() {
+            assert!(Instant::now() < deadline, "the transport must fail");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let error = server
+            .shutdown()
+            .expect_err("shutdown must report the transport failure");
+        assert!(
+            matches!(&error, Error::Failed(cause) if matches!(&**cause, Error::Transport(_))),
+            "got {error}"
+        );
+        assert_eq!(
+            error.io_error().and_then(io::Error::raw_os_error),
+            Some(EAGAIN),
+            "the cause must be the refused thread: {error}"
+        );
+    }
+
+    #[test]
     fn shutdown_records_a_panicked_server_thread() {
         let server = Server {
             inner: inner(
                 Node::new(Config::single(1), MemoryStorage::new()).expect("node starts"),
+                Fails::Nothing,
                 ServerOptions::default(),
             ),
             thread: Mutex::new(Some(thread::spawn(|| {
@@ -550,17 +724,9 @@ mod tests {
         cfg.election_timeout_min = 1;
         cfg.election_timeout_max = 1;
         let node = Node::new(cfg, MemoryStorage::new()).expect("node starts");
-        let server_inner = inner(node, ServerOptions::default());
+        let server_inner = inner(node, Fails::Nothing, ServerOptions::default());
         server_inner.transport.shutdown().expect("transport stops");
         let error = server_inner.tick().expect_err("the pre-vote cannot be sent");
         assert!(matches!(error, Error::Send(SendError::Stopped { .. })));
-    }
-
-    #[test]
-    fn idle_state_machine_accepts_everything() {
-        let mut app = Idle;
-        app.apply(&LogEntry::new(1, 1, Vec::new())).expect("apply succeeds");
-        app.restore(&Snapshot::default()).expect("restore succeeds");
-        assert!(app.snapshot().expect("snapshot succeeds").is_empty());
     }
 }

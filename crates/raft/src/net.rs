@@ -701,8 +701,10 @@ mod tests {
     #[test]
     fn zero_write_timeout_is_counted_as_an_outbound_connection_error() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
-        let mut options = NetOptions::default();
-        options.write_timeout = Duration::ZERO;
+        let options = NetOptions {
+            write_timeout: Duration::ZERO,
+            ..NetOptions::default()
+        };
         let transport =
             Transport::bind("127.0.0.1:0".parse().expect("local address parses"), options).expect("transport binds");
         transport

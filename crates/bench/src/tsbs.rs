@@ -562,12 +562,10 @@ mod tests {
 
     #[test]
     fn writer_panic_payloads_are_converted_to_errors() {
-        let borrowed = std::panic::catch_unwind(|| std::panic::panic_any("borrowed panic"))
-            .expect_err("the borrowed panic payload is captured");
-        let owned = std::panic::catch_unwind(|| std::panic::panic_any(String::from("owned panic")))
-            .expect_err("the owned panic payload is captured");
-        let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8))
-            .expect_err("the non-text panic payload is captured");
+        // The payloads a panic carries, as `JoinHandle::join` hands them over.
+        let borrowed: Box<dyn std::any::Any + Send> = Box::new("borrowed panic");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned panic"));
+        let other: Box<dyn std::any::Any + Send> = Box::new(7_u8);
         assert_eq!(writer_panic_message(&*borrowed), "borrowed panic");
         assert_eq!(writer_panic_message(&*owned), "owned panic");
         assert_eq!(writer_panic_message(&*other), "non-string panic payload");

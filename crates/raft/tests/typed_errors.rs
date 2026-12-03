@@ -239,6 +239,22 @@ fn an_application_panic_stops_the_worker_and_wakes_waiters() {
 }
 
 #[test]
+fn a_proposal_to_a_follower_is_refused_without_stopping_the_server() {
+    let follower = Config {
+        election_timeout_min: 1_000_000,
+        election_timeout_max: 1_000_000,
+        ..Config::cluster(1, vec![1, 2])
+    };
+    let server = start(Node::new(follower, MemoryStorage::new()).unwrap(), App::Healthy, 0);
+    assert!(matches!(
+        server.propose(b"command".to_vec()),
+        Err(server::Error::Raft(Error::NotLeader(None)))
+    ));
+    assert!(server.failure().is_none(), "a refused proposal is not a failure");
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn synchronous_storage_failure_is_sticky_without_publishing_the_proposal() {
     let env = MemEnv::new();
     let storage = FileStorage::open_with_env(Arc::new(env.clone()), Path::new("/typed-server")).unwrap();

@@ -12,6 +12,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod spawn_failures;
+
 const LONG: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
@@ -397,6 +399,11 @@ fn a_transfer_that_does_not_complete_is_reported() {
         leader.transfer_leadership(target_id, Duration::from_millis(20)),
         Err(Error::Raft(RaftError::Timeout))
     ));
+    // The timed-out transfer is still pending: a new one must start from none, so
+    // that seeing it pending proves the waiter below holds it.
+    wait_until("the timed-out transfer to end", || {
+        leader.node().transferring().is_none().then_some(())
+    });
 
     thread::scope(|scope| {
         let waiter = scope.spawn(|| leader.transfer_leadership(target_id, LONG));
