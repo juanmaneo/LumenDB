@@ -592,8 +592,8 @@ mod tests {
             writer_failure().expect("test writer deliberately panics");
             Ok(())
         };
-        write_batches(&[], 1, &writer).expect("an empty batch list finishes normally");
-        let error = write_batches(&batches, 1, &writer).expect_err("writer panic is returned as a benchmark error");
+        write_batches(&[], 1, writer).expect("an empty batch list finishes normally");
+        let error = write_batches(&batches, 1, writer).expect_err("writer panic is returned as a benchmark error");
 
         assert!(
             matches!(&error, Error::WriterPanic { writer: 0, message } if message == "test writer deliberately panics: \"writer failed\""),
