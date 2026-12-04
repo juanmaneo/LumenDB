@@ -172,3 +172,58 @@ fn server_setup_errors_and_shutdown_are_public_results() -> Result<(), Box<dyn E
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(coverage)]
+#[test]
+fn coverage_client_accept_faults_are_reached_through_the_public_api() {
+    let configured = std::env::var_os("LUMEN_CLUSTER_COVERAGE_FAULT");
+    if configured.is_none() {
+        for fault in ["listener.accept", "client.reap-handler-error"] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "coverage_client_accept_faults_are_reached_through_the_public_api",
+                ])
+                .env("LUMEN_CLUSTER_COVERAGE_FAULT", fault)
+                .status()
+                .expect("coverage child starts");
+            assert!(status.success(), "coverage child failed for {fault}");
+        }
+        return;
+    }
+
+    let fault = configured
+        .expect("child receives a fault name")
+        .to_string_lossy()
+        .into_owned();
+    let dir = std::env::temp_dir().join(format!("cluster-coverage-client-{}", std::process::id()));
+    let mut options = ClusterOptions::default();
+    options.db.kv.background = false;
+    let db = Arc::new(
+        ReplicatedDb::open(&dir, 1, loopback(), &[1], &[], options).expect("database opens for coverage fault"),
+    );
+    let server = ClientServer::start(db.clone(), loopback(), TIMEOUT).expect("client server starts");
+
+    if fault == "listener.accept" {
+        let mut client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects after interruption");
+        assert_eq!(
+            client.call(&Request::Ping).expect("accept loop retries"),
+            Reply::Ok("PONG".to_string())
+        );
+        drop(client);
+        server.stop().expect("interrupted accept is retried");
+    } else {
+        let client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects before reaper fault");
+        server.wait_shutdown();
+        drop(client);
+        let error = server
+            .stop()
+            .expect_err("the injected completed-handler error propagates");
+        assert!(error.to_string().contains("coverage-injected failure"), "{error}");
+    }
+
+    db.shutdown().expect("database shuts down after coverage fault");
+    drop(server);
+    drop(db);
+    std::fs::remove_dir_all(dir).expect("coverage database directory is removed");
+}

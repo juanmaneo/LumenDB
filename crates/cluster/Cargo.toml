@@ -13,6 +13,7 @@ description = "A tsvdb replicated by Raft: writes go through the leader's log, e
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
 
 [dependencies]
 raft.workspace = true

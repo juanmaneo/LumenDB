@@ -599,3 +599,31 @@ fn a_connection_that_has_not_authenticated_passes_bytes_as_they_are() {
     assert_eq!(&got, b"ping");
     s.flush().expect("flush");
 }
+
+#[cfg(coverage)]
+#[test]
+fn coverage_final_proof_write_failure_reaches_public_accept() {
+    if std::env::var_os("LUMEN_RAFT_AUTH_COVERAGE_FAULT").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+            .args(["--exact", "coverage_final_proof_write_failure_reaches_public_accept"])
+            .env("LUMEN_RAFT_AUTH_COVERAGE_FAULT", "auth.server-final-proof-write")
+            .status()
+            .expect("coverage child starts");
+        assert!(status.success(), "coverage child failed");
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+    let address = listener.local_addr().expect("listener address");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("client connects");
+        AuthStream::accept(stream, &secret(), "test", LONG).map(drop)
+    });
+    let stream = TcpStream::connect(address).expect("connect to accepting side");
+    assert!(AuthStream::connect(stream, &secret(), "test").is_err());
+    let error = server
+        .join()
+        .expect("accepting thread does not panic")
+        .expect_err("coverage fault fails the final proof write");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}

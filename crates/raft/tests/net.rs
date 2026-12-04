@@ -442,3 +442,52 @@ fn a_zero_timeout_fails_the_connect_and_is_counted_not_fatal() {
         );
     }
 }
+
+#[cfg(coverage)]
+#[test]
+fn coverage_socket_faults_reach_public_transport_paths() {
+    let configured = std::env::var_os("LUMEN_RAFT_NET_COVERAGE_FAULT");
+    if configured.is_none() {
+        for fault in ["inbound.accept", "outbound.connect", "outbound.set_nodelay"] {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args(["--exact", "coverage_socket_faults_reach_public_transport_paths"])
+                .env("LUMEN_RAFT_NET_COVERAGE_FAULT", fault)
+                .status()
+                .expect("coverage child starts");
+            assert!(status.success(), "coverage child failed for {fault}");
+        }
+        return;
+    }
+
+    let fault = configured
+        .expect("child receives a fault name")
+        .to_string_lossy()
+        .into_owned();
+    if fault == "inbound.accept" {
+        let receiver = transport(fast());
+        let sender = transport(fast());
+        sender.set_peer(2, receiver.local_addr()).expect("register receiver");
+        sender.send(&vote(1, 2, 1)).expect("queue message");
+        assert_eq!(
+            receiver
+                .recv_timeout(LONG)
+                .expect("receiver stays available")
+                .expect("message arrives after interrupted accept"),
+            vote(1, 2, 1)
+        );
+        sender.shutdown().expect("sender shuts down");
+        receiver.shutdown().expect("receiver shuts down");
+    } else {
+        let peer = TcpListener::bind(local()).expect("bind peer");
+        let sender = transport(fast());
+        sender
+            .set_peer(2, peer.local_addr().expect("peer address"))
+            .expect("register peer");
+        sender.send(&vote(1, 2, 1)).expect("queue message");
+        wait_until("injected connect error is counted", || {
+            sender.stats().connect_errors > 0
+        });
+        assert!(sender.failure().is_none(), "delivery failures are not fatal");
+        sender.shutdown().expect("sender shuts down");
+    }
+}

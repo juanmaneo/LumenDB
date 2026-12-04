@@ -78,6 +78,10 @@ impl SocketFaults {
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
         }
+        #[cfg(coverage)]
+        if let Some(error) = coverage_fault(_operation) {
+            return Err(error);
+        }
         action()
     }
 
@@ -87,6 +91,22 @@ impl SocketFaults {
             .lock()
             .insert(operation, io::Error::new(kind, "injected socket failure"));
     }
+}
+
+#[cfg(coverage)]
+fn coverage_fault(operation: &'static str) -> Option<io::Error> {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let requested = std::env::var_os("LUMEN_CLUSTER_COVERAGE_FAULT")?;
+    if requested != std::ffi::OsStr::new(operation) {
+        return None;
+    }
+    if CLAIMED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(match operation {
+        "listener.accept" => io::Error::from(io::ErrorKind::Interrupted),
+        _ => io::Error::other("coverage-injected failure"),
+    })
 }
 
 fn configure_listener(listener: &TcpListener, faults: &SocketFaults) -> io::Result<SocketAddr> {
@@ -920,6 +940,19 @@ impl Drop for ClientServer {
 }
 
 fn reap_finished_handlers(handlers: &mut Vec<JoinHandle<io::Result<()>>>) -> io::Result<()> {
+    #[cfg(coverage)]
+    if let Some(error) = coverage_fault("client.reap-handler-error") {
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let worker_release = release.clone();
+        handlers.push(thread::spawn(move || {
+            drop(worker_release.wait());
+            Err(error)
+        }));
+        let injected_index = handlers.len() - 1;
+        while !handlers[injected_index].is_finished() {
+            drop(release.wait());
+        }
+    }
     let mut index = 0;
     while index < handlers.len() {
         if handlers[index].is_finished() {

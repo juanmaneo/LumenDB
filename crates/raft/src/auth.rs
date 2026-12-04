@@ -48,6 +48,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+#[cfg(coverage)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -341,6 +343,36 @@ fn client_handshake(
     Ok(Session::new(secret, purpose, &nonce_s, &nonce_c, false))
 }
 
+#[cfg(coverage)]
+fn coverage_fault(operation: &'static str) -> Option<io::Error> {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let requested = std::env::var_os("LUMEN_RAFT_AUTH_COVERAGE_FAULT")?;
+    if requested != std::ffi::OsStr::new(operation) || CLAIMED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "coverage-injected proof write failure",
+    ))
+}
+
+#[cfg(coverage)]
+struct CoverageWrite<'a>(&'a mut dyn Write);
+
+#[cfg(coverage)]
+impl Write for CoverageWrite<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(error) = coverage_fault("auth.server-final-proof-write") {
+            return Err(error);
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// The accepting side of [`client_handshake`].
 fn server_handshake(
     r: &mut dyn Read,
@@ -356,7 +388,14 @@ fn server_handshake(
     if !same(&theirs, &derive(secret, purpose, "client proof", &nonce_s, &nonce_c)) {
         return Err(denied());
     }
-    w.write_all(&derive(secret, purpose, "server proof", &nonce_s, &nonce_c))?;
+    let proof = derive(secret, purpose, "server proof", &nonce_s, &nonce_c);
+    #[cfg(coverage)]
+    {
+        let mut writer = CoverageWrite(w);
+        writer.write_all(&proof)?;
+    }
+    #[cfg(not(coverage))]
+    w.write_all(&proof)?;
     Ok(Session::new(secret, purpose, &nonce_s, &nonce_c, true))
 }
 
@@ -670,5 +709,22 @@ mod tests {
         let error = handshake(hello(&other), 0).expect_err("the proof is for another secret");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         handshake(hello(&secret()), 0).expect("the right proof is accepted");
+    }
+
+    #[cfg(coverage)]
+    #[test]
+    fn coverage_writer_ignores_unmatched_faults_and_flushes_its_inner_writer() {
+        let variable = "LUMEN_RAFT_AUTH_COVERAGE_FAULT";
+        let previous = std::env::var_os(variable);
+        std::env::set_var(variable, "auth.server-final-proof-write");
+        assert!(super::coverage_fault("auth.other-operation").is_none());
+        let mut output = Cursor::new(Vec::new());
+        super::CoverageWrite(&mut output)
+            .flush()
+            .expect("flush delegates to the inner writer");
+        match previous {
+            Some(value) => std::env::set_var(variable, value),
+            None => std::env::remove_var(variable),
+        }
     }
 }

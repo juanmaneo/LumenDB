@@ -55,6 +55,10 @@ impl SocketFaults {
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
         }
+        #[cfg(coverage)]
+        if let Some(error) = coverage_fault(_operation) {
+            return Err(error);
+        }
         action()
     }
 
@@ -64,6 +68,20 @@ impl SocketFaults {
             .lock()
             .insert(operation, io::Error::new(kind, "injected socket failure"));
     }
+}
+
+#[cfg(coverage)]
+fn coverage_fault(operation: &'static str) -> Option<io::Error> {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let requested = std::env::var_os("LUMEN_RAFT_NET_COVERAGE_FAULT")?;
+    if requested != std::ffi::OsStr::new(operation) || CLAIMED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(if operation == "inbound.accept" {
+        io::Error::from(io::ErrorKind::Interrupted)
+    } else {
+        io::Error::other("coverage-injected socket failure")
+    })
 }
 
 fn bind_listener(addr: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
@@ -585,7 +603,9 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
 /// Opens a connection to `addr`; with a secret, one that has passed the
 /// handshake.
 fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters, faults: &SocketFaults) -> io::Result<AuthStream> {
-    let stream = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
+    let stream = faults.run("outbound.connect", || {
+        TcpStream::connect_timeout(&addr, opts.connect_timeout)
+    })?;
     configure_outbound_stream(stream, opts, counters, faults)
 }
 
