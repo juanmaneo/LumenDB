@@ -498,12 +498,15 @@ impl AuthStream {
         })
     }
 
+    /// `set_timeout` is a plain function pointer so that every caller shares one
+    /// compiled copy of this body; a generic closure would give each caller its
+    /// own copy, and the error paths of the public one could never be reached.
     fn accept_with_timeout_reset(
         stream: TcpStream,
         secret: &Secret,
         purpose: &str,
         timeout: Duration,
-        mut set_timeout: impl FnMut(&TcpStream, Option<Duration>) -> io::Result<()>,
+        set_timeout: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
     ) -> io::Result<AuthStream> {
         set_timeout(&stream, Some(timeout))?;
         let (mut r, mut w) = (&stream, &stream);
@@ -724,6 +727,39 @@ mod tests {
 
         assert!(client.is_authenticated());
         assert!(server.join().expect("server thread does not panic").is_authenticated());
+    }
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener has an address");
+        let client = TcpStream::connect(address).expect("client connects");
+        let (server, _) = listener.accept().expect("server accepts");
+        (server, client)
+    }
+
+    #[test]
+    fn accept_rejects_a_zero_handshake_timeout() {
+        let (server, _client) = connected_pair();
+        let error = AuthStream::accept(server, &secret(), "raft", Duration::ZERO)
+            .err()
+            .expect("a zero timeout cannot be set on a socket");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn accept_fails_when_the_client_leaves_before_the_handshake() {
+        let (server, client) = connected_pair();
+        drop(client);
+        assert!(AuthStream::accept(server, &secret(), "raft", Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn connect_fails_against_a_server_with_another_secret() {
+        let (server, client) = connected_pair();
+        let other = Secret::new(b"another secret of 16 bytes").expect("secret is long enough");
+        let server_thread = thread::spawn(move || AuthStream::accept(server, &other, "raft", Duration::from_secs(2)));
+        assert!(AuthStream::connect(client, &secret(), "raft").is_err());
+        assert!(server_thread.join().expect("server thread does not panic").is_err());
     }
 
     #[test]
