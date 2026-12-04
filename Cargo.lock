@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lumen-cluster",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-cluster"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lumen-flashkv",
  "lumen-raft",
@@ -90,11 +90,11 @@ dependencies = [
 
 [[package]]
 name = "lumen-cpu"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "lumen-flashkv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lumen-cpu",
  "parking_lot",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-pcapfast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memmap2",
  "parking_lot",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-raft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lumen-flashkv",
  "parking_lot",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-tsvdb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lumen-flashkv",
  "lumen-pcapfast",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "proofs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lumen-flashkv",
  "lumen-raft",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
