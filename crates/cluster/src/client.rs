@@ -1008,15 +1008,20 @@ fn record_error(result: &mut io::Result<()>, next: io::Result<()>) {
 
 fn join_worker<T>(worker: JoinHandle<T>) -> io::Result<T> {
     worker.join().map_err(|payload| {
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string panic payload");
         io::Error::other(RuntimeError::WorkerPanic {
-            message: message.to_owned(),
+            message: panic_message(&*payload).to_owned(),
         })
     })
+}
+
+// Not generic: a generic body would be instantiated per worker type, and a
+// payload kind that only one instantiation sees would leave regions uncovered.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload")
 }
 
 /// Accepts connections until told to stop, a thread for each.
