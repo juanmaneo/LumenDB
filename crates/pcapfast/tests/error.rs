@@ -1,4 +1,4 @@
-use pcapfast::Error;
+use lumen_pcapfast::Error;
 use std::error::Error as _;
 use std::io;
 

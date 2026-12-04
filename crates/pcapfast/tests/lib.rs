@@ -1,5 +1,5 @@
-use pcapfast::synth;
-use pcapfast::*;
+use lumen_pcapfast::synth;
+use lumen_pcapfast::*;
 
 #[test]
 fn reexports_are_usable() {

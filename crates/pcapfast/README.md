@@ -1,4 +1,4 @@
-# pcapfast
+# lumen-pcapfast
 
 The zero-copy, multithreaded pcap / pcapng parser of
 [LumenDB](https://github.com/juanmaneo/LumenDB).

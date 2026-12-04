@@ -1,5 +1,5 @@
-use pcapfast::pcapng::*;
-use pcapfast::synth::{write_ng_block, write_ng_epb, write_ng_idb, write_ng_shb, write_ng_spb};
+use lumen_pcapfast::pcapng::*;
+use lumen_pcapfast::synth::{write_ng_block, write_ng_epb, write_ng_idb, write_ng_shb, write_ng_spb};
 
 fn sample(be: bool) -> Vec<u8> {
     let mut v = Vec::new();

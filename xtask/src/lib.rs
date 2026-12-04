@@ -77,7 +77,7 @@ Nothing is ever pushed: release and publish print the git push to run.
 const PUBLISH_ORDER: [&str; 7] = [
     "lumen-cpu",
     "lumen-flashkv",
-    "pcapfast",
+    "lumen-pcapfast",
     "lumen-raft",
     "tsvdb",
     "lumen-cluster",

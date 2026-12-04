@@ -49,8 +49,8 @@ dependencies = [
  "lumen-cluster",
  "lumen-cpu",
  "lumen-flashkv",
+ "lumen-pcapfast",
  "lumen-raft",
- "pcapfast",
  "thiserror",
  "tsvdb",
 ]
@@ -75,6 +75,15 @@ name = "lumen-flashkv"
 version = "0.1.0"
 dependencies = [
  "lumen-cpu",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
+name = "lumen-pcapfast"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
  "parking_lot",
  "thiserror",
 ]
@@ -124,15 +133,6 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "pcapfast"
-version = "0.1.0"
-dependencies = [
- "memmap2",
- "parking_lot",
- "thiserror",
 ]
 
 [[package]]
@@ -263,8 +263,8 @@ name = "tsvdb"
 version = "0.1.0"
 dependencies = [
  "lumen-flashkv",
+ "lumen-pcapfast",
  "parking_lot",
- "pcapfast",
  "thiserror",
 ]
 

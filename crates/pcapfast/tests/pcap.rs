@@ -1,6 +1,6 @@
-use pcapfast::pcap::*;
+use lumen_pcapfast::pcap::*;
 mod support;
-use pcapfast::synth::{write_pcap_header, write_pcap_record};
+use lumen_pcapfast::synth::{write_pcap_header, write_pcap_record};
 
 fn file(big_endian: bool, nanos: bool, recs: &[(u64, &[u8])]) -> Vec<u8> {
     let mut v = Vec::new();

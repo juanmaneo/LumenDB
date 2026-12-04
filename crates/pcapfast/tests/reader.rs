@@ -1,9 +1,9 @@
-use pcapfast::reader::*;
+use lumen_pcapfast::reader::*;
 use std::fs::File;
 use std::time::Duration;
 mod support;
-use pcapfast::synth::{frame, SynthOptions};
-use pcapfast::synth::{generate, write_ng_epb, write_ng_idb, write_ng_shb, write_pcap_header, write_pcap_record};
+use lumen_pcapfast::synth::{frame, SynthOptions};
+use lumen_pcapfast::synth::{generate, write_ng_epb, write_ng_idb, write_ng_shb, write_pcap_header, write_pcap_record};
 
 fn synth(format: Format, nanos: bool, be: bool, packets: u64) -> Vec<u8> {
     let o = SynthOptions {

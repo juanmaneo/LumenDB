@@ -1,6 +1,6 @@
-use pcapfast::packet::flow_key;
-use pcapfast::synth::*;
-use pcapfast::Format;
+use lumen_pcapfast::packet::flow_key;
+use lumen_pcapfast::synth::*;
+use lumen_pcapfast::Format;
 use std::io::{self, Write};
 
 #[test]

@@ -1,4 +1,4 @@
-use pcapfast::flow::*;
+use lumen_pcapfast::flow::*;
 use std::hash::BuildHasher;
 use std::hash::Hasher;
 use std::net::IpAddr;

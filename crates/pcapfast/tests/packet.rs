@@ -1,5 +1,5 @@
-use pcapfast::packet::*;
-use pcapfast::FlowKey;
+use lumen_pcapfast::packet::*;
+use lumen_pcapfast::FlowKey;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const PORTS: [u8; 4] = [0x04, 0xd2, 0x00, 0x50]; // 1234 -> 80
