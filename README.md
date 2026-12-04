@@ -19,7 +19,7 @@ keep the short names (`use flashkv::Db`, through `package = "lumen-flashkv"`).
 | [`tsvdb`](crates/tsvdb) (`lumen-tsvdb`) | columnar TSDB on flashkv | InfluxDB v3 (IOx), Gorilla, Akumuli, QuestDB | [![crates.io](https://img.shields.io/crates/v/lumen-tsvdb.svg)](https://crates.io/crates/lumen-tsvdb) [![docs.rs](https://img.shields.io/docsrs/lumen-tsvdb)](https://docs.rs/lumen-tsvdb) |
 | [`cluster`](crates/cluster) (`lumen-cluster`) | tsvdb replicated by raft | TigerBeetle, CockroachDB | [![crates.io](https://img.shields.io/crates/v/lumen-cluster.svg)](https://crates.io/crates/lumen-cluster) [![docs.rs](https://img.shields.io/docsrs/lumen-cluster)](https://docs.rs/lumen-cluster) |
 | [`bench`](crates/bench) (`lumen-bench`) | command line, binary `bench`: generate, ingest, query, benchmark, run and drive a cluster | — | [![crates.io](https://img.shields.io/crates/v/lumen-bench.svg)](https://crates.io/crates/lumen-bench) [![docs.rs](https://img.shields.io/docsrs/lumen-bench)](https://docs.rs/lumen-bench) |
-| [`xtask`](xtask) | `cargo xtask dev-check` / `kani` / `vopr` / `bench` / `release` / `publish` | cargo-xtask | not published |
+| [`xtask`](xtask) | `cargo xtask dev-check` / `security-check` / `install-hooks` / `kani` / `vopr` / `bench` / `release` / `publish` | cargo-xtask | not published |
 | [`proofs`](proofs) | kani model-checking harnesses | — | not published |
 
 ## Architecture
@@ -312,17 +312,27 @@ db.ingest_capture(&stats)?;
 | `cargo xtask bench` | writes a 3.6 GB synthetic capture and runs `parse-bench` on it |
 | `cargo xtask release VERSION` | bumps every crate, releases the `Unreleased` section of [`CHANGELOG.md`](CHANGELOG.md) (the commit subjects since the last tag if it is empty), runs `dev-check` and a publish dry run, then commits and tags `vVERSION` |
 | `cargo xtask publish` | `cargo publish` of every crate of the tagged HEAD in dependency order, one a minute, waiting out crates.io's rate limit (published versions are skipped, so it can be rerun) |
+| `cargo xtask security-check` | `cargo audit` and `cargo deny check`, under the policy of [`deny.toml`](deny.toml); the advisories that `deny.toml` accepts are passed to `cargo audit --ignore` (needs network access to fetch the RustSec advisory database) |
+| `cargo xtask install-hooks` | sets `core.hooksPath` to [`.githooks`](.githooks) in this clone, so the pre-push hook runs `security-check` before every push |
 
 Nothing is pushed: a release is `cargo xtask release 0.2.0`,
 `cargo xtask publish`, then `git push origin HEAD v0.2.0`.
+
+**Pre-push hook**: run `cargo xtask install-hooks` once in each clone. From
+then on, `git push` runs `cargo xtask security-check` first and aborts the push
+if it fails. Skip it once with `git push --no-verify`. The hook runs `cargo`
+from the `PATH` of the git that runs it: a GUI git client may not see
+`~/.cargo/bin`, and then every push is refused.
 
 `SOURCE_DATE_EPOCH` fixes the release date for reproducibility.
 `XTASK_CARGO` and `XTASK_GIT` select executables; `XTASK_PUBLISH_PAUSE_MS`
 overrides the default 60-second publishing interval (shorter intervals may hit
 registry rate limits). Publishing prints Cargo's stderr after each attempt.
 
-Prerequisites: `cargo install cargo-llvm-cov` and
-`cargo install --locked kani-verifier && cargo kani setup`.
+Prerequisites: `cargo install cargo-llvm-cov`,
+`cargo install --locked kani-verifier && cargo kani setup`, and
+`cargo install --locked cargo-audit cargo-deny` (for `security-check`, and so
+for the pre-push hook).
 
 **Coverage policy**: 100% of lines and regions in every file, binaries
 included, enforced by `dev-check`. Tests go through the public API from each
