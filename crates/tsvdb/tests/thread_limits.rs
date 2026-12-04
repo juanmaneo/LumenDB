@@ -6,11 +6,11 @@ mod child;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+use lumen_tsvdb::compact::Compactor;
+use lumen_tsvdb::Db;
 use scratch::{opts, Scratch};
 use std::sync::Arc;
 use std::time::Duration;
-use tsvdb::compact::Compactor;
-use tsvdb::Db;
 
 /// The text of the refusal of the operating system (EAGAIN).
 const REFUSED: &str = "os error 11";

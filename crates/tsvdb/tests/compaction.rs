@@ -1,7 +1,7 @@
+use lumen_tsvdb::{Agg, Db, DbOptions, FieldValue, Point, Query};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tsvdb::{Agg, Db, DbOptions, FieldValue, Point, Query};
 
 fn options() -> DbOptions {
     DbOptions {
@@ -18,7 +18,7 @@ fn options() -> DbOptions {
 }
 
 #[test]
-fn compaction_preserves_query_results_and_skips_small_partitions() -> tsvdb::Result<()> {
+fn compaction_preserves_query_results_and_skips_small_partitions() -> lumen_tsvdb::Result<()> {
     let db = Db::open(Path::new("compaction-public-api"), options())?;
     for (timestamp, value) in [(1, 1.0), (2, 2.0), (1, 7.0)] {
         for host in ["a", "b"] {
@@ -32,7 +32,7 @@ fn compaction_preserves_query_results_and_skips_small_partitions() -> tsvdb::Res
     db.write_points(&[Point::new("cpu")
         .tag("host", "a")
         .field("usage", FieldValue::Float(3.0))
-        .at(10 * tsvdb::partition::HOUR_NS)])?;
+        .at(10 * lumen_tsvdb::partition::HOUR_NS)])?;
     db.flush()?;
 
     let query = Query::new("cpu", "usage").filter("host", "a");
@@ -47,7 +47,7 @@ fn compaction_preserves_query_results_and_skips_small_partitions() -> tsvdb::Res
 }
 
 #[test]
-fn rollup_writes_windowed_aggregates_as_a_new_measurement() -> tsvdb::Result<()> {
+fn rollup_writes_windowed_aggregates_as_a_new_measurement() -> lumen_tsvdb::Result<()> {
     let db = Db::open(Path::new("rollup-public-api"), options())?;
     let points: Vec<Point> = (0i32..6)
         .map(|index| {
@@ -75,9 +75,9 @@ fn rollup_writes_windowed_aggregates_as_a_new_measurement() -> tsvdb::Result<()>
 }
 
 #[test]
-fn background_compactor_can_be_stopped_through_its_public_handle() -> tsvdb::Result<()> {
+fn background_compactor_can_be_stopped_through_its_public_handle() -> lumen_tsvdb::Result<()> {
     let db = Arc::new(Db::open(Path::new("background-compactor-public-api"), options())?);
-    let compactor = tsvdb::compact::Compactor::start(Arc::clone(&db), Duration::from_secs(3600))?;
+    let compactor = lumen_tsvdb::compact::Compactor::start(Arc::clone(&db), Duration::from_secs(3600))?;
     let completed_passes = compactor.stop()?;
     assert!(completed_passes >= 1, "the worker completes an initial pass");
     drop(db);

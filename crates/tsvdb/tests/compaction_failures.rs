@@ -1,13 +1,13 @@
 mod support;
 
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::chunk::{Chunk, ChunkStats};
+use lumen_tsvdb::compact::Compactor;
+use lumen_tsvdb::partition::encode_bucket;
+use lumen_tsvdb::{Db, DbOptions, FieldType, FieldValue};
 use std::sync::Arc;
 use std::time::Duration;
 use support::{db_path, options, PanicOnAppend};
-use tsvdb::chunk::{Chunk, ChunkStats};
-use tsvdb::compact::Compactor;
-use tsvdb::partition::encode_bucket;
-use tsvdb::{Db, DbOptions, FieldType, FieldValue};
 
 /// A chunk of column 0 in partition `bucket`, as the store keeps it.
 fn data_key(bucket: i64, seq: u64) -> Vec<u8> {

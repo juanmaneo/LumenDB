@@ -8,12 +8,12 @@ mod points;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+use lumen_tsvdb::chunk::{ChunkStats, Num, Numbers};
+use lumen_tsvdb::partition::encode_bucket;
+use lumen_tsvdb::tags::Series;
+use lumen_tsvdb::{Agg, Db, Error, FieldValue, Query};
 use points::cpu;
 use scratch::{opts, Scratch};
-use tsvdb::chunk::{ChunkStats, Num, Numbers};
-use tsvdb::partition::encode_bucket;
-use tsvdb::tags::Series;
-use tsvdb::{Agg, Db, Error, FieldValue, Query};
 
 /// The key of a chunk: `D`, the column, the partition and the sequence number.
 fn data_key(column: u64, bucket: i64, seq: u64) -> Vec<u8> {

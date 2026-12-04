@@ -7,11 +7,11 @@ mod points;
 mod scratch;
 
 use flashkv::log;
+use lumen_tsvdb::{Db, FieldValue, Point, Query};
 use points::cpu;
 use scratch::{opts, Scratch};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tsvdb::{Db, FieldValue, Point, Query};
 
 fn gen_name(gen: u64) -> String {
     format!("{gen:016x}.tswal")

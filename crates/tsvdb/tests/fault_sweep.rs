@@ -9,9 +9,9 @@ mod scratch;
 
 use busy::{copy_into, exercise, template};
 use flashkv::env::{Env, FaultEnv, OsEnv};
+use lumen_tsvdb::{Db, DbOptions, Query};
 use scratch::{opts, Scratch};
 use std::sync::Arc;
-use tsvdb::{Db, DbOptions, Query};
 
 fn faulty_opts(env: Arc<dyn Env>) -> DbOptions {
     let mut o = opts();

@@ -1,4 +1,4 @@
-use tsvdb::partition::{decode_bucket, encode_bucket, Partitioner, HOUR_NS};
+use lumen_tsvdb::partition::{decode_bucket, encode_bucket, Partitioner, HOUR_NS};
 
 #[test]
 fn public_partitioner_handles_buckets_and_bounds() {

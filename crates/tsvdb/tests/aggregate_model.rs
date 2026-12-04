@@ -7,11 +7,11 @@ mod points;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+use lumen_tsvdb::partition::Partitioner;
+use lumen_tsvdb::{query, Agg, Align, Db, FieldValue, Fill, Point, Query};
 use points::cpu;
 use scratch::{opts, Scratch};
 use std::collections::BTreeMap;
-use tsvdb::partition::Partitioner;
-use tsvdb::{query, Agg, Align, Db, FieldValue, Fill, Point, Query};
 
 /// The values that the points of a column were last written with.
 type Truth = BTreeMap<(String, &'static str), BTreeMap<i64, FieldValue>>;

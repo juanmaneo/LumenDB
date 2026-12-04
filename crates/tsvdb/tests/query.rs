@@ -1,7 +1,7 @@
+use lumen_tsvdb::query::{evaluate, top_n};
+use lumen_tsvdb::{Agg, Align, Db, DbOptions, FieldValue, Fill, Point, Query, Row};
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::query::{evaluate, top_n};
-use tsvdb::{Agg, Align, Db, DbOptions, FieldValue, Fill, Point, Query, Row};
 
 fn pts(v: &[(i64, f64)]) -> Vec<(i64, FieldValue)> {
     v.iter().map(|&(t, x)| (t, FieldValue::Float(x))).collect()
@@ -36,7 +36,7 @@ fn constant_fill_preserves_the_neighbor_type_at_each_gap_position() {
         let error = evaluate(&selected, &query.clone().range(range.0, range.1))
             .expect_err("a constant numeric fill must reject a string neighbor at every gap position");
         assert!(
-            matches!(error, tsvdb::Error::Query(_)),
+            matches!(error, lumen_tsvdb::Error::Query(_)),
             "retain the query error: {error}"
         );
     }

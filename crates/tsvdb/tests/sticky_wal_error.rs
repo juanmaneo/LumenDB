@@ -1,13 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // Integration test failures are assertions.
 
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::{Db, DbOptions, Query};
 use std::error::Error as _;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::{Db, DbOptions, Query};
 
-fn original_wal_error(error: &tsvdb::Error, failed_op: u64) -> &Arc<flashkv::error::BackgroundError> {
+fn original_wal_error(error: &lumen_tsvdb::Error, failed_op: u64) -> &Arc<flashkv::error::BackgroundError> {
     let storage_error = error
         .source()
         .expect("tsvdb must expose the storage error")

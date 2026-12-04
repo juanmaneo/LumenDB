@@ -8,17 +8,17 @@ mod points;
 mod scratch;
 
 use flashkv::env::{Env, FaultEnv, OsEnv};
+use lumen_tsvdb::query::top_flows;
+use lumen_tsvdb::{Db, Query};
 use pcapfast::{FlowKey, FlowTable};
 use points::cpu;
 use scratch::{opts, Scratch};
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::query::top_flows;
-use tsvdb::{Db, Query};
 
 /// Writes, flushes and compacts, then reopens. Stops at the first failed I/O,
 /// and records in `acked` the timestamps that were acknowledged before it.
-fn write_then_reopen(env: Arc<dyn Env>, dir: &Path, acked: &mut Vec<i64>, q: &Query) -> tsvdb::Result<()> {
+fn write_then_reopen(env: Arc<dyn Env>, dir: &Path, acked: &mut Vec<i64>, q: &Query) -> lumen_tsvdb::Result<()> {
     let mut o = opts();
     o.kv.env = env;
     o.kv.sync = true;

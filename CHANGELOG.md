@@ -24,6 +24,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The `pcapfast` package is published as `lumen-pcapfast`, like the other
   crates. The code keeps the short name through `package = "lumen-pcapfast"`.
+- The `tsvdb` package is published as `lumen-tsvdb`, like the other crates.
+  The code keeps the short name through `package = "lumen-tsvdb"`.
 - Flashkv tests now exercise public APIs from `tests/`; production code forbids
   unsafe code and denies Clippy's unwrap, expect and panic lints.
 - CPU tests exercise available CRC engines through their public API against

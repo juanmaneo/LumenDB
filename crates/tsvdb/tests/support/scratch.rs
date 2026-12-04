@@ -1,8 +1,8 @@
 //! A scratch directory and the options most tests share. Each test binary
 //! includes this file on its own, so every helper here is used by all of them.
 
+use lumen_tsvdb::DbOptions;
 use std::path::{Path, PathBuf};
-use tsvdb::DbOptions;
 
 /// A directory under the system temp dir, removed when dropped.
 pub struct Scratch(PathBuf);

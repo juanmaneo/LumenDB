@@ -51,8 +51,8 @@ dependencies = [
  "lumen-flashkv",
  "lumen-pcapfast",
  "lumen-raft",
+ "lumen-tsvdb",
  "thiserror",
- "tsvdb",
 ]
 
 [[package]]
@@ -61,9 +61,9 @@ version = "0.1.0"
 dependencies = [
  "lumen-flashkv",
  "lumen-raft",
+ "lumen-tsvdb",
  "parking_lot",
  "thiserror",
- "tsvdb",
 ]
 
 [[package]]
@@ -93,6 +93,16 @@ name = "lumen-raft"
 version = "0.1.0"
 dependencies = [
  "lumen-flashkv",
+ "parking_lot",
+ "thiserror",
+]
+
+[[package]]
+name = "lumen-tsvdb"
+version = "0.1.0"
+dependencies = [
+ "lumen-flashkv",
+ "lumen-pcapfast",
  "parking_lot",
  "thiserror",
 ]
@@ -257,16 +267,6 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
-
-[[package]]
-name = "tsvdb"
-version = "0.1.0"
-dependencies = [
- "lumen-flashkv",
- "lumen-pcapfast",
- "parking_lot",
- "thiserror",
-]
 
 [[package]]
 name = "unicode-ident"

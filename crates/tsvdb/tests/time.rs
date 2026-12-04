@@ -1,4 +1,4 @@
-use tsvdb::time::{now_ns, parse_duration, parse_time};
+use lumen_tsvdb::time::{now_ns, parse_duration, parse_time};
 
 const SECOND: i64 = 1_000_000_000;
 

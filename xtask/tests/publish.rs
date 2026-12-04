@@ -18,7 +18,7 @@ fn publish_uses_dependency_order_and_waits_between_crates() {
             "lumen-flashkv",
             "lumen-pcapfast",
             "lumen-raft",
-            "tsvdb",
+            "lumen-tsvdb",
             "lumen-cluster",
             "lumen-bench"
         ]

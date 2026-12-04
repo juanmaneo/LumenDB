@@ -1,9 +1,9 @@
+use lumen_tsvdb::error::BackgroundError;
+use lumen_tsvdb::lineproto::{self, ParseError, ValidationError};
+use lumen_tsvdb::Error;
 use std::error::Error as StdError;
 use std::io;
 use std::sync::Arc;
-use tsvdb::error::BackgroundError;
-use tsvdb::lineproto::{self, ParseError, ValidationError};
-use tsvdb::Error;
 
 type TestResult = Result<(), Box<dyn StdError>>;
 

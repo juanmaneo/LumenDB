@@ -8,10 +8,10 @@ mod busy;
 mod scratch;
 
 use busy::{copy_into, exercise, files_in, template};
+use lumen_tsvdb::Db;
 use scratch::{opts, Scratch};
 use std::fs;
 use std::path::Path;
-use tsvdb::Db;
 
 enum Damage {
     Flip(usize),

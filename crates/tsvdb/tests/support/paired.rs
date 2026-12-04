@@ -4,7 +4,7 @@
 //! all of them.
 
 use crate::scratch::{opts, Scratch};
-use tsvdb::{lineproto, Db};
+use lumen_tsvdb::{lineproto, Db};
 
 /// The database that takes the fast path, and the reference, with the
 /// directories they live in.

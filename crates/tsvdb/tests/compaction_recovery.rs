@@ -1,11 +1,11 @@
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::chunk::ChunkStats;
+use lumen_tsvdb::compact::Compactor;
+use lumen_tsvdb::{Db, DbOptions, Query};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tsvdb::chunk::ChunkStats;
-use tsvdb::compact::Compactor;
-use tsvdb::{Db, DbOptions, Query};
 
 fn options() -> DbOptions {
     DbOptions {
@@ -38,7 +38,7 @@ fn corrupt_chunks_fail_compaction_in_first_and_last_groups() {
         let key = [
             b"D".as_slice(),
             &column.to_be_bytes(),
-            &tsvdb::partition::encode_bucket(0),
+            &lumen_tsvdb::partition::encode_bucket(0),
             &999u64.to_be_bytes(),
         ]
         .concat();

@@ -1,5 +1,5 @@
-use tsvdb::lineproto::{self, ParseError, ValidationError};
-use tsvdb::{FieldType, FieldValue, Point};
+use lumen_tsvdb::lineproto::{self, ParseError, ValidationError};
+use lumen_tsvdb::{FieldType, FieldValue, Point};
 
 #[test]
 fn parses_full_line_and_payload() {

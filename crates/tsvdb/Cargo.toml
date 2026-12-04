@@ -1,5 +1,5 @@
 [package]
-name = "tsvdb"
+name = "lumen-tsvdb"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

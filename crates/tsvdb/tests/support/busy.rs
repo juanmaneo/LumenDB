@@ -1,9 +1,9 @@
 //! A database holding every kind of data the public API can make, and a
 //! session that drives it. Shared by the damage sweep and the fault sweep.
 
+use lumen_tsvdb::{Agg, Db, DbOptions, Fill, Query};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tsvdb::{Agg, Db, DbOptions, Fill, Query};
 
 pub const HOUR: i64 = 3_600_000_000_000;
 pub const START: i64 = 1_700_000_000_000_000_000;
@@ -45,7 +45,7 @@ pub fn template(dir: &Path, opts: DbOptions) {
 
 /// Every read, write, flush, compaction, rollup and retention the API offers,
 /// each returning its own result so a caller can see which step failed.
-pub fn exercise(db: &Db) -> Vec<tsvdb::Result<()>> {
+pub fn exercise(db: &Db) -> Vec<lumen_tsvdb::Result<()>> {
     let usage = || Query::new("cpu", "usage");
     let bytes = || Query::new("net", "bytes");
     let results = vec![

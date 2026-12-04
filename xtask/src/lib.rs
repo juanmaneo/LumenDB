@@ -79,7 +79,7 @@ const PUBLISH_ORDER: [&str; 7] = [
     "lumen-flashkv",
     "lumen-pcapfast",
     "lumen-raft",
-    "tsvdb",
+    "lumen-tsvdb",
     "lumen-cluster",
     "lumen-bench",
 ];

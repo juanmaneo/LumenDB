@@ -1,7 +1,7 @@
+use lumen_tsvdb::partition::Partitioner;
+use lumen_tsvdb::{Agg, Db, DbOptions, FieldValue, Fill, Point, Query, Row};
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::partition::Partitioner;
-use tsvdb::{Agg, Db, DbOptions, FieldValue, Fill, Point, Query, Row};
 
 fn options() -> DbOptions {
     DbOptions {
@@ -24,7 +24,7 @@ fn cpu(host: &str, timestamp: i64, value: f64) -> Point {
         .at(timestamp)
 }
 
-fn last_of_each_series(db: &Db, query: &Query) -> tsvdb::Result<Vec<Row>> {
+fn last_of_each_series(db: &Db, query: &Query) -> lumen_tsvdb::Result<Vec<Row>> {
     let mut last: Vec<Row> = Vec::new();
     for row in db.query(query)? {
         match last.last_mut() {
@@ -36,7 +36,7 @@ fn last_of_each_series(db: &Db, query: &Query) -> tsvdb::Result<Vec<Row>> {
 }
 
 #[test]
-fn latest_matches_raw_queries_after_flush_compaction_and_reopen() -> tsvdb::Result<()> {
+fn latest_matches_raw_queries_after_flush_compaction_and_reopen() -> lumen_tsvdb::Result<()> {
     let mut opts = options();
     opts.partition = Partitioner::new(10);
     let path = Path::new("latest");
@@ -109,7 +109,7 @@ fn latest_matches_raw_queries_after_flush_compaction_and_reopen() -> tsvdb::Resu
 }
 
 #[test]
-fn latest_respects_range_boundaries_and_buffer_overwrites() -> tsvdb::Result<()> {
+fn latest_respects_range_boundaries_and_buffer_overwrites() -> lumen_tsvdb::Result<()> {
     let mut opts = options();
     opts.partition = Partitioner::new(10);
     let db = Db::open(Path::new("latest-tie"), opts)?;
@@ -154,7 +154,7 @@ fn latest_respects_range_boundaries_and_buffer_overwrites() -> tsvdb::Result<()>
 }
 
 #[test]
-fn a_dump_rebuilds_the_same_database() -> tsvdb::Result<()> {
+fn a_dump_rebuilds_the_same_database() -> lumen_tsvdb::Result<()> {
     let opts = options();
     let db = Db::open(Path::new("dump-source"), opts.clone())?;
     db.write_lines(
@@ -188,7 +188,7 @@ fn a_dump_rebuilds_the_same_database() -> tsvdb::Result<()> {
 }
 
 #[test]
-fn fill_applies_to_stored_and_buffered_points() -> tsvdb::Result<()> {
+fn fill_applies_to_stored_and_buffered_points() -> lumen_tsvdb::Result<()> {
     let db = Db::open(Path::new("fill"), options())?;
     let second = 1_000_000_000;
     db.write_points(&[

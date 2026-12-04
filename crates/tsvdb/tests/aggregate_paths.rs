@@ -1,11 +1,11 @@
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::chunk::Chunk;
+use lumen_tsvdb::partition::Partitioner;
+use lumen_tsvdb::query::evaluate;
+use lumen_tsvdb::{Agg, Db, DbOptions, Error, FieldType, FieldValue, Fill, Point, Query};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::chunk::Chunk;
-use tsvdb::partition::Partitioner;
-use tsvdb::query::evaluate;
-use tsvdb::{Agg, Db, DbOptions, Error, FieldType, FieldValue, Fill, Point, Query};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -160,12 +160,12 @@ fn parallel_queries_flushes_and_segmented_writes_keep_order_and_values() -> Test
     let buffered = queries
         .iter()
         .map(|query| db.query(query))
-        .collect::<tsvdb::Result<Vec<_>>>()?;
+        .collect::<lumen_tsvdb::Result<Vec<_>>>()?;
     db.flush()?;
     let parallel = queries
         .iter()
         .map(|query| db.query(query))
-        .collect::<tsvdb::Result<Vec<_>>>()?;
+        .collect::<lumen_tsvdb::Result<Vec<_>>>()?;
     assert_eq!(parallel, buffered);
     db.close()?;
 

@@ -1,6 +1,6 @@
 # lumen-cluster
 
-A [tsvdb](https://crates.io/crates/tsvdb) replicated by
+A [lumen-tsvdb](https://crates.io/crates/lumen-tsvdb) replicated by
 [lumen-raft](https://crates.io/crates/lumen-raft), part of
 [LumenDB](https://github.com/juanmaneo/LumenDB).
 

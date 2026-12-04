@@ -1,5 +1,5 @@
+use lumen_tsvdb::tags::{Series, SeriesIndex};
 use std::collections::{BTreeMap, BTreeSet};
-use tsvdb::tags::{Series, SeriesIndex};
 
 fn tags(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs

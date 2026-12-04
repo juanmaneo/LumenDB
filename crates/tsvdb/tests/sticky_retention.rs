@@ -1,9 +1,9 @@
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::{Db, DbOptions, Error};
 use std::error::Error as StdError;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::{Db, DbOptions, Error};
 
 type TestResult = Result<(), Box<dyn StdError>>;
 

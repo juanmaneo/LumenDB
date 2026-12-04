@@ -1,5 +1,5 @@
-use tsvdb::chunk::{normalize, Chunk, ChunkStats, Column, Num};
-use tsvdb::{FieldType, FieldValue};
+use lumen_tsvdb::chunk::{normalize, Chunk, ChunkStats, Column, Num};
+use lumen_tsvdb::{FieldType, FieldValue};
 
 fn samples() -> Vec<Vec<FieldValue>> {
     vec![

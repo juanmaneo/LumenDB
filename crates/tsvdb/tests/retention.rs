@@ -1,8 +1,8 @@
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::partition::Partitioner;
+use lumen_tsvdb::{Db, DbOptions, FieldValue, Point, Query};
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::partition::Partitioner;
-use tsvdb::{Db, DbOptions, FieldValue, Point, Query};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -36,7 +36,7 @@ fn mem(ts: i64) -> Point {
         .at(ts)
 }
 
-fn times(db: &Db, measurement: &str, field: &str) -> Result<Vec<i64>, tsvdb::Error> {
+fn times(db: &Db, measurement: &str, field: &str) -> Result<Vec<i64>, lumen_tsvdb::Error> {
     Ok(db
         .query(&Query::new(measurement, field))?
         .into_iter()

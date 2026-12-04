@@ -5,9 +5,9 @@
 #[path = "support/scratch.rs"]
 mod scratch;
 
+use lumen_tsvdb::time::now_ns;
+use lumen_tsvdb::{lineproto, Db, Query};
 use scratch::{opts, Scratch};
-use tsvdb::time::now_ns;
-use tsvdb::{lineproto, Db, Query};
 
 #[test]
 fn the_fast_way_makes_what_the_slow_way_makes() {

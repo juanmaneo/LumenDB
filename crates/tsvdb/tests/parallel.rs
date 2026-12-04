@@ -6,12 +6,12 @@ mod scratch;
 mod slow_reads;
 
 use flashkv::env::Env;
+use lumen_tsvdb::{Db, DbOptions, Query, Row};
 use scratch::{opts, Scratch};
 use slow_reads::{Panic, SlowReads};
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
-use tsvdb::{Db, DbOptions, Query, Row};
 
 const HOSTS: usize = 40;
 const POINTS: usize = 3;

@@ -1,4 +1,4 @@
-# tsvdb
+# lumen-tsvdb
 
 The columnar time-series database of
 [LumenDB](https://github.com/juanmaneo/LumenDB), on lumen-flashkv, inspired

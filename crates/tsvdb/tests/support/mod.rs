@@ -2,11 +2,11 @@
 
 use flashkv::env::{Env, LockGuard, RandomAccessFile, WritableFile};
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::DbOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tsvdb::DbOptions;
 
 /// An in-memory environment whose appends panic while it is armed, to test a
 /// thread that dies in the middle of a write.

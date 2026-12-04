@@ -1,9 +1,9 @@
 use flashkv::env::Env;
 use flashkv::memenv::MemEnv;
+use lumen_tsvdb::{Db, DbOptions, Error, FieldValue, Point, Query};
 use std::error::Error as _;
 use std::path::Path;
 use std::sync::Arc;
-use tsvdb::{Db, DbOptions, Error, FieldValue, Point, Query};
 
 fn options(env: &MemEnv) -> DbOptions {
     DbOptions {
@@ -32,7 +32,7 @@ fn replace_record(env: &MemEnv, directory: &Path, record: &[u8]) {
     file.sync().expect("persist WAL fixture");
 }
 
-fn open_with_record(record: &[u8]) -> tsvdb::Result<Db> {
+fn open_with_record(record: &[u8]) -> lumen_tsvdb::Result<Db> {
     let env = MemEnv::new();
     let directory = Path::new("wal-record");
     let settings = options(&env);
