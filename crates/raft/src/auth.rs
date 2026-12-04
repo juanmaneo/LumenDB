@@ -563,7 +563,7 @@ impl Write for AuthStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive, server_handshake, AuthStream, Secret, NONCE};
+    use super::{client_handshake, derive, server_handshake, AuthStream, Secret, NONCE, TAG};
     use std::io::{self, Cursor, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
@@ -615,6 +615,48 @@ mod tests {
         let outcome = server_handshake(&mut Cursor::new(input), &mut writer, &secret(), "raft", NONCE_S);
         writer.flush().expect("the fake writer flushes");
         outcome.map(|_| ())
+    }
+
+    /// What a server with `secret` sends: its nonce, then its proof.
+    fn server_reply(secret: &Secret) -> Vec<u8> {
+        let mut input = NONCE_S.to_vec();
+        input.extend_from_slice(&derive(secret, "raft", "server proof", &NONCE_S, &NONCE_C));
+        input
+    }
+
+    fn client_outcome(input: Vec<u8>, fail_at: usize) -> io::Result<()> {
+        let mut writer = FailOnWrite::new(fail_at);
+        let outcome = client_handshake(&mut Cursor::new(input), &mut writer, &secret(), "raft", NONCE_C);
+        writer.flush().expect("the fake writer flushes");
+        outcome.map(|_| ())
+    }
+
+    #[test]
+    fn client_handshake_accepts_the_right_server_proof() {
+        client_outcome(server_reply(&secret()), 0).expect("the right server proof is accepted");
+    }
+
+    #[test]
+    fn client_handshake_denies_a_wrong_server_proof() {
+        let other = Secret::new(b"another secret of 16 bytes").expect("secret is long enough");
+        let error = client_outcome(server_reply(&other), 0).expect_err("the server proof is for another secret");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn client_handshake_fails_when_the_server_stops_early() {
+        for cut in [NONCE / 2, NONCE + TAG / 2] {
+            let mut input = server_reply(&secret());
+            input.truncate(cut);
+            let error = client_outcome(input, 0).expect_err("the server reply is cut short");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn client_handshake_propagates_a_failed_hello_write() {
+        let error = client_outcome(server_reply(&secret()), 1).expect_err("hello write must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
