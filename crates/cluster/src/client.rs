@@ -81,6 +81,11 @@ impl SocketFaults {
         Ok(())
     }
 
+    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        self.check(operation)?;
+        action()
+    }
+
     #[cfg(test)]
     fn fail_next(&self, operation: &'static str, kind: io::ErrorKind) {
         self.next
@@ -90,10 +95,8 @@ impl SocketFaults {
 }
 
 fn configure_listener(listener: &TcpListener, faults: &SocketFaults) -> io::Result<SocketAddr> {
-    faults.check("listener.set_nonblocking")?;
-    listener.set_nonblocking(true)?;
-    faults.check("listener.local_addr")?;
-    listener.local_addr()
+    faults.run("listener.set_nonblocking", || listener.set_nonblocking(true))?;
+    faults.run("listener.local_addr", || listener.local_addr())
 }
 
 fn bind_listener(listen: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
@@ -103,21 +106,15 @@ fn bind_listener(listen: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpLi
 }
 
 fn configure_accepted_stream(stream: &TcpStream, faults: &SocketFaults) -> io::Result<TcpStream> {
-    faults.check("accepted.set_nonblocking")?;
-    stream.set_nonblocking(false)?;
-    faults.check("accepted.set_nodelay")?;
-    stream.set_nodelay(true)?;
-    faults.check("accepted.try_clone")?;
-    stream.try_clone()
+    faults.run("accepted.set_nonblocking", || stream.set_nonblocking(false))?;
+    faults.run("accepted.set_nodelay", || stream.set_nodelay(true))?;
+    faults.run("accepted.try_clone", || stream.try_clone())
 }
 
 fn configure_client_stream(stream: &TcpStream, timeout: Duration, faults: &SocketFaults) -> io::Result<()> {
-    faults.check("client.set_nodelay")?;
-    stream.set_nodelay(true)?;
-    faults.check("client.set_read_timeout")?;
-    stream.set_read_timeout(Some(timeout))?;
-    faults.check("client.set_write_timeout")?;
-    stream.set_write_timeout(Some(timeout))
+    faults.run("client.set_nodelay", || stream.set_nodelay(true))?;
+    faults.run("client.set_read_timeout", || stream.set_read_timeout(Some(timeout)))?;
+    faults.run("client.set_write_timeout", || stream.set_write_timeout(Some(timeout)))
 }
 
 /// The longest request line, in bytes.

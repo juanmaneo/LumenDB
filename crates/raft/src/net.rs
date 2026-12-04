@@ -58,6 +58,11 @@ impl SocketFaults {
         Ok(())
     }
 
+    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        self.check(operation)?;
+        action()
+    }
+
     #[cfg(test)]
     fn fail_next(&self, operation: &'static str, kind: io::ErrorKind) {
         self.next
@@ -68,20 +73,15 @@ impl SocketFaults {
 
 fn bind_listener(addr: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind(addr)?;
-    faults.check("listener.set_nonblocking")?;
-    listener.set_nonblocking(true)?;
-    faults.check("listener.local_addr")?;
-    let local = listener.local_addr()?;
+    faults.run("listener.set_nonblocking", || listener.set_nonblocking(true))?;
+    let local = faults.run("listener.local_addr", || listener.local_addr())?;
     Ok((listener, local))
 }
 
 fn configure_inbound_stream(stream: &TcpStream, faults: &SocketFaults) -> io::Result<TcpStream> {
-    faults.check("inbound.set_nonblocking")?;
-    stream.set_nonblocking(false)?;
-    faults.check("inbound.set_nodelay")?;
-    stream.set_nodelay(true)?;
-    faults.check("inbound.try_clone")?;
-    stream.try_clone()
+    faults.run("inbound.set_nonblocking", || stream.set_nonblocking(false))?;
+    faults.run("inbound.set_nodelay", || stream.set_nodelay(true))?;
+    faults.run("inbound.try_clone", || stream.try_clone())
 }
 
 fn configure_outbound_stream(
@@ -90,15 +90,16 @@ fn configure_outbound_stream(
     counters: &Counters,
     faults: &SocketFaults,
 ) -> io::Result<AuthStream> {
-    faults.check("outbound.set_nodelay")?;
-    stream.set_nodelay(true)?;
-    faults.check("outbound.set_write_timeout")?;
-    stream.set_write_timeout(Some(opts.write_timeout))?;
+    faults.run("outbound.set_nodelay", || stream.set_nodelay(true))?;
+    faults.run("outbound.set_write_timeout", || {
+        stream.set_write_timeout(Some(opts.write_timeout))
+    })?;
     let Some(secret) = &opts.secret else {
         return Ok(AuthStream::plain(stream));
     };
-    faults.check("outbound.set_read_timeout")?;
-    stream.set_read_timeout(Some(opts.handshake_timeout))?;
+    faults.run("outbound.set_read_timeout", || {
+        stream.set_read_timeout(Some(opts.handshake_timeout))
+    })?;
     AuthStream::connect(stream, secret, PURPOSE).inspect_err(|_| Counters::bump(&counters.auth_failed))
 }
 
