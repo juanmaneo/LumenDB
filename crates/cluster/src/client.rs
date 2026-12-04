@@ -942,21 +942,19 @@ impl Drop for ClientServer {
 fn reap_finished_handlers(handlers: &mut Vec<JoinHandle<io::Result<()>>>) -> io::Result<()> {
     #[cfg(coverage)]
     if let Some(error) = coverage_fault("client.reap-handler-error") {
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let worker_release = release.clone();
-        handlers.push(thread::spawn(move || {
-            drop(worker_release.wait());
-            Err(error)
-        }));
+        handlers.push(thread::spawn(move || Err(error)));
         let injected_index = handlers.len() - 1;
         while !handlers[injected_index].is_finished() {
-            drop(release.wait());
+            thread::yield_now();
         }
     }
     let mut index = 0;
     while index < handlers.len() {
         if handlers[index].is_finished() {
-            join_worker(handlers.swap_remove(index))??;
+            match join_worker(handlers.swap_remove(index)) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) | Err(error) => return Err(error),
+            }
         } else {
             index += 1;
         }
@@ -1371,6 +1369,19 @@ mod tests {
         db.shutdown().expect("database shuts down");
         drop(db);
         std::fs::remove_dir_all(dir).expect("test database directory is removed");
+    }
+
+    #[test]
+    fn reaping_discards_a_successful_finished_handler() {
+        let worker = thread::spawn(|| Ok(()));
+        while !worker.is_finished() {
+            thread::yield_now();
+        }
+        let mut handlers = vec![worker];
+
+        reap_finished_handlers(&mut handlers).expect("successful handler is reaped");
+
+        assert!(handlers.is_empty());
     }
 
     #[test]

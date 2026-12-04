@@ -454,6 +454,7 @@ impl Transport {
                         operation: "close inbound connection",
                         source,
                     });
+                    let _ = conn.shutdown(Shutdown::Both);
                 }
             }
         }

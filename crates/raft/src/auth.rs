@@ -347,7 +347,10 @@ fn client_handshake(
 fn coverage_fault(operation: &'static str) -> Option<io::Error> {
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     let requested = std::env::var_os("LUMEN_RAFT_AUTH_COVERAGE_FAULT")?;
-    if requested != std::ffi::OsStr::new(operation) || CLAIMED.swap(true, Ordering::SeqCst) {
+    if requested != std::ffi::OsStr::new(operation) {
+        return None;
+    }
+    if CLAIMED.swap(true, Ordering::SeqCst) {
         return None;
     }
     Some(io::Error::new(
@@ -714,17 +717,35 @@ mod tests {
     #[cfg(coverage)]
     #[test]
     fn coverage_writer_ignores_unmatched_faults_and_flushes_its_inner_writer() {
-        let variable = "LUMEN_RAFT_AUTH_COVERAGE_FAULT";
-        let previous = std::env::var_os(variable);
-        std::env::set_var(variable, "auth.server-final-proof-write");
+        const VARIABLE: &str = "LUMEN_RAFT_AUTH_COVERAGE_FAULT";
+        const CHILD_MARKER: &str = "coverage-writer-fault-test";
+        const OPERATION: &str = "auth.server-final-proof-write";
+        if std::env::var_os("LUMEN_RAFT_AUTH_COVERAGE_TEST").as_deref() != Some(std::ffi::OsStr::new(CHILD_MARKER)) {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "auth::tests::coverage_writer_ignores_unmatched_faults_and_flushes_its_inner_writer",
+                ])
+                .env(VARIABLE, OPERATION)
+                .env("LUMEN_RAFT_AUTH_COVERAGE_TEST", CHILD_MARKER)
+                .status()
+                .expect("coverage child starts");
+            assert!(status.success(), "coverage child failed");
+            return;
+        }
+
         assert!(super::coverage_fault("auth.other-operation").is_none());
         let mut output = Cursor::new(Vec::new());
-        super::CoverageWrite(&mut output)
-            .flush()
-            .expect("flush delegates to the inner writer");
-        match previous {
-            Some(value) => std::env::set_var(variable, value),
-            None => std::env::remove_var(variable),
-        }
+        let mut writer = super::CoverageWrite(&mut output);
+        let error = writer
+            .write_all(b"first write")
+            .expect_err("the injected write failure reaches the writer");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        writer
+            .write_all(b"retry")
+            .expect("the injected fault is claimed only once");
+        writer.flush().expect("flush delegates to the inner writer");
+        drop(writer);
+        assert_eq!(output.into_inner(), b"retry");
     }
 }

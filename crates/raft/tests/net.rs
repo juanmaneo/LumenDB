@@ -448,7 +448,12 @@ fn a_zero_timeout_fails_the_connect_and_is_counted_not_fatal() {
 fn coverage_socket_faults_reach_public_transport_paths() {
     let configured = std::env::var_os("LUMEN_RAFT_NET_COVERAGE_FAULT");
     if configured.is_none() {
-        for fault in ["inbound.accept", "outbound.connect", "outbound.set_nodelay"] {
+        for fault in [
+            "inbound.accept",
+            "inbound.shutdown",
+            "outbound.connect",
+            "outbound.set_nodelay",
+        ] {
             let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
                 .args(["--exact", "coverage_socket_faults_reach_public_transport_paths"])
                 .env("LUMEN_RAFT_NET_COVERAGE_FAULT", fault)
@@ -463,7 +468,27 @@ fn coverage_socket_faults_reach_public_transport_paths() {
         .expect("child receives a fault name")
         .to_string_lossy()
         .into_owned();
-    if fault == "inbound.accept" {
+    if fault == "inbound.shutdown" {
+        let receiver = transport(fast());
+        let sender = transport(fast());
+        sender.set_peer(2, receiver.local_addr()).expect("register receiver");
+        sender.send(&vote(1, 2, 1)).expect("queue message");
+        assert_eq!(
+            receiver
+                .recv_timeout(LONG)
+                .expect("receiver remains available")
+                .expect("message arrives before shutdown"),
+            vote(1, 2, 1)
+        );
+        assert!(matches!(
+            receiver.shutdown(),
+            Err(error) if matches!(error.as_ref(), TransportError::Io {
+                operation: "close inbound connection",
+                source,
+            } if source.kind() == io::ErrorKind::Other)
+        ));
+        sender.shutdown().expect("sender shuts down");
+    } else if fault == "inbound.accept" {
         let receiver = transport(fast());
         let sender = transport(fast());
         sender.set_peer(2, receiver.local_addr()).expect("register receiver");
