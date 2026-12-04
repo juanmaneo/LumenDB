@@ -52,16 +52,17 @@ struct SocketFaults {
 impl SocketFaults {
     // Not generic: a generic body would get one copy per instantiation, and each copy
     // would count the injected-failure branch as missed unless that exact type faults.
+    //
+    // Both fault sources fold into one `Option` instead of each having its own early
+    // return: the unit-test build never sets the coverage environment variable, so a
+    // separate coverage branch would always count as missed there.
     fn check(&self, _operation: &'static str) -> io::Result<()> {
+        let fault = None;
         #[cfg(test)]
-        if let Some(error) = self.next.lock().remove(_operation) {
-            return Err(error);
-        }
+        let fault = fault.or_else(|| self.next.lock().remove(_operation));
         #[cfg(coverage)]
-        if let Some(error) = coverage_fault(_operation) {
-            return Err(error);
-        }
-        Ok(())
+        let fault = fault.or_else(|| coverage_fault(_operation));
+        fault.map_or(Ok(()), Err)
     }
 
     fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
