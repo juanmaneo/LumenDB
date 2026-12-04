@@ -451,10 +451,20 @@ impl AuthStream {
     /// The handshake of the side that accepted, which must finish within
     /// `timeout` (not zero). After it, reads wait as long as it takes.
     pub fn accept(stream: TcpStream, secret: &Secret, purpose: &str, timeout: Duration) -> io::Result<AuthStream> {
+        Self::accept_with_timeout_reset(stream, secret, purpose, timeout, |stream| stream.set_read_timeout(None))
+    }
+
+    fn accept_with_timeout_reset(
+        stream: TcpStream,
+        secret: &Secret,
+        purpose: &str,
+        timeout: Duration,
+        reset_timeout: impl FnOnce(&TcpStream) -> io::Result<()>,
+    ) -> io::Result<AuthStream> {
         stream.set_read_timeout(Some(timeout))?;
         let (mut r, mut w) = (&stream, &stream);
         let session = server_handshake(&mut r, &mut w, secret, purpose, nonce()).map_err(handshake_failed)?;
-        stream.set_read_timeout(None)?;
+        reset_timeout(&stream)?;
         Ok(AuthStream::over(Box::new(stream), Some(session)))
     }
 
@@ -561,6 +571,26 @@ mod tests {
         let outcome = server_handshake(&mut Cursor::new(input), &mut writer, &secret(), "raft", NONCE_S);
         writer.flush().expect("the fake writer flushes");
         outcome.map(|_| ())
+    }
+
+    #[test]
+    fn accept_propagates_failure_to_clear_the_handshake_timeout() {
+        let secret = secret();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener has an address");
+        let server_secret = secret.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("client connects");
+            AuthStream::accept_with_timeout_reset(stream, &server_secret, "raft", Duration::from_secs(2), |_| {
+                Err(io::Error::other("timeout reset failed"))
+            })
+        });
+
+        let stream = TcpStream::connect(address).expect("client connects");
+        let client = AuthStream::connect(stream, &secret, "raft").expect("handshake completes before timeout reset");
+        assert!(client.is_authenticated());
+        let result = server.join().expect("server thread does not panic");
+        assert!(matches!(result, Err(error) if error.to_string() == "timeout reset failed"));
     }
 
     #[test]

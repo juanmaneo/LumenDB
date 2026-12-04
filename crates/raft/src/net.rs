@@ -43,6 +43,65 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Default)]
+struct SocketFaults {
+    #[cfg(test)]
+    next: Arc<Mutex<BTreeMap<&'static str, io::Error>>>,
+}
+
+impl SocketFaults {
+    fn check(&self, _operation: &'static str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.next.lock().remove(_operation) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_next(&self, operation: &'static str, kind: io::ErrorKind) {
+        self.next
+            .lock()
+            .insert(operation, io::Error::new(kind, "injected socket failure"));
+    }
+}
+
+fn bind_listener(addr: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(addr)?;
+    faults.check("listener.set_nonblocking")?;
+    listener.set_nonblocking(true)?;
+    faults.check("listener.local_addr")?;
+    let local = listener.local_addr()?;
+    Ok((listener, local))
+}
+
+fn configure_inbound_stream(stream: &TcpStream, faults: &SocketFaults) -> io::Result<TcpStream> {
+    faults.check("inbound.set_nonblocking")?;
+    stream.set_nonblocking(false)?;
+    faults.check("inbound.set_nodelay")?;
+    stream.set_nodelay(true)?;
+    faults.check("inbound.try_clone")?;
+    stream.try_clone()
+}
+
+fn configure_outbound_stream(
+    stream: TcpStream,
+    opts: &NetOptions,
+    counters: &Counters,
+    faults: &SocketFaults,
+) -> io::Result<AuthStream> {
+    faults.check("outbound.set_nodelay")?;
+    stream.set_nodelay(true)?;
+    faults.check("outbound.set_write_timeout")?;
+    stream.set_write_timeout(Some(opts.write_timeout))?;
+    let Some(secret) = &opts.secret else {
+        return Ok(AuthStream::plain(stream));
+    };
+    faults.check("outbound.set_read_timeout")?;
+    stream.set_read_timeout(Some(opts.handshake_timeout))?;
+    AuthStream::connect(stream, secret, PURPOSE).inspect_err(|_| Counters::bump(&counters.auth_failed))
+}
+
 /// What the handshake of a connection between nodes is for: see
 /// [`crate::auth`].
 const PURPOSE: &str = "raft";
@@ -190,6 +249,7 @@ struct Shared {
     next_inbound: AtomicU64,
     readers: Mutex<Vec<JoinHandle<()>>>,
     failure: Mutex<Option<Arc<Error>>>,
+    faults: SocketFaults,
 }
 
 impl Shared {
@@ -232,9 +292,11 @@ impl Transport {
     /// Listens on `addr` (use port 0 to let the system pick one, see
     /// [`Transport::local_addr`]).
     pub fn bind(addr: SocketAddr, opts: NetOptions) -> io::Result<Self> {
-        let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
-        let local = listener.local_addr()?;
+        Self::bind_with_faults(addr, opts, SocketFaults::default())
+    }
+
+    fn bind_with_faults(addr: SocketAddr, opts: NetOptions, faults: SocketFaults) -> io::Result<Self> {
+        let (listener, local) = bind_listener(addr, &faults)?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             counters: Counters::default(),
@@ -242,6 +304,7 @@ impl Transport {
             next_inbound: AtomicU64::new(0),
             readers: Mutex::new(Vec::new()),
             failure: Mutex::new(None),
+            faults,
         });
         let (inbox_tx, inbox) = mpsc::channel();
         let acceptor = {
@@ -366,7 +429,12 @@ impl Transport {
             self.shared.join(t);
         }
         for conn in self.shared.inbound.lock().values() {
-            if let Err(source) = conn.shutdown(Shutdown::Both) {
+            if let Err(source) = self
+                .shared
+                .faults
+                .check("inbound.shutdown")
+                .and_then(|()| conn.shutdown(Shutdown::Both))
+            {
                 // An already disconnected peer needs no further closing.
                 if source.kind() != io::ErrorKind::NotConnected {
                     self.shared.fail(Error::Io {
@@ -414,13 +482,13 @@ fn accept_loop(
                 }
             }
         }
-        match listener.accept() {
+        let accepted = shared.faults.check("inbound.accept").and_then(|()| listener.accept());
+        match accepted {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.
-                stream.set_nonblocking(false)?;
-                stream.set_nodelay(true)?;
+                let inbound = configure_inbound_stream(&stream, &shared.faults)?;
                 let id = shared.next_inbound.fetch_add(1, Ordering::Relaxed);
-                shared.inbound.lock().insert(id, stream.try_clone()?);
+                shared.inbound.lock().insert(id, inbound);
                 let reader_result = {
                     let worker_shared = shared.clone();
                     let worker_inbox = inbox.clone();
@@ -497,7 +565,7 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
             // Raft tolerates lost messages: a failed connect is not propagated out of
             // this worker. It is counted, the peer is retried after `retry_after`, and
             // the messages meanwhile are counted as unreachable.
-            match connect(addr, &opts, counters) {
+            match connect(addr, &opts, counters, &shared.faults) {
                 Ok(stream) => conn = Some(stream),
                 Err(_) => {
                     Counters::bump(&counters.connect_errors);
@@ -521,29 +589,24 @@ fn write_loop(addr: SocketAddr, queue: Receiver<Vec<u8>>, shared: Arc<Shared>, o
 
 /// Opens a connection to `addr`; with a secret, one that has passed the
 /// handshake.
-fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters) -> io::Result<AuthStream> {
+fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters, faults: &SocketFaults) -> io::Result<AuthStream> {
     let stream = TcpStream::connect_timeout(&addr, opts.connect_timeout)?;
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(opts.write_timeout))?;
-    let Some(secret) = &opts.secret else {
-        return Ok(AuthStream::plain(stream));
-    };
-    // Only the handshake reads on this connection: it waits this long for the
-    // other side.
-    stream.set_read_timeout(Some(opts.handshake_timeout))?;
-    AuthStream::connect(stream, secret, PURPOSE).inspect_err(|_| Counters::bump(&counters.auth_failed))
+    configure_outbound_stream(stream, opts, counters, faults)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{spawn_worker, Counters, Error, NetOptions, Peer, SendError, Shared, Transport};
+    use super::{
+        bind_listener, connect, spawn_worker, Counters, Error, NetOptions, Peer, SendError, Shared, SocketFaults,
+        Transport,
+    };
     use crate::auth::AuthStream;
     use crate::message::Message;
     use crate::wire::encode;
     use flashkv::log::frame;
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -559,6 +622,7 @@ mod tests {
             next_inbound: Default::default(),
             readers: Mutex::new(Vec::new()),
             failure: Mutex::new(None),
+            faults: SocketFaults::default(),
         })
     }
 
@@ -654,6 +718,110 @@ mod tests {
             counters.received.load(Ordering::Relaxed),
             counters.bad_frames.load(Ordering::Relaxed),
         )
+    }
+
+    #[test]
+    fn listener_setup_propagates_each_socket_setup_failure() {
+        let address = "127.0.0.1:0".parse().expect("listen address parses");
+        for operation in ["listener.set_nonblocking", "listener.local_addr"] {
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let error = bind_listener(address, &faults).expect_err("injected listener setup failure propagates");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn outbound_socket_setup_propagates_each_option_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener address is available");
+        for operation in [
+            "outbound.set_nodelay",
+            "outbound.set_write_timeout",
+            "outbound.set_read_timeout",
+        ] {
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let options = NetOptions {
+                secret: Some(crate::auth::Secret::new(b"a test secret of 16 bytes").expect("secret is long enough")),
+                ..NetOptions::default()
+            };
+            let result = connect(address, &options, &Counters::default(), &faults);
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Other));
+            let _peer = listener.accept().expect("listener accepts the connected peer");
+        }
+    }
+
+    #[test]
+    fn accepted_socket_setup_failures_stop_the_transport_and_propagate() {
+        for operation in ["inbound.set_nonblocking", "inbound.set_nodelay", "inbound.try_clone"] {
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let transport = Transport::bind_with_faults(
+                "127.0.0.1:0".parse().expect("listen address parses"),
+                NetOptions::default(),
+                faults,
+            )
+            .expect("transport binds before accepting");
+            let _peer = TcpStream::connect(transport.local_addr()).expect("peer connects");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while transport.failure().is_none() && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let error = transport
+                .shutdown()
+                .expect_err("accepted socket setup failure propagates");
+            assert!(
+                matches!(error.as_ref(), Error::Io { operation: "accept connection", source }
+                if source.kind() == io::ErrorKind::Other)
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_accept_retries_and_accepts_the_pending_peer() {
+        let faults = SocketFaults::default();
+        faults.fail_next("inbound.accept", io::ErrorKind::Interrupted);
+        let transport = Transport::bind_with_faults(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+            faults,
+        )
+        .expect("transport binds");
+        let _peer = TcpStream::connect(transport.local_addr()).expect("peer connects");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while transport.shared.inbound.lock().is_empty() && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            !transport.shared.inbound.lock().is_empty(),
+            "the retried accept registers the peer"
+        );
+        transport.shutdown().expect("transport shuts down");
+    }
+
+    #[test]
+    fn inbound_shutdown_propagates_real_errors_and_ignores_disconnected_sockets() {
+        for (kind, should_fail) in [(io::ErrorKind::Other, true), (io::ErrorKind::NotConnected, false)] {
+            let faults = SocketFaults::default();
+            faults.fail_next("inbound.shutdown", kind);
+            let transport = Transport::bind_with_faults(
+                "127.0.0.1:0".parse().expect("listen address parses"),
+                NetOptions::default(),
+                faults,
+            )
+            .expect("transport binds");
+            let (peer, inbound) = connected_pair();
+            transport.shared.inbound.lock().insert(0, inbound);
+            let result = transport.shutdown();
+            assert_eq!(result.is_err(), should_fail);
+            if should_fail {
+                assert!(matches!(result.expect_err("shutdown error propagates").as_ref(),
+                    Error::Io { operation: "close inbound connection", source }
+                    if source.kind() == io::ErrorKind::Other));
+            }
+            drop(peer);
+        }
     }
 
     #[test]
