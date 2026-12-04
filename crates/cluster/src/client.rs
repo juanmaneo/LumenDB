@@ -66,6 +66,60 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tsvdb::{Agg, Align, Fill, Query};
 
+#[derive(Clone, Default)]
+struct SocketFaults {
+    #[cfg(test)]
+    next: Arc<Mutex<BTreeMap<&'static str, io::Error>>>,
+}
+
+impl SocketFaults {
+    fn check(&self, _operation: &'static str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.next.lock().remove(_operation) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_next(&self, operation: &'static str, kind: io::ErrorKind) {
+        self.next
+            .lock()
+            .insert(operation, io::Error::new(kind, "injected socket failure"));
+    }
+}
+
+fn configure_listener(listener: &TcpListener, faults: &SocketFaults) -> io::Result<SocketAddr> {
+    faults.check("listener.set_nonblocking")?;
+    listener.set_nonblocking(true)?;
+    faults.check("listener.local_addr")?;
+    listener.local_addr()
+}
+
+fn bind_listener(listen: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(listen)?;
+    let addr = configure_listener(&listener, faults)?;
+    Ok((listener, addr))
+}
+
+fn configure_accepted_stream(stream: &TcpStream, faults: &SocketFaults) -> io::Result<TcpStream> {
+    faults.check("accepted.set_nonblocking")?;
+    stream.set_nonblocking(false)?;
+    faults.check("accepted.set_nodelay")?;
+    stream.set_nodelay(true)?;
+    faults.check("accepted.try_clone")?;
+    stream.try_clone()
+}
+
+fn configure_client_stream(stream: &TcpStream, timeout: Duration, faults: &SocketFaults) -> io::Result<()> {
+    faults.check("client.set_nodelay")?;
+    stream.set_nodelay(true)?;
+    faults.check("client.set_read_timeout")?;
+    stream.set_read_timeout(Some(timeout))?;
+    faults.check("client.set_write_timeout")?;
+    stream.set_write_timeout(Some(timeout))
+}
+
 /// The longest request line, in bytes.
 pub const MAX_HEADER: u64 = 64 * 1024;
 
@@ -783,9 +837,17 @@ impl ClientServer {
         timeout: Duration,
         secret: Option<Secret>,
     ) -> io::Result<ClientServer> {
-        let listener = TcpListener::bind(listen)?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
+        Self::start_with_faults(db, listen, timeout, secret, SocketFaults::default())
+    }
+
+    fn start_with_faults(
+        db: Arc<ReplicatedDb>,
+        listen: SocketAddr,
+        timeout: Duration,
+        secret: Option<Secret>,
+        faults: SocketFaults,
+    ) -> io::Result<ClientServer> {
+        let (listener, addr) = bind_listener(listen, &faults)?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             next_conn: AtomicU64::new(0),
@@ -797,7 +859,15 @@ impl ClientServer {
         let accept_shared = shared.clone();
         let accept_handlers = handlers.clone();
         let acceptor = thread::Builder::new().spawn(move || {
-            let result = accept_loop(&listener, &db, &accept_shared, &accept_handlers, timeout, secret);
+            let result = accept_loop(
+                &listener,
+                &db,
+                &accept_shared,
+                &accept_handlers,
+                timeout,
+                secret,
+                faults,
+            );
             accept_shared.signal();
             result
         })?;
@@ -912,14 +982,14 @@ fn accept_loop(
     handlers: &Mutex<Vec<JoinHandle<io::Result<()>>>>,
     timeout: Duration,
     secret: Option<Secret>,
+    faults: SocketFaults,
 ) -> io::Result<()> {
     while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
+        let accepted = faults.check("listener.accept").and_then(|()| listener.accept());
+        match accepted {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.
-                stream.set_nonblocking(false)?;
-                stream.set_nodelay(true)?;
-                let copy = stream.try_clone()?;
+                let copy = configure_accepted_stream(&stream, &faults)?;
                 let mut active_handlers = handlers.lock();
                 reap_finished_handlers(&mut active_handlers)?;
                 let id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -1052,10 +1122,17 @@ impl Client {
     /// both ends know it, which also has to finish within `timeout`. The
     /// server must have the same secret.
     pub fn connect_with(addr: SocketAddr, timeout: Duration, secret: Option<&Secret>) -> io::Result<Client> {
+        Self::connect_with_faults(addr, timeout, secret, SocketFaults::default())
+    }
+
+    fn connect_with_faults(
+        addr: SocketAddr,
+        timeout: Duration,
+        secret: Option<&Secret>,
+        faults: SocketFaults,
+    ) -> io::Result<Client> {
         let stream = TcpStream::connect_timeout(&addr, timeout)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        configure_client_stream(&stream, timeout, &faults)?;
         let authenticated = match secret {
             None => AuthStream::plain(stream),
             Some(auth_secret) => AuthStream::connect(stream, auth_secret, PURPOSE)?,
@@ -1155,7 +1232,8 @@ impl ClusterClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        ignore_disconnected, join_worker, reap_finished_handlers, record_error, signal_on_connection_error, Shared,
+        bind_listener, configure_accepted_stream, ignore_disconnected, join_worker, reap_finished_handlers,
+        record_error, signal_on_connection_error, Shared, SocketFaults,
     };
     use std::io;
     use std::net::TcpListener;
@@ -1177,6 +1255,49 @@ mod tests {
 
         acceptor.join().expect("acceptor thread does not panic");
         drop(client);
+    }
+
+    #[test]
+    fn listener_setup_propagates_each_socket_setup_failure() {
+        let address = "127.0.0.1:0".parse().expect("listen address parses");
+        for operation in ["listener.set_nonblocking", "listener.local_addr"] {
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let error = bind_listener(address, &faults).expect_err("injected listener setup failure propagates");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn accepted_socket_setup_propagates_each_socket_option_failure() {
+        for operation in ["accepted.set_nonblocking", "accepted.set_nodelay", "accepted.try_clone"] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+            let peer = std::net::TcpStream::connect(listener.local_addr().expect("listener address is available"))
+                .expect("peer connects");
+            let (stream, _) = listener.accept().expect("listener accepts");
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let error = configure_accepted_stream(&stream, &faults).expect_err("socket setup failure propagates");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            drop(peer);
+        }
+    }
+
+    #[test]
+    fn client_socket_setup_propagates_each_socket_option_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener address is available");
+        for operation in [
+            "client.set_nodelay",
+            "client.set_read_timeout",
+            "client.set_write_timeout",
+        ] {
+            let faults = SocketFaults::default();
+            faults.fail_next(operation, io::ErrorKind::Other);
+            let result = super::Client::connect_with_faults(address, Duration::from_secs(1), None, faults);
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Other));
+            let _peer = listener.accept().expect("listener accepts the connected client");
+        }
     }
 
     #[test]
@@ -1212,7 +1333,9 @@ mod tests {
             down_changed: super::Condvar::new(),
         });
 
-        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None)
+        let faults = SocketFaults::default();
+        faults.fail_next("listener.accept", io::ErrorKind::Interrupted);
+        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None, faults)
             .expect_err("a reaped handler error stops accepting");
 
         assert_eq!(error.to_string(), "handler failed");
