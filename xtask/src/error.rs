@@ -143,6 +143,12 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error("cannot parse {}: {source}", .path.display())]
+    ParseFile {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("cannot write {}: {source}", .path.display())]
     WriteFile {
         path: PathBuf,

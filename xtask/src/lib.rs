@@ -30,6 +30,9 @@
 //!   is retried after the pause, up to [`PUBLISH_RETRIES`] times. A version
 //!   already on crates.io is skipped, so a stopped `publish` is simply run
 //!   again.
+//! - `security-check`: `cargo audit` and `cargo deny check`, with the policy of
+//!   `deny.toml`. The advisory ids it accepts are passed to `cargo audit --ignore`,
+//!   so that file is the single source of truth. Both tools must be installed.
 //!
 //! xtask never installs or touches git hooks, and never pushes: `release`
 //! and `publish` say what to push.
@@ -69,6 +72,8 @@ tasks:
   publish                    cargo publish every crate of the tagged HEAD, in dependency
                              order, one a minute; waits out crates.io's rate limit, and
                              skips versions already on crates.io (so it can be run again)
+  security-check             cargo audit and cargo deny check, with the policy of deny.toml
+                             (both tools must be installed)
 
 Nothing is ever pushed: release and publish print the git push to run.
 ";
@@ -112,6 +117,10 @@ const KANI_MEMORY_KIB: u64 = 8 * 1024 * 1024;
 
 const NO_LLVM_COV: &str = "cargo-llvm-cov is not installed: run `rustup component add llvm-tools-preview && \
 cargo install cargo-llvm-cov`, or pass --no-coverage to skip the coverage gate";
+
+const NO_CARGO_AUDIT: &str = "cargo-audit is not installed: run `cargo install --locked cargo-audit`";
+
+const NO_CARGO_DENY: &str = "cargo-deny is not installed: run `cargo install --locked cargo-deny`";
 
 const NO_KANI: &str = "cargo-kani is not installed: run `cargo install --locked kani-verifier && cargo kani setup`";
 
@@ -351,6 +360,57 @@ fn kani(ctx: &Ctx) -> Result<String, Error> {
     ctx.require_tool("kani", NO_KANI)?;
     ctx.step_limited(&["kani", "-p", "proofs"], Some(KANI_MEMORY_KIB))?;
     Ok("kani: all proof harnesses verified\n".into())
+}
+
+/// The part of `deny.toml` that `security-check` reads.
+#[derive(serde::Deserialize)]
+struct DenyConfig {
+    #[serde(default)]
+    advisories: DenyAdvisories,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct DenyAdvisories {
+    #[serde(default)]
+    ignore: Vec<DenyIgnore>,
+}
+
+/// An accepted advisory: a bare id, or a table with an `id` (and a `reason`).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DenyIgnore {
+    Id(String),
+    Table { id: String },
+}
+
+/// The advisory ids that `deny.toml` accepts.
+fn ignored_advisories(path: &Path) -> Result<Vec<String>, Error> {
+    let config: DenyConfig = toml::from_str(&read(path)?).map_err(|source| Error::ParseFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(config
+        .advisories
+        .ignore
+        .into_iter()
+        .map(|entry| match entry {
+            DenyIgnore::Id(id) | DenyIgnore::Table { id } => id,
+        })
+        .collect())
+}
+
+/// `cargo audit` and `cargo deny check`, under the policy of `deny.toml`.
+fn security_check(ctx: &Ctx) -> Result<String, Error> {
+    ctx.require_tool("audit", NO_CARGO_AUDIT)?;
+    ctx.require_tool("deny", NO_CARGO_DENY)?;
+    let ignored = ignored_advisories(&ctx.root.join("deny.toml"))?;
+    let mut audit = vec!["audit"];
+    for id in &ignored {
+        audit.extend(["--ignore", id.as_str()]);
+    }
+    ctx.step(&audit)?;
+    ctx.step(&["deny", "check"])?;
+    Ok("security-check passed: cargo audit and cargo deny\n".into())
 }
 
 fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
@@ -658,6 +718,7 @@ pub fn run(args: &[String], ctx: &Ctx) -> Result<String, Error> {
         ["dev-check"] => dev_check(ctx, false),
         ["dev-check", "--no-coverage"] => dev_check(ctx, true),
         ["kani"] => kani(ctx),
+        ["security-check"] => security_check(ctx),
         ["bench", rest @ ..] => bench(ctx, rest),
         ["perf", rest @ ..] => perf(ctx, rest),
         ["vopr", rest @ ..] => vopr(ctx, rest),

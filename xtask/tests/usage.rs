@@ -14,6 +14,7 @@ fn usage_lists_the_available_commands() {
             "vopr",
             "release VERSION",
             "publish",
+            "security-check",
         ] {
             assert!(stdout(&output).contains(task), "help must name {task}");
         }

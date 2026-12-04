@@ -1,0 +1,27 @@
+# cargo-deny policy, run by `cargo xtask security-check` (and the pre-push hook).
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+version = 2
+# Unsound and unmaintained crates are errors, not just warnings.
+unsound = "all"
+yanked = "deny"
+# Single source of truth for accepted advisories: `cargo xtask security-check`
+# also passes these ids to `cargo audit --ignore`. Every entry needs a reason.
+ignore = []
+
+[licenses]
+version = 2
+# Everything must be compatible with our MIT license.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
