@@ -311,7 +311,12 @@ impl Shared {
     }
 
     fn join(&self, thread: JoinHandle<()>) {
-        if let Err(payload) = thread.join() {
+        self.settle(thread.join());
+    }
+
+    // Not generic, so every worker type shares this one copy of the panic branch.
+    fn settle(&self, outcome: thread::Result<()>) {
+        if let Err(payload) = outcome {
             self.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
         }
     }
@@ -321,9 +326,7 @@ fn spawn_worker(shared: Arc<Shared>, task: impl FnOnce() + Send + 'static) -> io
     let faults = shared.faults.clone();
     faults.run("worker.spawn", move || {
         thread::Builder::new().name("raft-transport".into()).spawn(move || {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
-                shared.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
-            }
+            shared.settle(catch_unwind(AssertUnwindSafe(task)));
         })
     })
 }
