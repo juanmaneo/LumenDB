@@ -280,10 +280,13 @@ impl Shared {
 }
 
 fn spawn_worker(shared: Arc<Shared>, task: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name("raft-transport".into()).spawn(move || {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
-            shared.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
-        }
+    let faults = shared.faults.clone();
+    faults.run("worker.spawn", move || {
+        thread::Builder::new().name("raft-transport".into()).spawn(move || {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
+                shared.fail(Error::WorkerPanic(WorkerPanic::from_payload(&*payload)));
+            }
+        })
     })
 }
 
@@ -792,6 +795,61 @@ mod tests {
                 if source.kind() == io::ErrorKind::Other)
             );
         }
+    }
+
+    #[test]
+    fn a_worker_thread_that_cannot_start_fails_its_caller() {
+        let shared = new_shared();
+        shared.faults.fail_next("worker.spawn", io::ErrorKind::Other);
+        let error = spawn_worker(shared.clone(), task(false)).expect_err("injected spawn failure propagates");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+
+        let faults = SocketFaults::default();
+        faults.fail_next("worker.spawn", io::ErrorKind::Other);
+        let bound = Transport::bind_with_faults(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+            faults,
+        );
+        assert!(matches!(bound, Err(error) if error.kind() == io::ErrorKind::Other));
+
+        let transport = Transport::bind(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+        )
+        .expect("transport binds");
+        transport.shared.faults.fail_next("worker.spawn", io::ErrorKind::Other);
+        let error = transport
+            .set_peer(2, "127.0.0.1:9".parse().expect("peer address parses"))
+            .expect_err("writer thread that cannot start fails set_peer");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(
+            transport.peers().is_empty(),
+            "the peer is not published without its writer"
+        );
+        transport.shutdown().expect("transport shuts down");
+    }
+
+    #[test]
+    fn a_reader_thread_that_cannot_start_stops_the_transport() {
+        let transport = Transport::bind(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+        )
+        .expect("transport binds");
+        transport.shared.faults.fail_next("worker.spawn", io::ErrorKind::Other);
+        let _peer = TcpStream::connect(transport.local_addr()).expect("peer connects");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while transport.failure().is_none() && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let error = transport
+            .shutdown()
+            .expect_err("reader thread start failure propagates");
+        assert!(
+            matches!(error.as_ref(), Error::Io { operation: "accept connection", source }
+            if source.kind() == io::ErrorKind::Other)
+        );
     }
 
     #[test]
