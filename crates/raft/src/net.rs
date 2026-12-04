@@ -50,16 +50,11 @@ struct SocketFaults {
 }
 
 impl SocketFaults {
-    fn check(&self, _operation: &'static str) -> io::Result<()> {
+    fn run<T>(&self, _operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         #[cfg(test)]
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
         }
-        Ok(())
-    }
-
-    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        self.check(operation)?;
         action()
     }
 
@@ -433,8 +428,7 @@ impl Transport {
             if let Err(source) = self
                 .shared
                 .faults
-                .check("inbound.shutdown")
-                .and_then(|()| conn.shutdown(Shutdown::Both))
+                .run("inbound.shutdown", || conn.shutdown(Shutdown::Both))
             {
                 // An already disconnected peer needs no further closing.
                 if source.kind() != io::ErrorKind::NotConnected {
@@ -483,7 +477,7 @@ fn accept_loop(
                 }
             }
         }
-        let accepted = shared.faults.check("inbound.accept").and_then(|()| listener.accept());
+        let accepted = shared.faults.run("inbound.accept", || listener.accept());
         match accepted {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.

@@ -451,14 +451,9 @@ impl AuthStream {
     /// The handshake of the side that accepted, which must finish within
     /// `timeout` (not zero). After it, reads wait as long as it takes.
     pub fn accept(stream: TcpStream, secret: &Secret, purpose: &str, timeout: Duration) -> io::Result<AuthStream> {
-        Self::accept_with_timeout_reset(
-            stream,
-            secret,
-            purpose,
-            timeout,
-            |stream, timeout| stream.set_read_timeout(Some(timeout)),
-            |stream| stream.set_read_timeout(None),
-        )
+        Self::accept_with_timeout_reset(stream, secret, purpose, timeout, |stream, read_timeout| {
+            stream.set_read_timeout(read_timeout)
+        })
     }
 
     fn accept_with_timeout_reset(
@@ -466,13 +461,12 @@ impl AuthStream {
         secret: &Secret,
         purpose: &str,
         timeout: Duration,
-        set_timeout: impl FnOnce(&TcpStream, Duration) -> io::Result<()>,
-        reset_timeout: impl FnOnce(&TcpStream) -> io::Result<()>,
+        mut set_timeout: impl FnMut(&TcpStream, Option<Duration>) -> io::Result<()>,
     ) -> io::Result<AuthStream> {
-        set_timeout(&stream, timeout)?;
+        set_timeout(&stream, Some(timeout))?;
         let (mut r, mut w) = (&stream, &stream);
         let session = server_handshake(&mut r, &mut w, secret, purpose, nonce()).map_err(handshake_failed)?;
-        reset_timeout(&stream)?;
+        set_timeout(&stream, None)?;
         Ok(AuthStream::over(Box::new(stream), Some(session)))
     }
 
@@ -594,8 +588,13 @@ mod tests {
                 &server_secret,
                 "raft",
                 Duration::from_secs(2),
-                |stream, timeout| stream.set_read_timeout(Some(timeout)),
-                |_| Err(io::Error::other("timeout reset failed")),
+                |stream, read_timeout| {
+                    if read_timeout.is_none() {
+                        Err(io::Error::other("timeout reset failed"))
+                    } else {
+                        stream.set_read_timeout(read_timeout)
+                    }
+                },
             )
         });
 
@@ -614,14 +613,9 @@ mod tests {
         let server_secret = secret.clone();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("client connects");
-            AuthStream::accept_with_timeout_reset(
-                stream,
-                &server_secret,
-                "raft",
-                Duration::from_secs(2),
-                |_, _| Err(io::Error::other("timeout setup failed")),
-                |_| Ok(()),
-            )
+            AuthStream::accept_with_timeout_reset(stream, &server_secret, "raft", Duration::from_secs(2), |_, _| {
+                Err(io::Error::other("timeout setup failed"))
+            })
         });
 
         let _client = TcpStream::connect(address).expect("client connects");

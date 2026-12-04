@@ -73,16 +73,11 @@ struct SocketFaults {
 }
 
 impl SocketFaults {
-    fn check(&self, _operation: &'static str) -> io::Result<()> {
+    fn run<T>(&self, _operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         #[cfg(test)]
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
         }
-        Ok(())
-    }
-
-    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        self.check(operation)?;
         action()
     }
 
@@ -100,7 +95,7 @@ fn configure_listener(listener: &TcpListener, faults: &SocketFaults) -> io::Resu
 }
 
 fn bind_listener(listen: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
-    let listener = TcpListener::bind(listen)?;
+    let listener = faults.run("listener.bind", || TcpListener::bind(listen))?;
     let addr = configure_listener(&listener, faults)?;
     Ok((listener, addr))
 }
@@ -982,7 +977,7 @@ fn accept_loop(
     faults: SocketFaults,
 ) -> io::Result<()> {
     while !shared.stop.load(Ordering::SeqCst) {
-        let accepted = faults.check("listener.accept").and_then(|()| listener.accept());
+        let accepted = faults.run("listener.accept", || listener.accept());
         match accepted {
             Ok((stream, _)) => {
                 // Not inheriting the listener's mode is not guaranteed.
@@ -1257,7 +1252,11 @@ mod tests {
     #[test]
     fn listener_setup_propagates_each_socket_setup_failure() {
         let address = "127.0.0.1:0".parse().expect("listen address parses");
-        for operation in ["listener.set_nonblocking", "listener.local_addr"] {
+        let (_, bound_address) = bind_listener(address, &SocketFaults::default())
+            .expect("listener setup succeeds when no failure is injected");
+        assert_ne!(bound_address.port(), 0);
+
+        for operation in ["listener.bind", "listener.set_nonblocking", "listener.local_addr"] {
             let faults = SocketFaults::default();
             faults.fail_next(operation, io::ErrorKind::Other);
             let error = bind_listener(address, &faults).expect_err("injected listener setup failure propagates");
