@@ -73,7 +73,9 @@ struct SocketFaults {
 }
 
 impl SocketFaults {
-    fn run<T>(&self, _operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    // Not generic: a generic body would get one copy per instantiation, and each copy
+    // would count the injected-failure branch as missed unless that exact type faults.
+    fn check(&self, _operation: &'static str) -> io::Result<()> {
         #[cfg(test)]
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
@@ -82,7 +84,11 @@ impl SocketFaults {
         if let Some(error) = coverage_fault(_operation) {
             return Err(error);
         }
-        action()
+        Ok(())
+    }
+
+    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        self.check(operation).and_then(|()| action())
     }
 
     #[cfg(test)]
@@ -96,11 +102,25 @@ impl SocketFaults {
 #[cfg(coverage)]
 fn coverage_fault(operation: &'static str) -> Option<io::Error> {
     static CLAIMED: AtomicBool = AtomicBool::new(false);
-    let requested = std::env::var_os("LUMEN_CLUSTER_COVERAGE_FAULT")?;
-    if requested != std::ffi::OsStr::new(operation) {
+    injected_fault(
+        std::env::var_os("LUMEN_CLUSTER_COVERAGE_FAULT").as_deref(),
+        operation,
+        &CLAIMED,
+    )
+}
+
+// Split out of `coverage_fault` so that unit tests run this logic too: the environment is
+// process-wide, and the unit-test binary never sets it.
+#[cfg(any(coverage, test))]
+fn injected_fault(
+    requested: Option<&std::ffi::OsStr>,
+    operation: &'static str,
+    claimed: &AtomicBool,
+) -> Option<io::Error> {
+    if requested? != std::ffi::OsStr::new(operation) {
         return None;
     }
-    if CLAIMED.swap(true, Ordering::SeqCst) {
+    if claimed.swap(true, Ordering::SeqCst) {
         return None;
     }
     Some(match operation {
@@ -1260,17 +1280,81 @@ impl ClusterClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_listener, configure_accepted_stream, ignore_disconnected, join_worker, reap_finished_handlers,
-        record_error, signal_on_connection_error, Shared, SocketFaults,
+        bind_listener, configure_accepted_stream, ignore_disconnected, injected_fault, join_worker, read_reply,
+        read_request, reap_finished_handlers, record_error, signal_on_connection_error, Shared, SocketFaults,
     };
-    use std::io;
+    use std::io::{self, BufRead, BufReader, Cursor, Read};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::Duration;
+
+    struct FailingRead;
+
+    impl Read for FailingRead {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected read failure"))
+        }
+    }
+
+    fn failing_input(prefix: &'static [u8]) -> impl BufRead {
+        BufReader::new(Cursor::new(prefix).chain(FailingRead))
+    }
 
     /// Not a literal, so that the panic below happens at run time.
     fn worker_failure() -> Result<(), &'static str> {
         Err("worker failed")
+    }
+
+    #[test]
+    fn injected_fault_is_claimed_once_by_the_named_operation() {
+        let claimed = AtomicBool::new(false);
+        assert!(injected_fault(None, "listener.accept", &claimed).is_none());
+        let other = std::ffi::OsStr::new("listener.local_addr");
+        assert!(injected_fault(Some(other), "listener.accept", &claimed).is_none());
+        let accept = std::ffi::OsStr::new("listener.accept");
+        let injected = injected_fault(Some(accept), "listener.accept", &claimed);
+        assert_eq!(injected.map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
+        assert!(injected_fault(Some(accept), "listener.accept", &claimed).is_none());
+
+        let claimed = AtomicBool::new(false);
+        let setup = std::ffi::OsStr::new("accepted.set_nodelay");
+        let injected = injected_fault(Some(setup), "accepted.set_nodelay", &claimed);
+        assert_eq!(injected.map(|e| e.kind()), Some(io::ErrorKind::Other));
+    }
+
+    #[test]
+    fn protocol_readers_preserve_input_errors() {
+        for prefix in [&b""[..], &b"WRITE 1\n"[..]] {
+            let error = read_request(&mut failing_input(prefix)).expect_err("request input failure propagates");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+        }
+        for prefix in [&b""[..], &b"ROWS 1\n"[..]] {
+            let error = read_reply(&mut failing_input(prefix)).expect_err("reply input failure propagates");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn protocol_readers_handle_clean_eof() {
+        let mut request_input = &b""[..];
+        assert_eq!(read_request(&mut request_input).expect("request EOF is clean"), None);
+
+        let mut reply_input = &b""[..];
+        let error = read_reply(&mut reply_input).expect_err("reply EOF is unexpected");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn malformed_headers_and_truncated_rows_are_reported() {
+        let error = read_request(&mut &b"WRITE x\n"[..]).expect_err("a non-numeric length is invalid");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let error = read_reply(&mut &b"ROWS x\n"[..]).expect_err("a non-numeric row count is invalid");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let error = read_reply(&mut &b"ROWS 1\n"[..]).expect_err("a missing row is unexpected EOF");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -1283,6 +1367,18 @@ mod tests {
 
         acceptor.join().expect("acceptor thread does not panic");
         drop(client);
+    }
+
+    #[test]
+    fn client_connect_to_a_closed_port_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener has an address");
+        drop(listener);
+
+        let error = super::Client::connect(address, Duration::from_secs(1))
+            .err()
+            .expect("nothing listens there");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
@@ -1421,6 +1517,78 @@ mod tests {
             faults,
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Other));
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn server_start_reports_a_listener_that_cannot_bind() {
+        let (dir, db) = open_database("listener-bind");
+        let faults = SocketFaults::default();
+        faults.fail_next("listener.bind", io::ErrorKind::AddrInUse);
+        let result = super::ClientServer::start_with_faults(
+            db.clone(),
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            Duration::from_secs(1),
+            None,
+            faults,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn accept_loop_propagates_a_failed_accepted_socket_setup() {
+        let (dir, db) = open_database("accept-setup");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        listener.set_nonblocking(true).expect("listener becomes nonblocking");
+        let _client = std::net::TcpStream::connect(listener.local_addr().expect("listener has an address"))
+            .expect("client connects before the accept loop runs");
+        let handlers = super::Mutex::new(Vec::new());
+        let shared = new_shared();
+
+        let faults = SocketFaults::default();
+        faults.fail_next("accepted.set_nonblocking", io::ErrorKind::Other);
+        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None, faults)
+            .expect_err("an accepted socket that cannot be set up stops accepting");
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(shared.conns.lock().is_empty(), "the refused connection is not kept");
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn accept_loop_stops_on_a_fatal_accept_error() {
+        let (dir, db) = open_database("accept-fatal");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        listener.set_nonblocking(true).expect("listener becomes nonblocking");
+        let handlers = super::Mutex::new(Vec::new());
+        let shared = new_shared();
+
+        let faults = SocketFaults::default();
+        faults.fail_next("listener.accept", io::ErrorKind::Other);
+        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None, faults)
+            .expect_err("a fatal accept error stops accepting");
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn a_started_server_answers_a_client_and_stops_cleanly() {
+        let (dir, db) = open_database("serve-ping");
+        let server = super::ClientServer::start_with_faults(
+            db.clone(),
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            Duration::from_secs(5),
+            None,
+            SocketFaults::default(),
+        )
+        .expect("server starts without injected failures");
+        let mut client = super::Client::connect(server.local_addr(), Duration::from_secs(5)).expect("client connects");
+        let reply = client.call(&super::Request::Ping).expect("ping is answered");
+        assert_eq!(reply, super::Reply::Ok("PONG".to_string()));
+        drop(client);
+        server.stop().expect("server stops cleanly");
         close_database(dir, db);
     }
 

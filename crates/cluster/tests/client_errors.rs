@@ -178,16 +178,37 @@ fn server_setup_errors_and_shutdown_are_public_results() -> Result<(), Box<dyn E
 fn coverage_client_accept_faults_are_reached_through_the_public_api() {
     let configured = std::env::var_os("LUMEN_CLUSTER_COVERAGE_FAULT");
     if configured.is_none() {
-        for fault in ["listener.accept", "client.reap-handler-error"] {
-            let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
+        for fault in [
+            "listener.bind",
+            "listener.set_nonblocking",
+            "listener.local_addr",
+            "listener.accept",
+            "accepted.set_nonblocking",
+            "accepted.set_nodelay",
+            "client.set_nodelay",
+            "client.set_read_timeout",
+            "client.set_write_timeout",
+            "client.reap-handler-error",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable path"))
                 .args([
                     "--exact",
                     "coverage_client_accept_faults_are_reached_through_the_public_api",
                 ])
                 .env("LUMEN_CLUSTER_COVERAGE_FAULT", fault)
-                .status()
+                .output()
                 .expect("coverage child starts");
-            assert!(status.success(), "coverage child failed for {fault}");
+            assert!(output.status.success(), "coverage child failed for {fault}");
+            if matches!(
+                fault,
+                "accepted.set_nonblocking" | "accepted.set_nodelay" | "client.reap-handler-error"
+            ) {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("client server shutdown failed: ") && stderr.contains("coverage-injected failure"),
+                    "{fault} is logged by drop: {stderr}"
+                );
+            }
         }
         return;
     }
@@ -202,28 +223,48 @@ fn coverage_client_accept_faults_are_reached_through_the_public_api() {
     let db = Arc::new(
         ReplicatedDb::open(&dir, 1, loopback(), &[1], &[], options).expect("database opens for coverage fault"),
     );
-    let server = ClientServer::start(db.clone(), loopback(), TIMEOUT).expect("client server starts");
-
-    if fault == "listener.accept" {
-        let mut client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects after interruption");
-        assert_eq!(
-            client.call(&Request::Ping).expect("accept loop retries"),
-            Reply::Ok("PONG".to_string())
-        );
-        drop(client);
-        server.stop().expect("interrupted accept is retried");
-    } else {
-        let client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects before reaper fault");
-        server.wait_shutdown();
-        drop(client);
-        let error = server
-            .stop()
-            .expect_err("the injected completed-handler error propagates");
-        assert!(error.to_string().contains("coverage-injected failure"), "{error}");
+    let started = ClientServer::start(db.clone(), loopback(), TIMEOUT);
+    match fault.as_str() {
+        "listener.bind" | "listener.set_nonblocking" | "listener.local_addr" => {
+            let error = started.err().expect("listener setup fault fails the start");
+            assert!(error.to_string().contains("coverage-injected failure"), "{error}");
+        }
+        "client.set_nodelay" | "client.set_read_timeout" | "client.set_write_timeout" => {
+            let server = started.expect("client server starts");
+            let error = Client::connect(server.local_addr(), TIMEOUT)
+                .err()
+                .expect("client socket setup fault fails connect");
+            assert!(error.to_string().contains("coverage-injected failure"), "{error}");
+            server.stop().expect("server stops after a failed client setup");
+        }
+        "accepted.set_nonblocking" | "accepted.set_nodelay" => {
+            let server = started.expect("client server starts");
+            let client = TcpStream::connect(server.local_addr()).expect("client connects");
+            server.wait_shutdown();
+            drop(client);
+            // Drop cannot return the error; it logs it to stderr, which the parent checks.
+            drop(server);
+        }
+        "listener.accept" => {
+            let server = started.expect("client server starts");
+            let mut client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects after interruption");
+            assert_eq!(
+                client.call(&Request::Ping).expect("accept loop retries"),
+                Reply::Ok("PONG".to_string())
+            );
+            drop(client);
+            server.stop().expect("interrupted accept is retried");
+        }
+        _ => {
+            let server = started.expect("client server starts");
+            let client = Client::connect(server.local_addr(), TIMEOUT).expect("client connects before reaper fault");
+            server.wait_shutdown();
+            drop(client);
+            drop(server);
+        }
     }
 
     db.shutdown().expect("database shuts down after coverage fault");
-    drop(server);
     drop(db);
     std::fs::remove_dir_all(dir).expect("coverage database directory is removed");
 }
