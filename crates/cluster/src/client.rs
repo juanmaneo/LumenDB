@@ -870,18 +870,20 @@ impl ClientServer {
         let handlers = Arc::new(Mutex::new(Vec::new()));
         let accept_shared = shared.clone();
         let accept_handlers = handlers.clone();
-        let acceptor = thread::Builder::new().spawn(move || {
-            let result = accept_loop(
-                &listener,
-                &db,
-                &accept_shared,
-                &accept_handlers,
-                timeout,
-                secret,
-                faults,
-            );
-            accept_shared.signal();
-            result
+        let acceptor = faults.clone().run("acceptor.spawn", move || {
+            thread::Builder::new().spawn(move || {
+                let result = accept_loop(
+                    &listener,
+                    &db,
+                    &accept_shared,
+                    &accept_handlers,
+                    timeout,
+                    secret,
+                    faults,
+                );
+                accept_shared.signal();
+                result
+            })
         })?;
         Ok(ClientServer {
             addr,
@@ -1020,18 +1022,21 @@ fn accept_loop(
                 let connection_db = db.clone();
                 let connection_shared = shared.clone();
                 let connection_secret = secret.clone();
-                match thread::Builder::new().spawn(move || {
-                    let result = serve_connection(
-                        stream,
-                        &connection_db,
-                        &connection_shared,
-                        timeout,
-                        connection_secret.as_ref(),
-                    );
-                    connection_shared.conns.lock().remove(&id);
-                    signal_on_connection_error(&connection_shared, &result);
-                    result
-                }) {
+                let spawned = faults.run("handler.spawn", move || {
+                    thread::Builder::new().spawn(move || {
+                        let result = serve_connection(
+                            stream,
+                            &connection_db,
+                            &connection_shared,
+                            timeout,
+                            connection_secret.as_ref(),
+                        );
+                        connection_shared.conns.lock().remove(&id);
+                        signal_on_connection_error(&connection_shared, &result);
+                        result
+                    })
+                });
+                match spawned {
                     Ok(handler) => active_handlers.push(handler),
                     Err(error) => {
                         shared.conns.lock().remove(&id);
@@ -1327,22 +1332,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accept_loop_propagates_an_error_from_a_reaped_handler() {
-        let dir = std::env::temp_dir().join(format!("lumen-client-accept-reap-{}", std::process::id()));
+    fn open_database(name: &str) -> (std::path::PathBuf, std::sync::Arc<crate::ReplicatedDb>) {
+        let dir = std::env::temp_dir().join(format!("lumen-client-{name}-{}", std::process::id()));
         let mut options = crate::ClusterOptions::default();
         options.db.kv.background = false;
-        let db = std::sync::Arc::new(
-            crate::ReplicatedDb::open(
-                &dir,
-                1,
-                "127.0.0.1:0".parse().expect("listener address parses"),
-                &[1],
-                &[],
-                options,
-            )
-            .expect("database opens for the accept loop"),
-        );
+        let db = crate::ReplicatedDb::open(
+            &dir,
+            1,
+            "127.0.0.1:0".parse().expect("listener address parses"),
+            &[1],
+            &[],
+            options,
+        )
+        .expect("database opens for the accept loop");
+        (dir, std::sync::Arc::new(db))
+    }
+
+    fn close_database(dir: std::path::PathBuf, db: std::sync::Arc<crate::ReplicatedDb>) {
+        db.shutdown().expect("database shuts down");
+        drop(db);
+        std::fs::remove_dir_all(dir).expect("test database directory is removed");
+    }
+
+    fn new_shared() -> std::sync::Arc<Shared> {
+        std::sync::Arc::new(Shared {
+            stop: std::sync::atomic::AtomicBool::new(false),
+            next_conn: std::sync::atomic::AtomicU64::new(0),
+            conns: super::Mutex::new(super::BTreeMap::new()),
+            down: super::Mutex::new(false),
+            down_changed: super::Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn accept_loop_propagates_an_error_from_a_reaped_handler() {
+        let (dir, db) = open_database("accept-reap");
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
         listener.set_nonblocking(true).expect("listener becomes nonblocking");
         let _client = std::net::TcpStream::connect(listener.local_addr().expect("listener has an address"))
@@ -1352,13 +1376,7 @@ mod tests {
             thread::yield_now();
         }
         let handlers = super::Mutex::new(vec![worker]);
-        let shared = std::sync::Arc::new(Shared {
-            stop: std::sync::atomic::AtomicBool::new(false),
-            next_conn: std::sync::atomic::AtomicU64::new(0),
-            conns: super::Mutex::new(super::BTreeMap::new()),
-            down: super::Mutex::new(false),
-            down_changed: super::Condvar::new(),
-        });
+        let shared = new_shared();
 
         let faults = SocketFaults::default();
         faults.fail_next("listener.accept", io::ErrorKind::Interrupted);
@@ -1366,9 +1384,44 @@ mod tests {
             .expect_err("a reaped handler error stops accepting");
 
         assert_eq!(error.to_string(), "handler failed");
-        db.shutdown().expect("database shuts down");
-        drop(db);
-        std::fs::remove_dir_all(dir).expect("test database directory is removed");
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn accept_loop_propagates_a_handler_thread_that_cannot_start() {
+        let (dir, db) = open_database("accept-spawn");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        listener.set_nonblocking(true).expect("listener becomes nonblocking");
+        let _client = std::net::TcpStream::connect(listener.local_addr().expect("listener has an address"))
+            .expect("client connects before the accept loop runs");
+        let handlers = super::Mutex::new(Vec::new());
+        let shared = new_shared();
+
+        let faults = SocketFaults::default();
+        faults.fail_next("handler.spawn", io::ErrorKind::Other);
+        let error = super::accept_loop(&listener, &db, &shared, &handlers, Duration::from_secs(1), None, faults)
+            .expect_err("a handler thread that cannot start stops accepting");
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(shared.conns.lock().is_empty(), "the refused connection is not kept");
+        assert!(handlers.lock().is_empty());
+        close_database(dir, db);
+    }
+
+    #[test]
+    fn server_start_reports_an_acceptor_thread_that_cannot_start() {
+        let (dir, db) = open_database("acceptor-spawn");
+        let faults = SocketFaults::default();
+        faults.fail_next("acceptor.spawn", io::ErrorKind::Other);
+        let result = super::ClientServer::start_with_faults(
+            db.clone(),
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            Duration::from_secs(1),
+            None,
+            faults,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Other));
+        close_database(dir, db);
     }
 
     #[test]
