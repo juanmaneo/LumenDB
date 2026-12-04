@@ -15,6 +15,7 @@ fn usage_lists_the_available_commands() {
             "release VERSION",
             "publish",
             "security-check",
+            "install-hooks",
         ] {
             assert!(stdout(&output).contains(task), "help must name {task}");
         }

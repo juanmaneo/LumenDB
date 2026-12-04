@@ -33,9 +33,11 @@
 //! - `security-check`: `cargo audit` and `cargo deny check`, with the policy of
 //!   `deny.toml`. The advisory ids it accepts are passed to `cargo audit --ignore`,
 //!   so that file is the single source of truth. Both tools must be installed.
+//! - `install-hooks`: sets `core.hooksPath` to `.githooks`, so git runs the committed
+//!   pre-push hook, which runs `security-check` before every push.
 //!
-//! xtask never installs or touches git hooks, and never pushes: `release`
-//! and `publish` say what to push.
+//! xtask never pushes: `release` and `publish` say what to push, and
+//! `install-hooks` only points git at the hooks of the repository.
 //!
 //! Environment: `XTASK_CARGO`, `XTASK_GIT` and `XTASK_HYPERFINE` replace cargo, git and hyperfine (the tests
 //! point them at fakes), `XTASK_PUBLISH_PAUSE_MS` replaces the pause of
@@ -74,6 +76,8 @@ tasks:
                              skips versions already on crates.io (so it can be run again)
   security-check             cargo audit and cargo deny check, with the policy of deny.toml
                              (both tools must be installed)
+  install-hooks              point git at .githooks (core.hooksPath), so that the pre-push
+                             hook runs security-check before every push
 
 Nothing is ever pushed: release and publish print the git push to run.
 ";
@@ -117,6 +121,9 @@ const KANI_MEMORY_KIB: u64 = 8 * 1024 * 1024;
 
 const NO_LLVM_COV: &str = "cargo-llvm-cov is not installed: run `rustup component add llvm-tools-preview && \
 cargo install cargo-llvm-cov`, or pass --no-coverage to skip the coverage gate";
+
+/// Where the git hooks are committed; `install-hooks` points `core.hooksPath` at it.
+const HOOKS_DIR: &str = ".githooks";
 
 const NO_CARGO_AUDIT: &str = "cargo-audit is not installed: run `cargo install --locked cargo-audit`";
 
@@ -411,6 +418,16 @@ fn security_check(ctx: &Ctx) -> Result<String, Error> {
     ctx.step(&audit)?;
     ctx.step(&["deny", "check"])?;
     Ok("security-check passed: cargo audit and cargo deny\n".into())
+}
+
+/// Points git at the committed hooks. The hook file must exist, so that a
+/// missing one is reported here rather than silently never running.
+fn install_hooks(ctx: &Ctx) -> Result<String, Error> {
+    read(&ctx.root.join(HOOKS_DIR).join("pre-push"))?;
+    ctx.git(&["config", "core.hooksPath", HOOKS_DIR])?;
+    Ok(format!(
+        "hooks installed: git runs {HOOKS_DIR}/pre-push before every push (skip it once with git push --no-verify)\n"
+    ))
 }
 
 fn bench(ctx: &Ctx, args: &[&str]) -> Result<String, Error> {
@@ -719,6 +736,7 @@ pub fn run(args: &[String], ctx: &Ctx) -> Result<String, Error> {
         ["dev-check", "--no-coverage"] => dev_check(ctx, true),
         ["kani"] => kani(ctx),
         ["security-check"] => security_check(ctx),
+        ["install-hooks"] => install_hooks(ctx),
         ["bench", rest @ ..] => bench(ctx, rest),
         ["perf", rest @ ..] => perf(ctx, rest),
         ["vopr", rest @ ..] => vopr(ctx, rest),

@@ -1,0 +1,7 @@
+#!/bin/sh
+# pre-push: runs `cargo xtask security-check` before every push.
+# Set up once per clone with `cargo xtask install-hooks`; skip once with `git push --no-verify`.
+cargo xtask security-check || {
+    echo "pre-push: security-check failed, the push is aborted (git push --no-verify skips this check)" >&2
+    exit 1
+}
