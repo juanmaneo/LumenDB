@@ -83,7 +83,7 @@ CRC32C is built on [corsix/fast-crc32](https://github.com/corsix/fast-crc32).
 | 1 MiB | 13.7 GB/s | 4.6 GB/s | 0.96 GB/s |
 
 The aarch64 path is tested under QEMU (Neoverse N1 and N2) and has not run on
-Ampere hardware here. The CI ARM job reports its speed on GitHub's runner.
+Ampere nor Graviton hardware (if anybody is willing, they are welcome). The CI ARM job reports its speed on GitHub's runner.
 
 ### flashkv: the storage engine
 
