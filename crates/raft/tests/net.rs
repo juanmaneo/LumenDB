@@ -451,8 +451,13 @@ fn coverage_socket_faults_reach_public_transport_paths() {
         for fault in [
             "inbound.accept",
             "inbound.shutdown",
+            "inbound.shutdown:not-connected",
             "outbound.connect",
             "outbound.set_nodelay",
+            "listener.set_nonblocking",
+            "listener.local_addr",
+            "inbound.set_nonblocking",
+            "inbound.set_nodelay",
         ] {
             let status = std::process::Command::new(std::env::current_exe().expect("test executable path"))
                 .args(["--exact", "coverage_socket_faults_reach_public_transport_paths"])
@@ -468,7 +473,31 @@ fn coverage_socket_faults_reach_public_transport_paths() {
         .expect("child receives a fault name")
         .to_string_lossy()
         .into_owned();
-    if fault == "inbound.shutdown" {
+    if matches!(fault.as_str(), "listener.set_nonblocking" | "listener.local_addr") {
+        let error = Transport::bind(local(), fast())
+            .err()
+            .expect("listener setup fault fails the bind");
+        assert!(
+            error.to_string().contains("coverage-injected socket failure"),
+            "{error}"
+        );
+    } else if matches!(fault.as_str(), "inbound.set_nonblocking" | "inbound.set_nodelay") {
+        let receiver = transport(fast());
+        let sender = transport(fast());
+        sender.set_peer(2, receiver.local_addr()).expect("register receiver");
+        sender.send(&vote(1, 2, 1)).expect("queue message");
+        wait_until("injected inbound setup failure is recorded", || {
+            receiver.failure().is_some()
+        });
+        assert!(matches!(
+            receiver.shutdown(),
+            Err(error) if matches!(error.as_ref(), TransportError::Io {
+                operation: "accept connection",
+                source,
+            } if source.kind() == io::ErrorKind::Other)
+        ));
+        sender.shutdown().expect("sender shuts down");
+    } else if fault.starts_with("inbound.shutdown") {
         let receiver = transport(fast());
         let sender = transport(fast());
         sender.set_peer(2, receiver.local_addr()).expect("register receiver");
@@ -480,13 +509,18 @@ fn coverage_socket_faults_reach_public_transport_paths() {
                 .expect("message arrives before shutdown"),
             vote(1, 2, 1)
         );
-        assert!(matches!(
-            receiver.shutdown(),
-            Err(error) if matches!(error.as_ref(), TransportError::Io {
-                operation: "close inbound connection",
-                source,
-            } if source.kind() == io::ErrorKind::Other)
-        ));
+        let result = receiver.shutdown();
+        if fault.ends_with(":not-connected") {
+            result.expect("a disconnected inbound socket needs no further closing");
+        } else {
+            assert!(matches!(
+                result,
+                Err(error) if matches!(error.as_ref(), TransportError::Io {
+                    operation: "close inbound connection",
+                    source,
+                } if source.kind() == io::ErrorKind::Other)
+            ));
+        }
         sender.shutdown().expect("sender shuts down");
     } else if fault == "inbound.accept" {
         let receiver = transport(fast());

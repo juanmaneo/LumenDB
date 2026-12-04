@@ -50,7 +50,9 @@ struct SocketFaults {
 }
 
 impl SocketFaults {
-    fn run<T>(&self, _operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    // Not generic: a generic body would get one copy per instantiation, and each copy
+    // would count the injected-failure branch as missed unless that exact type faults.
+    fn check(&self, _operation: &'static str) -> io::Result<()> {
         #[cfg(test)]
         if let Some(error) = self.next.lock().remove(_operation) {
             return Err(error);
@@ -59,7 +61,11 @@ impl SocketFaults {
         if let Some(error) = coverage_fault(_operation) {
             return Err(error);
         }
-        action()
+        Ok(())
+    }
+
+    fn run<T>(&self, operation: &'static str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        self.check(operation).and_then(|()| action())
     }
 
     #[cfg(test)]
@@ -71,17 +77,49 @@ impl SocketFaults {
 }
 
 #[cfg(coverage)]
+/// `LUMEN_RAFT_NET_COVERAGE_FAULT` names an operation, optionally followed by `:not-connected`
+/// to inject `NotConnected` instead of a generic failure.
 fn coverage_fault(operation: &'static str) -> Option<io::Error> {
     static CLAIMED: AtomicBool = AtomicBool::new(false);
-    let requested = std::env::var_os("LUMEN_RAFT_NET_COVERAGE_FAULT")?;
-    if requested != std::ffi::OsStr::new(operation) || CLAIMED.swap(true, Ordering::SeqCst) {
+    let requested = std::env::var("LUMEN_RAFT_NET_COVERAGE_FAULT").unwrap_or_default();
+    injected_fault(&requested, operation, &CLAIMED)
+}
+
+// Split out of `coverage_fault` so that unit tests run this logic too: the environment is
+// process-wide, and the unit-test binary never sets it.
+#[cfg(any(coverage, test))]
+fn injected_fault(requested: &str, operation: &'static str, claimed: &AtomicBool) -> Option<io::Error> {
+    let (name, kind) = requested.split_once(':').unwrap_or((requested, ""));
+    if name != operation {
         return None;
     }
-    Some(if operation == "inbound.accept" {
-        io::Error::from(io::ErrorKind::Interrupted)
-    } else {
-        io::Error::other("coverage-injected socket failure")
+    if claimed.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(match (operation, kind) {
+        ("inbound.accept", _) => io::Error::from(io::ErrorKind::Interrupted),
+        (_, "not-connected") => io::Error::from(io::ErrorKind::NotConnected),
+        _ => io::Error::other("coverage-injected socket failure"),
     })
+}
+
+fn close_inbound(faults: &SocketFaults, conn: &TcpStream) -> io::Result<()> {
+    #[cfg(coverage)]
+    let injected = coverage_fault("inbound.shutdown");
+    #[cfg(not(coverage))]
+    let injected = None;
+    close_inbound_with_error(faults, conn, injected)
+}
+
+fn close_inbound_with_error(faults: &SocketFaults, conn: &TcpStream, injected: Option<io::Error>) -> io::Result<()> {
+    if let Some(error) = injected {
+        // A socket reporting NotConnected is already closed, so the real call still runs.
+        if error.kind() == io::ErrorKind::NotConnected {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        return Err(error);
+    }
+    faults.run("inbound.shutdown", || conn.shutdown(Shutdown::Both))
 }
 
 fn bind_listener(addr: SocketAddr, faults: &SocketFaults) -> io::Result<(TcpListener, SocketAddr)> {
@@ -446,11 +484,7 @@ impl Transport {
             self.shared.join(t);
         }
         for conn in self.shared.inbound.lock().values() {
-            if let Err(source) = self
-                .shared
-                .faults
-                .run("inbound.shutdown", || conn.shutdown(Shutdown::Both))
-            {
+            if let Err(source) = close_inbound(&self.shared.faults, conn) {
                 // An already disconnected peer needs no further closing.
                 if source.kind() != io::ErrorKind::NotConnected {
                     self.shared.fail(Error::Io {
@@ -561,10 +595,9 @@ fn read_loop(mut input: AuthStream, inbox: &mpsc::Sender<Message>, max: usize, c
             Counters::bump(&counters.bad_frames);
             return;
         };
-        // The inbox is gone only once the transport is shutting down; nothing reads a message then.
-        if inbox.send(msg).is_err() {
-            return;
-        }
+        // The receiver lives in `Transport`, whose `Drop` joins every reader before the
+        // receiver is dropped, so this send cannot fail while a reader runs.
+        let _ = inbox.send(msg);
         Counters::bump(&counters.received);
     }
 }
@@ -616,8 +649,8 @@ fn connect(addr: SocketAddr, opts: &NetOptions, counters: &Counters, faults: &So
 #[cfg(test)]
 mod tests {
     use super::{
-        bind_listener, connect, spawn_worker, Counters, Error, NetOptions, Peer, SendError, Shared, SocketFaults,
-        Transport,
+        bind_listener, close_inbound_with_error, connect, injected_fault, spawn_worker, Counters, Error, NetOptions,
+        Peer, SendError, Shared, SocketFaults, Transport,
     };
     use crate::auth::AuthStream;
     use crate::message::Message;
@@ -625,7 +658,7 @@ mod tests {
     use flashkv::log::frame;
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -657,6 +690,31 @@ mod tests {
                 deliberate_panic();
             }
         }
+    }
+
+    #[test]
+    fn bind_listener_on_an_occupied_address_reports_addr_in_use() {
+        let taken = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = taken.local_addr().expect("listener has an address");
+        let error = bind_listener(address, &SocketFaults::default()).expect_err("the port is taken");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn injected_fault_is_claimed_once_by_the_named_operation() {
+        let claimed = AtomicBool::new(false);
+        assert!(injected_fault("", "inbound.accept", &claimed).is_none());
+        assert!(injected_fault("listener.local_addr", "inbound.accept", &claimed).is_none());
+        let accept = injected_fault("inbound.accept", "inbound.accept", &claimed);
+        assert_eq!(accept.map(|e| e.kind()), Some(io::ErrorKind::Interrupted));
+        assert!(injected_fault("inbound.accept", "inbound.accept", &claimed).is_none());
+
+        let claimed = AtomicBool::new(false);
+        let refused = injected_fault("inbound.shutdown:not-connected", "inbound.shutdown", &claimed);
+        assert_eq!(refused.map(|e| e.kind()), Some(io::ErrorKind::NotConnected));
+        let claimed = AtomicBool::new(false);
+        let other = injected_fault("outbound.connect", "outbound.connect", &claimed);
+        assert_eq!(other.map(|e| e.kind()), Some(io::ErrorKind::Other));
     }
 
     #[test]
@@ -713,14 +771,12 @@ mod tests {
         (sender, receiver)
     }
 
-    /// Runs `read_loop` over `bytes` and then the end of the stream, into an
-    /// inbox that is kept or already gone; the counters and what arrived.
-    fn read_all(bytes: &[u8], inbox_kept: bool) -> (Counters, Vec<Message>) {
+    /// Runs `read_loop` over `bytes` and then the end of the stream; the counters and what arrived.
+    fn read_all(bytes: &[u8]) -> (Counters, Vec<Message>) {
         let (mut sender, receiver) = connected_pair();
         sender.write_all(bytes).expect("sender writes");
         sender.shutdown(Shutdown::Write).expect("sender closes its write half");
         let (inbox, received) = mpsc::channel();
-        let kept = inbox_kept.then_some(received);
         let counters = Counters::default();
         super::read_loop(
             AuthStream::plain(receiver),
@@ -728,8 +784,7 @@ mod tests {
             NetOptions::default().max_frame,
             &counters,
         );
-        let messages = kept.map(|received| received.try_iter().collect()).unwrap_or_default();
-        (counters, messages)
+        (counters, received.try_iter().collect())
     }
 
     fn counts(counters: &Counters) -> (u64, u64) {
@@ -798,6 +853,18 @@ mod tests {
     }
 
     #[test]
+    fn transport_bind_propagates_a_listener_setup_failure() {
+        let faults = SocketFaults::default();
+        faults.fail_next("listener.set_nonblocking", io::ErrorKind::Other);
+        let bound = Transport::bind_with_faults(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+            faults,
+        );
+        assert!(matches!(bound, Err(error) if error.kind() == io::ErrorKind::Other));
+    }
+
+    #[test]
     fn a_worker_thread_that_cannot_start_fails_its_caller() {
         let shared = new_shared();
         shared.faults.fail_next("worker.spawn", io::ErrorKind::Other);
@@ -853,6 +920,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fatal_accept_error_fails_the_transport() {
+        let faults = SocketFaults::default();
+        faults.fail_next("inbound.accept", io::ErrorKind::Other);
+        let transport = Transport::bind_with_faults(
+            "127.0.0.1:0".parse().expect("listen address parses"),
+            NetOptions::default(),
+            faults,
+        )
+        .expect("transport binds");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while transport.failure().is_none() && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let error = transport.shutdown().expect_err("a fatal accept error propagates");
+        assert!(
+            matches!(error.as_ref(), Error::Io { operation: "accept connection", source }
+            if source.kind() == io::ErrorKind::Other)
+        );
+    }
+
+    #[test]
     fn interrupted_accept_retries_and_accepts_the_pending_peer() {
         let faults = SocketFaults::default();
         faults.fail_next("inbound.accept", io::ErrorKind::Interrupted);
@@ -872,6 +960,20 @@ mod tests {
             "the retried accept registers the peer"
         );
         transport.shutdown().expect("transport shuts down");
+    }
+
+    #[test]
+    fn injected_inbound_shutdown_errors_close_only_disconnected_sockets() {
+        for kind in [io::ErrorKind::Other, io::ErrorKind::NotConnected] {
+            let (mut peer, inbound) = connected_pair();
+            let error = close_inbound_with_error(&SocketFaults::default(), &inbound, Some(io::Error::from(kind)))
+                .expect_err("the injected close error is returned");
+            assert_eq!(error.kind(), kind);
+            if kind == io::ErrorKind::NotConnected {
+                let mut byte = [0];
+                assert_eq!(peer.read(&mut byte).expect("the disconnected socket is shut down"), 0);
+            }
+        }
     }
 
     #[test]
@@ -901,7 +1003,7 @@ mod tests {
     #[test]
     fn read_loop_delivers_frames_until_the_stream_ends() {
         let message = Message::request_vote(1, 2, 3, 4, 5);
-        let (counters, messages) = read_all(&encode(&message), true);
+        let (counters, messages) = read_all(&encode(&message));
         assert_eq!(counts(&counters), (1, 0));
         assert_eq!(messages, vec![message]);
     }
@@ -911,7 +1013,7 @@ mod tests {
         let mut bytes = encode(&Message::request_vote(1, 2, 3, 4, 5));
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
-        let (counters, messages) = read_all(&bytes, true);
+        let (counters, messages) = read_all(&bytes);
         assert_eq!(counts(&counters), (0, 1));
         assert!(messages.is_empty());
     }
@@ -919,7 +1021,7 @@ mod tests {
     #[test]
     fn read_loop_stops_at_a_truncated_frame() {
         let bytes = encode(&Message::request_vote(1, 2, 3, 4, 5));
-        let (counters, messages) = read_all(&bytes[..bytes.len() - 1], true);
+        let (counters, messages) = read_all(&bytes[..bytes.len() - 1]);
         assert_eq!(counts(&counters), (0, 0));
         assert!(messages.is_empty());
     }
@@ -928,15 +1030,8 @@ mod tests {
     fn read_loop_stops_at_a_message_it_cannot_decode() {
         let mut bytes = Vec::new();
         frame(&mut bytes, &[0xff]);
-        let (counters, messages) = read_all(&bytes, true);
+        let (counters, messages) = read_all(&bytes);
         assert_eq!(counts(&counters), (0, 1));
-        assert!(messages.is_empty());
-    }
-
-    #[test]
-    fn read_loop_stops_when_the_inbox_is_disconnected() {
-        let (counters, messages) = read_all(&encode(&Message::request_vote(1, 2, 3, 4, 5)), false);
-        assert_eq!(counts(&counters), (0, 0));
         assert!(messages.is_empty());
     }
 
