@@ -260,6 +260,7 @@ fn crash_fails_when_a_synced_path_is_now_a_directory() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn crash_fails_when_a_synced_file_cannot_be_truncated() {
     let d = io_support::temp_dir("env-crash-trunc").unwrap();
