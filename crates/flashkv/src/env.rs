@@ -139,8 +139,17 @@ impl Env for OsEnv {
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)
     }
+    #[cfg(unix)]
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         File::open(dir).and_then(|d| d.sync_all())
+    }
+    // std cannot open a directory for `sync_all` on Windows (it needs backup
+    // semantics), so directory entries are not fsynced there: renames and new
+    // files are not guaranteed durable across power loss. A missing path still
+    // fails, as on Unix.
+    #[cfg(windows)]
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        fs::metadata(dir).map(|_| ())
     }
     fn lock(&self, path: &Path) -> io::Result<LockGuard> {
         let f = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
