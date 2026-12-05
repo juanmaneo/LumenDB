@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/cpu", "crates/raft", "crates/flashkv", "crates/pcapfast", "crates/tsvdb", "crates/cluster", "crates/bench", "xtask", "proofs"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # The oldest toolchain that builds and passes the tests (the CI job msrv):
 # 1.89 made `File::lock` stable, which flashkv uses.
@@ -15,12 +15,12 @@ repository = "https://github.com/juanmaneo/LumenDB"
 # The crates of the workspace keep their short names in the code: the
 # packages are published as lumen-*, where the short name was taken.
 [workspace.dependencies]
-cpu = { package = "lumen-cpu", path = "crates/cpu", version = "0.2.0" }
-flashkv = { package = "lumen-flashkv", path = "crates/flashkv", version = "0.2.0" }
-raft = { package = "lumen-raft", path = "crates/raft", version = "0.2.0" }
-pcapfast = { package = "lumen-pcapfast", path = "crates/pcapfast", version = "0.2.0" }
-tsvdb = { package = "lumen-tsvdb", path = "crates/tsvdb", version = "0.2.0" }
-cluster = { package = "lumen-cluster", path = "crates/cluster", version = "0.2.0" }
+cpu = { package = "lumen-cpu", path = "crates/cpu", version = "0.2.1" }
+flashkv = { package = "lumen-flashkv", path = "crates/flashkv", version = "0.2.1" }
+raft = { package = "lumen-raft", path = "crates/raft", version = "0.2.1" }
+pcapfast = { package = "lumen-pcapfast", path = "crates/pcapfast", version = "0.2.1" }
+tsvdb = { package = "lumen-tsvdb", path = "crates/tsvdb", version = "0.2.1" }
+cluster = { package = "lumen-cluster", path = "crates/cluster", version = "0.2.1" }
 memmap2 = "0.9"
 parking_lot = "0.12"
 thiserror = "2"
